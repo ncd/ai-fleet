@@ -2,7 +2,7 @@
 // Screens grow with the backend milestones (R2/R3); anything not backed by the Hub is not shown.
 import { call, token, signIn, AuthError } from './client.js';
 import { esc, icon, rel, statePill, modeBadge } from '../ui.js';
-import { views } from './views.js';
+import { views, newTaskModal, submitNewTask } from './views.js';
 
 const $ = (id) => document.getElementById(id);
 const state = { nodes: [], sessions: [], accounts: [], lastOk: 0, error: null };
@@ -16,8 +16,9 @@ function chrome() {
   badge.textContent = `LIVE · ${location.host}`;
   badge.title = 'Connected to a real Hub. Everything shown comes from real nodes and sessions.';
   document.querySelector('.search-btn')?.setAttribute('hidden', '');
-  // Dispatch from the PWA arrives with R2/R3; until then don't show a button that does nothing.
-  document.querySelector('.topbar [data-action="new-session"]')?.setAttribute('hidden', '');
+  // Live dispatch: the top-bar button opens the real New task dialog.
+  const nb = document.querySelector('.topbar [data-action="new-session"]');
+  if (nb && !nb.dataset.live) { nb.dataset.live = 'new-task'; nb.removeAttribute('data-action'); }
   $('demo').hidden = true;
   const sec = location.hash.replace(/^#\/?/, '').split('/')[0];
   const nav = [['', 'home', 'Dashboard'], ['tasks', 'sessions', 'Tasks'], ['nodes', 'nodes', 'Nodes']];
@@ -99,7 +100,7 @@ function render() {
     $('content').innerHTML = view.render(ctx);
     lastHtml.clear();
     view.mount?.($('content'), ctx);
-    current.unmount = view.unmount;
+    current.unmount = () => view.unmount?.();
   }
   for (const el of document.querySelectorAll('#content [data-region]')) {
     const fn = view.regions?.[el.dataset.region];
@@ -123,6 +124,9 @@ function start() {
 document.addEventListener('click', (e) => {
   const el = e.target.closest('[data-live]');
   if (!el) return;
+  if (el.dataset.live === 'new-task') return newTaskModal({ state });
+  if (el.dataset.live === 'nt-submit') return submitNewTask({ call, state });
+  if (el.dataset.live === 'modal-close' || (el.dataset.live === 'modal-backdrop' && e.target === el)) { document.getElementById('overlay').innerHTML = ''; return; }
   if (el.dataset.live === 'signout') {
     token.clear();
     location.hash = '#/';
