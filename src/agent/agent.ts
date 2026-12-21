@@ -5,6 +5,8 @@ import { randomBytes } from 'node:crypto';
 import { checkAssignment, type LocalPolicy } from './policy.ts';
 import { AgentStore } from './state.ts';
 import { defaultToolProbe, localResources, probeTools, type ToolProbe } from './capabilities.ts';
+import { stageInputs } from './inputs.ts';
+import { INPUT_LIMITS } from '../shared/types.ts';
 import type { DriverContext, DriverOutcome, SessionDriver } from './driver.ts';
 import { handleMcpRequest, ToolError, type McpTool } from '../shared/mcp.ts';
 import { requestToken, readJson, sendJson, sleep } from '../shared/http.ts';
@@ -461,10 +463,30 @@ export class NodeAgent {
       pauseReason: () => s.pauseReason,
       mcp: this.mcpUrl ? { url: this.mcpUrl, token: s.localToken } : undefined,
     };
-    driver.run(ctx).then(
+    const inputs = s.assignment.spec.inputs ?? [];
+    const staged = inputs.length && !s.assignment.inputsStaged
+      ? stageInputs(s.assignment.spec.workspace, inputs, (id) => this.fetchInput(s.id, id)).then((n) => {
+        s.assignment.inputsStaged = true;
+        this.persist(s);
+        this.emit(s, 'progress', { text: `staged ${inputs.length} input file(s) (${n} fetched, SHA-256 verified)`, action: 'inputs', files: inputs.length });
+      })
+      : Promise.resolve();
+    staged.then(() => driver.run(ctx)).then(
       (o) => this.finish(s, o),
       (err) => this.finish(s, { kind: 'failed', error: String((err as Error)?.message ?? err) }),
     );
+  }
+
+  /** O2b: one dependency artifact, authorized by the Hub for THIS node's session only. */
+  private async fetchInput(sessionId: string, artifactId: number): Promise<Buffer> {
+    if (this.partitioned) throw new Error('input_rejected: network_partition');
+    const res = await fetch(`${this.opts.hubUrl}/node/v1/artifacts/${artifactId}?sessionId=${encodeURIComponent(sessionId)}`, {
+      headers: { authorization: `Bearer ${this.opts.token}` }, signal: AbortSignal.timeout(30_000),
+    });
+    if (!res.ok) throw new Error(`input_rejected: hub refused artifact ${artifactId} (${res.status})`);
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length > INPUT_LIMITS.fileBytes) throw new Error(`input_rejected: artifact ${artifactId} too large`);
+    return buf;
   }
 
   /** Model traffic to the Hub gateway shares the Hub network path (and its partitions). */

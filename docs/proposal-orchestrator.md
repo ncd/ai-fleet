@@ -1,6 +1,6 @@
 # 15. Proposal — CLI-based AI Orchestrator, capability-based execution, Mode B out of scope
 
-Date: 2026-12-21. Status: **revision 3 — approved; O0, O1, O2a and O2b are being implemented.**
+Date: 2026-12-21. Status: **revision 3 — approved; O0, O1, O2a and O2b implemented on `feat/interaction-prototype` (see 15.8). O3+ not started.**
 Branch: `feat/interaction-prototype` (head `b8277a9`). Nothing is merged to `main`, and nothing will be.
 
 ## 15.00 Owner decisions on revision 2 (approved with changes)
@@ -240,10 +240,10 @@ In O1/O2 these tools are callable with the owner token. In O3 the same tools als
 
 | ID | Milestone | Status |
 |---|---|---|
-| **O0** | Disable Mode B (flag, gated tests) | next |
-| **O1** | Capability registry | next |
-| **O2a** | Jobs/tasks, capability-based dispatch, no-AI rule | next |
-| **O2b** | Dependencies, failure propagation, cross-node artifact transfer | next |
+| **O0** | Disable Mode B (flag, gated tests) | done |
+| **O1** | Capability registry | done |
+| **O2a** | Jobs/tasks, capability-based dispatch, no-AI rule | done |
+| **O2b** | Dependencies, failure propagation, cross-node artifact transfer | done |
 | O3 | Job tokens (migration) + Fleet MCP for the orchestrator | later |
 | O4 | Orchestrator bootstrap, validated with a fake orchestrator CLI | later |
 | O5 | Approvals + reports | later |

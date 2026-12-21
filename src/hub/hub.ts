@@ -7,7 +7,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Store } from './store.ts';
 import { assertMasterKey, decryptSecret, encryptSecret } from './secrets.ts';
 import { buildHubTools } from './tools.ts';
-import { requirementText, satisfies, statusFromSession, TASK_KEY, TASK_LIMITS, validateRequires } from './tasks.ts';
+import { requirementText, safeRelPath, satisfies, statusFromSession, TASK_KEY, TASK_LIMITS, validateRequires } from './tasks.ts';
 import { applySignal, isAvailable, parseRateLimit, type QuotaState } from '../shared/quota.ts';
 import { HttpError, readJson, readRaw, requestToken, sendJson } from '../shared/http.ts';
 import { handleMcpRequest, ToolError, type McpTool } from '../shared/mcp.ts';
@@ -27,6 +27,9 @@ import {
   type QuotaWindowStatus,
   type SessionSpec,
   type SessionState,
+  INPUT_LIMITS,
+  type ResolvedInput,
+  type TaskInput,
   type TaskKind,
   type TaskRequires,
   type TaskStatus,
@@ -199,6 +202,8 @@ export class Hub {
       if (p === '/node/v1/commands/ack' && req.method === 'POST') return sendJson(res, 200, this.ackCommands(node, await readJson(req)));
       if (p === '/node/v1/events' && req.method === 'POST') return sendJson(res, 200, this.ingestEvents(node, await readJson(req, 8_000_000)));
       if (p === '/node/v1/bye' && req.method === 'POST') return sendJson(res, 200, this.bye(node));
+      const art = p.match(/^\/node\/v1\/artifacts\/(\d{1,12})$/);
+      if (art && req.method === 'GET') return this.serveInputArtifact(node, Number(art[1]), url.searchParams.get('sessionId') ?? '', res);
     }
     throw new HttpError(404, 'not_found');
   }
@@ -1176,9 +1181,8 @@ export class Hub {
     if (kind === 'reasoning' && isExecutionDriver(agent)) throw new ToolError('invalid_spec', `reasoning tasks need an AI driver, not ${agent}`);
     const spec = validateSpec({ ...rawSpec, agent, workspace: typeof rawSpec.workspace === 'string' ? rawSpec.workspace : `jobs/${job.id}/${args.key ?? id}` } as Partial<SessionSpec>);
     const requires = validateRequires(args.requires);
-    if ((Array.isArray(args.dependsOn) && args.dependsOn.length) || (Array.isArray(args.inputs) && args.inputs.length)) {
-      throw new ToolError('invalid_spec', 'dependsOn and inputs are not supported yet');
-    }
+    const deps = this.resolveDependsOn(job, args.dependsOn);
+    const inputs = validateInputs(args.inputs, deps, (ref) => this.taskInJob(job.id, ref));
     let pin: string | null = null;
     if (args.nodeId !== undefined && args.nodeId !== null && args.nodeId !== '') {
       const n = this.store.get<NodeRow>('SELECT * FROM nodes WHERE id = ? AND tenant_id = ?', String(args.nodeId), ctx.tenantId);
@@ -1202,10 +1206,11 @@ export class Hub {
     const now = Date.now();
     this.store.tx(() => {
       this.store.run(`INSERT INTO tasks (id, tenant_id, job_id, key, title, kind, spec, requires, depends_on, inputs, node_id, account_id, status, max_attempts, created_by, created_at, updated_at)
-        VALUES (?,?,?,?,?,?,?,?,'[]','[]',?,?,'queued',?,?,?,?)`,
-        id, ctx.tenantId, job.id, args.key ?? null, title, kind, JSON.stringify(spec), JSON.stringify(requires), pin, accountId, maxAttempts, ctx.userId, now, now);
-      this.audit(ctx.tenantId, `user:${ctx.userId}`, 'task.create', id, { jobId: job.id, kind, agent });
-      this.startAttempt(this.task(id)!);
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'blocked',?,?,?,?)`,
+        id, ctx.tenantId, job.id, args.key ?? null, title, kind, JSON.stringify(spec), JSON.stringify(requires), JSON.stringify(deps.map((d) => d.id)), JSON.stringify(inputs),
+        pin, accountId, maxAttempts, ctx.userId, now, now);
+      this.audit(ctx.tenantId, `user:${ctx.userId}`, 'task.create', id, { jobId: job.id, kind, agent, dependsOn: deps.length });
+      this.evaluateDependencies(this.task(id)!);
     });
     this.schedule();
     return this.taskView(this.task(id)!);
@@ -1275,6 +1280,7 @@ export class Hub {
     const t = this.taskFor(ctx, String(args.taskId));
     if (t.status !== 'failed') throw new ToolError('invalid_state', `only failed tasks can be retried (task is ${t.status})`);
     if (this.job(t.job_id).status !== 'open') throw new ToolError('invalid_state', 'job is not open');
+    if ((JSON.parse(t.depends_on) as string[]).some((d) => this.task(d)?.status !== 'completed')) throw new ToolError('invalid_state', 'a dependency is no longer completed');
     const last = t.current_session_id ? this.session(t.current_session_id) : null;
     if (last && last.state === 'lost' && !this.isReleased(last.id)) {
       if (args.force !== true) throw new ToolError('previous_attempt_unconfirmed', 'the previous attempt was lost and may still run on its node; retry after it reconnects, or pass force: true');
@@ -1303,6 +1309,14 @@ export class Hub {
       if (t.current_session_id !== null || t.wait_reason !== NO_AI_NODE) this.updateTask(t.id, { status: 'queued', current_session_id: null, wait_reason: NO_AI_NODE });
       return;
     }
+    const inputs = this.resolveInputs(t);
+    if ('error' in inputs) {
+      this.updateTask(t.id, { status: 'failed', error: inputs.error, finished_at: Date.now(), wait_reason: null });
+      this.audit(t.tenant_id, 'hub', 'task.inputs_rejected', t.id, { error: inputs.error });
+      this.onTaskFinished(t.id);
+      return;
+    }
+    if (inputs.list.length) spec.inputs = inputs.list;
     const id = randomUUID();
     const now = Date.now();
     this.store.run(
@@ -1348,18 +1362,147 @@ export class Hub {
     }
     if (status === t.status && fields.wait_reason === t.wait_reason && !isTaskTerminal(status)) return;
     this.updateTask(t.id, fields);
+    if (isTaskTerminal(status)) this.onTaskFinished(t.id);
   }
 
   /** User/job cancellation is authoritative: the task is cancelled now; its attempt follows. */
-  private cancelTaskRow(t: TaskRow, reason: string): void {
+  private cancelTaskRow(stale: TaskRow, reason: string): void {
+    const t = this.task(stale.id)!; // re-read: a cascade may already have finished it
     if (isTaskTerminal(t.status)) return;
     this.updateTask(t.id, { status: 'cancelled', error: reason, finished_at: Date.now(), wait_reason: null });
     const s = t.current_session_id ? this.session(t.current_session_id) : null;
-    if (!s || isTerminal(s.state)) return;
+    if (s && !isTerminal(s.state)) this.cancelAttempt(s);
+    this.onTaskFinished(t.id);
+  }
+
+  private cancelAttempt(s: SessionRow): void {
     this.updateSession(s.id, { desired: 'cancelled' });
     this.store.run(`UPDATE instructions SET state = 'cancelled' WHERE session_id = ? AND state = 'queued'`, s.id);
     if (!s.node_id || s.state === 'queued') this.markTerminal(s, 'cancelled', 'cancelled_before_start');
     else this.enqueue(s.node_id, { type: 'cancel', sessionId: s.id });
+  }
+
+  /**
+   * O2b: a task runs once every dependency completed; if one failed or was cancelled, it is
+   * cancelled (and so are its own dependents). Otherwise it stays blocked.
+   */
+  private evaluateDependencies(t: TaskRow): void {
+    if (isTaskTerminal(t.status) || t.status !== 'blocked') return;
+    const deps = (JSON.parse(t.depends_on) as string[]).map((id) => this.task(id)!);
+    const broken = deps.find((d) => d.status === 'failed' || d.status === 'cancelled');
+    if (broken) return this.cancelTaskRow(t, `dependency ${broken.key ?? broken.id} failed`);
+    const pending = deps.filter((d) => d.status !== 'completed');
+    if (pending.length) {
+      const reason = `waiting for ${pending.map((d) => d.key ?? d.id).join(', ')}`;
+      if (t.wait_reason !== reason) this.updateTask(t.id, { wait_reason: reason });
+      return;
+    }
+    this.updateTask(t.id, { status: 'queued', wait_reason: null });
+    this.startAttempt(this.task(t.id)!);
+  }
+
+  /** I3: re-evaluate direct dependents when a task finishes (cascades through cancelTaskRow). */
+  private onTaskFinished(taskId: string): void {
+    const t = this.task(taskId)!;
+    const dependents = this.store.all<TaskRow>(`SELECT * FROM tasks WHERE job_id = ? AND status NOT IN ('completed','failed','cancelled') ORDER BY created_at`, t.job_id)
+      .filter((d) => (JSON.parse(d.depends_on) as string[]).includes(taskId));
+    for (const d of dependents) {
+      const fresh = this.task(d.id)!;
+      if (t.status === 'completed') this.evaluateDependencies(fresh);
+      else this.cancelTaskRow(fresh, `dependency ${t.key ?? t.id} failed`);
+    }
+  }
+
+  private taskInJob(jobId: string, ref: string): TaskRow | undefined {
+    return this.store.get<TaskRow>('SELECT * FROM tasks WHERE job_id = ? AND (id = ? OR key = ?)', jobId, ref, ref);
+  }
+
+  private resolveDependsOn(job: JobRow, raw: unknown): TaskRow[] {
+    if (raw === undefined || raw === null) return [];
+    if (!Array.isArray(raw) || raw.length > TASK_LIMITS.dependsOn) throw new ToolError('invalid_spec', `dependsOn must list at most ${TASK_LIMITS.dependsOn} tasks`);
+    const out = new Map<string, TaskRow>();
+    for (const ref of raw) {
+      // Only tasks that already exist in the SAME job: the graph is acyclic by construction.
+      const d = typeof ref === 'string' ? this.taskInJob(job.id, ref) : undefined;
+      if (!d || d.tenant_id !== job.tenant_id) throw new ToolError('not_found', `dependency ${String(ref).slice(0, 80)} not found in this job`);
+      out.set(d.id, d);
+    }
+    return [...out.values()];
+  }
+
+  /**
+   * I4 (resolve time): inputs come only from completed dependencies in the same tenant and job,
+   * from their completed attempt, stored in the Hub, within limits. The result is a fixed list.
+   */
+  private resolveInputs(t: TaskRow): { list: ResolvedInput[] } | { error: string } {
+    const inputs = JSON.parse(t.inputs) as TaskInput[];
+    const deps = JSON.parse(t.depends_on) as string[];
+    const list: ResolvedInput[] = [];
+    const seen = new Set<string>();
+    let total = 0;
+    for (const inp of inputs) {
+      const d = this.task(inp.fromTask);
+      if (!d || d.tenant_id !== t.tenant_id || d.job_id !== t.job_id || !deps.includes(d.id)) return { error: 'input_not_authorized: not a dependency in this job' };
+      if (d.status !== 'completed' || !d.current_session_id) return { error: `input_not_ready: ${d.key ?? d.id} has not completed` };
+      const src = this.session(d.current_session_id);
+      if (src.state !== 'completed' || src.tenant_id !== t.tenant_id || src.task_id !== d.id) return { error: `input_not_authorized: ${d.key ?? d.id} has no completed attempt` };
+      // Latest version of each path produced by that attempt.
+      const rows = this.store.all<{ id: number; path: string; size: number; sha256: string; inline: number }>(
+        `SELECT id, path, size, sha256, content IS NOT NULL AS inline FROM artifacts WHERE session_id = ? AND tenant_id = ? AND id IN (SELECT MAX(id) FROM artifacts WHERE session_id = ? GROUP BY path) ORDER BY path`,
+        src.id, t.tenant_id, src.id);
+      const wanted = rows.filter((r) => !inp.paths || inp.paths.some((p) => (p.endsWith('/') ? r.path.startsWith(p) : r.path === p)));
+      for (const p of inp.paths ?? []) {
+        if (!p.endsWith('/') && !rows.some((r) => r.path === p)) return { error: `input_missing: ${d.key ?? d.id} produced no ${p}` };
+      }
+      const dir = inp.as ?? `inputs/${d.key ?? d.id}`;
+      for (const r of wanted) {
+        if (!r.inline) return { error: `input_not_transferable: ${r.path} was not stored in the Hub (too large)` };
+        if (r.size > INPUT_LIMITS.fileBytes) return { error: `input_too_large: ${r.path} exceeds ${INPUT_LIMITS.fileBytes} bytes` };
+        const dest = `${dir}/${r.path}`;
+        if (!safeRelPath(dest)) return { error: `input_path_invalid: ${String(dest).slice(0, 120)}` };
+        if (seen.has(dest)) return { error: `input_path_conflict: ${dest.slice(0, 120)}` };
+        seen.add(dest);
+        total += r.size;
+        list.push({ artifactId: r.id, path: dest, size: r.size, sha256: r.sha256 });
+      }
+    }
+    if (list.length > INPUT_LIMITS.files) return { error: `input_limit: more than ${INPUT_LIMITS.files} files` };
+    if (total > INPUT_LIMITS.taskBytes) return { error: `input_limit: more than ${INPUT_LIMITS.taskBytes} bytes in total` };
+    return { list };
+  }
+
+  /**
+   * I4 (serve time): an artifact id is never a credential. Every request is re-authorized from
+   * the node token: the session is this node's live attempt, the artifact is in that attempt's
+   * resolved inputs, and it comes from a completed dependency in the same tenant and job. Every
+   * refusal is the same 404 (and audited); stored content is re-hashed before it is served.
+   */
+  private serveInputArtifact(node: NodeRow, artifactId: number, sessionId: string, res: http.ServerResponse): void {
+    const deny = (why: string) => {
+      this.audit(node.tenant_id, `node:${node.id}`, 'artifact.fetch_denied', String(artifactId), { sessionId: sessionId.slice(0, 64), why });
+      throw new HttpError(404, 'not_found');
+    };
+    const s = this.store.get<SessionRow>('SELECT * FROM sessions WHERE id = ? AND tenant_id = ?', sessionId, node.tenant_id);
+    if (!s || s.node_id !== node.id) return deny('session not assigned to this node');
+    if (!['assigned', 'running', 'resuming'].includes(s.state) || s.desired === 'cancelled') return deny(`session ${s.state}`);
+    const input = ((JSON.parse(s.spec) as SessionSpec).inputs ?? []).find((i) => i.artifactId === artifactId);
+    if (!input) return deny('artifact not among the session inputs');
+    const t = s.task_id ? this.task(s.task_id) : undefined;
+    const a = this.store.get<{ id: number; tenant_id: string; session_id: string; size: number; sha256: string; content: string | null }>('SELECT * FROM artifacts WHERE id = ?', artifactId);
+    if (!t || !a || a.tenant_id !== s.tenant_id || a.tenant_id !== t.tenant_id) return deny('tenant mismatch');
+    const src = this.session(a.session_id);
+    const dep = src?.task_id ? this.task(src.task_id) : undefined;
+    if (!dep || dep.job_id !== t.job_id || dep.tenant_id !== t.tenant_id || !(JSON.parse(t.depends_on) as string[]).includes(dep.id) || dep.current_session_id !== src.id || dep.status !== 'completed') {
+      return deny('artifact is not from a completed dependency in this job');
+    }
+    const bytes = a.content === null ? null : Buffer.from(a.content, 'base64');
+    if (!bytes || bytes.length !== a.size || a.size !== input.size || a.sha256 !== input.sha256 || createHash('sha256').update(bytes).digest('hex') !== a.sha256) {
+      this.audit(node.tenant_id, 'hub', 'artifact.corrupt', String(artifactId), { sessionId: s.id });
+      throw new HttpError(404, 'not_found');
+    }
+    this.audit(node.tenant_id, `node:${node.id}`, 'artifact.transfer', String(artifactId), { taskId: t.id, fromTaskId: dep.id, fromNodeId: src.node_id, toNodeId: node.id, size: a.size });
+    res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': String(bytes.length), 'x-fleet-sha256': a.sha256, 'cache-control': 'no-store' });
+    res.end(bytes);
   }
 
   /** Why a task's queued attempt has no node yet (shown as the task's wait_reason). */
@@ -1748,4 +1891,28 @@ export function extractUsage(contentType: string, body: string): { input: number
     }
   }
   return { input, output };
+}
+
+/** O2b: shape of task inputs; each must reference a task listed in dependsOn. */
+function validateInputs(raw: unknown, deps: { id: string }[], find: (ref: string) => { id: string } | undefined): TaskInput[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw) || raw.length > TASK_LIMITS.inputs) throw new ToolError('invalid_spec', `inputs must list at most ${TASK_LIMITS.inputs} entries`);
+  return raw.map((x: any) => {
+    const from = typeof x?.fromTask === 'string' ? find(x.fromTask) : undefined;
+    if (!from || !deps.some((d) => d.id === from.id)) throw new ToolError('invalid_spec', 'inputs.fromTask must be a task listed in dependsOn');
+    const out: TaskInput = { fromTask: from.id };
+    if (x.paths !== undefined) {
+      if (!Array.isArray(x.paths) || x.paths.length > 100) throw new ToolError('invalid_spec', 'inputs.paths must be a list');
+      out.paths = x.paths.map((p: unknown) => {
+        const bare = typeof p === 'string' && p.endsWith('/') ? p.slice(0, -1) : p;
+        if (!safeRelPath(bare)) throw new ToolError('invalid_spec', `bad input path: ${String(p).slice(0, 80)}`);
+        return p as string;
+      });
+    }
+    if (x.as !== undefined) {
+      if (!safeRelPath(x.as, 200)) throw new ToolError('invalid_spec', `bad input destination: ${String(x.as).slice(0, 80)}`);
+      out.as = x.as;
+    }
+    return out;
+  });
 }

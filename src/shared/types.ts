@@ -44,7 +44,22 @@ export interface SessionSpec {
   /** Scripted driver only: number of model calls and delay between them. */
   steps?: number;
   stepDelayMs?: number;
+  /**
+   * O2b, set by the Hub only: dependency artifacts the node stages into the workspace before the
+   * driver starts. Each is fetched with the node token and re-authorized by the Hub per request.
+   */
+  inputs?: ResolvedInput[];
 }
+
+export interface ResolvedInput {
+  artifactId: number;
+  /** Destination, relative to the workspace (validated on both sides). */
+  path: string;
+  size: number;
+  sha256: string;
+}
+
+export const INPUT_LIMITS = { fileBytes: 256 * 1024, taskBytes: 4 * 1024 * 1024, files: 100 };
 
 export type QuotaSource =
   | 'reset_header'
@@ -123,6 +138,8 @@ export interface SessionAssignment {
   gatewayToken?: string;
   spec: SessionSpec;
   checkpoint?: unknown;
+  /** Agent-local (persisted with the assignment): inputs were staged and verified once. */
+  inputsStaged?: boolean;
 }
 
 export type NodeCommandPayload =

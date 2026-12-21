@@ -100,6 +100,31 @@ describe('Docker node (R4) — real container', { skip: enabled ? false : 'set F
     assert.equal((await f.owner.call<any[]>('fleet_nodes_list')).filter((x) => x.name === name).length, 1, 'no duplicate enrollment');
     await sleep(200);
   });
+
+  it('O1/O2b: a two-task job crosses nodes — the container produces, a host node consumes the verified file', async () => {
+    const id = (await nodeInfo()).id;
+    const caps = await f.waitFor(async () => (await f.owner.call<any[]>('fleet_capabilities', { nodeId: id }))[0], 'docker capabilities');
+    assert.match(caps.tools.find((t: any) => t.name === 'python3')?.version ?? '', /^3\.12\./, 'python3 probed inside the container');
+    assert.deepEqual(caps.resources.labels, { docker: 'true' });
+    assert.deepEqual(caps.ai, [], 'no AI in the container');
+    await f.addNode({ name: 'host', labels: { host: 'mac' } });
+    const job = await f.owner.call('job_create', { title: 'docker → host' });
+    const a = await f.owner.call('task_create', { jobId: job.id, key: 'produce', title: 'produce in Docker', kind: 'execution', requires: { labels: { docker: 'true' } },
+      spec: { prompt: 'write report/data.json\n<<<\n{"rows": 3}\n>>>\nrun python3 -c "import json; print(json.load(open(\'report/data.json\')))"\n' } });
+    const b = await f.owner.call('task_create', { jobId: job.id, key: 'consume', title: 'consume on host', kind: 'execution', requires: { labels: { host: 'mac' } },
+      dependsOn: ['produce'], inputs: [{ fromTask: 'produce', paths: ['report/data.json'] }],
+      spec: { prompt: 'run python3 -c "import json; print(\'rows:\', json.load(open(\'inputs/produce/report/data.json\'))[\'rows\'])"\n' } });
+    const wait = await f.owner.call('task_wait', { taskIds: [a.id, b.id], mode: 'all', timeoutMs: 30_000 });
+    assert.equal(wait.satisfied, true);
+    const [ta, tb] = wait.done;
+    assert.equal(ta.status, 'completed', ta.error ?? '');
+    assert.equal(tb.status, 'completed', tb.error ?? '');
+    assert.equal(ta.session.nodeId, id);
+    assert.equal(tb.session.nodeId, f.nodeIds.get('host'));
+    assert.match(tb.summary, /rows: 3/);
+    const transfer = f.hub.store.all<{ data: string }>(`SELECT data FROM audit WHERE action = 'artifact.transfer'`).map((r) => JSON.parse(r.data));
+    assert.deepEqual(transfer.map((t) => [t.fromNodeId, t.toNodeId]), [[id, f.nodeIds.get('host')]]);
+  });
 });
 
 // Mode B is a disabled extension (owner decision 2026-12-21): runs only with FLEET_EXT_HUB_API=1 as well.

@@ -103,3 +103,5 @@ export function statusFromSession(state: SessionState): TaskStatus {
       return 'running';
   }
 }
+
+export { safeRelPath } from '../shared/paths.ts';
