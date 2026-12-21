@@ -10,7 +10,8 @@ export class HttpError extends Error {
   }
 }
 
-export async function readRaw(req: IncomingMessage, limit = 5_000_000): Promise<Buffer> {
+/** Buffer.concat always allocates a fresh (non-shared) ArrayBuffer, so the body is a valid BodyInit. */
+export async function readRaw(req: IncomingMessage, limit = 5_000_000): Promise<Buffer<ArrayBuffer>> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {

@@ -4,11 +4,19 @@
   "private": true,
   "type": "module",
   "description": "AI Fleet prototype: Hub, Native Node Agent, MCP, A/B execution modes",
-  "engines": { "node": ">=24" },
+  "engines": {
+    "node": ">=24"
+  },
   "scripts": {
+    "typecheck": "tsc --noEmit -p .",
     "test": "node --disable-warning=ExperimentalWarning --test --test-reporter=spec \"test/**/*.test.ts\"",
+    "check": "npm run typecheck && npm test",
     "ab-eval": "node --disable-warning=ExperimentalWarning scripts/ab-eval.ts",
     "hub": "node --disable-warning=ExperimentalWarning src/hub/main.ts",
     "agent": "node --disable-warning=ExperimentalWarning src/agent/main.ts"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "typescript": "7.1.2"
   }
 }

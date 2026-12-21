@@ -9,9 +9,11 @@ Two interchangeable execution modes share one agent, protocol and session lifecy
 
 Design and results: [docs/README.md](docs/README.md) · recommendation: [docs/ab-evaluation.md](docs/ab-evaluation.md).
 
-## Run (Node ≥ 24, no dependencies)
+## Run (Node ≥ 24, no runtime dependencies)
 
 ```sh
+npm ci                      # dev tooling only: typescript, @types/node (pinned)
+npm run check               # typecheck + tests (what CI runs)
 npm test                    # unit, security and A/B scenario tests
 npm run ab-eval -- 3        # A/B comparison table (3 runs per scenario/mode)
 

@@ -27,4 +27,4 @@ possible or reliable, not what is permitted.
 | L6 | Quota pauses for *other* sessions on an exhausted account take effect at their next step boundary, not instantly | Acceptable; real CLIs get an interrupt |
 | L7 | `node_subscription` usage reporting depends on what the CLI emits | Report "unknown" honestly; no cost estimate for subscriptions |
 | L8 | Approvals, scoped orchestrator tokens and the PWA are not implemented | Gaps G3, G4, G6 in architecture-review.md |
-| L9 | No typecheck runs: the project has no dependencies, and `tsc` would be a new devDependency | Add `typescript` + `@types/node` (needs approval) |
+| L9 | ~~No typecheck~~ **Resolved in V1**: `npm run typecheck` (TypeScript 7.1.2, strict) runs locally and in GitHub Actions CI. CI only runs once the repository is pushed to a GitHub remote | — |
