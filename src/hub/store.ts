@@ -109,6 +109,8 @@ export class Store {
     this.ensureColumn('nodes', 'boot_id', 'TEXT');
     this.ensureColumn('sessions', 'task_id', 'TEXT');
     this.allowJobTokens();
+    this.ensureColumn('jobs', 'grant', 'TEXT');
+    this.ensureColumn('jobs', 'orchestrator_task_id', 'TEXT');
     this.db.exec('CREATE INDEX IF NOT EXISTS sessions_task ON sessions (task_id)');
     // I2: at most one live execution attempt per task, enforced by the database itself.
     this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS sessions_task_active ON sessions (task_id)

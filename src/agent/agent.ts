@@ -80,6 +80,8 @@ interface LocalSession {
   pauseReason: PauseReason;
   /** Session-scoped token for the node MCP server; lets an AI CLI report only on itself. */
   localToken: string;
+  /** O4: the orchestrator's job-scoped Fleet MCP token for the current turn (memory only). */
+  fleetToken?: string;
 }
 
 /**
@@ -464,6 +466,13 @@ export class NodeAgent {
       mcp: this.mcpUrl ? { url: this.mcpUrl, token: s.localToken } : undefined,
     };
     const inputs = s.assignment.spec.inputs ?? [];
+    // O4: an orchestrator turn gets a fresh job token from the Hub (the previous one is revoked).
+    const fleet = s.assignment.spec.role === 'orchestrator'
+      ? this.fetchFleetToken(s.id).then((f) => {
+        s.fleetToken = f.token;
+        ctx.fleet = { url: `${this.opts.hubUrl}/mcp`, token: f.token, tools: f.tools };
+      })
+      : Promise.resolve();
     const staged = inputs.length && !s.assignment.inputsStaged
       ? stageInputs(s.assignment.spec.workspace, inputs, (id) => this.fetchInput(s.id, id)).then((n) => {
         s.assignment.inputsStaged = true;
@@ -471,10 +480,21 @@ export class NodeAgent {
         this.emit(s, 'progress', { text: `staged ${inputs.length} input file(s) (${n} fetched, SHA-256 verified)`, action: 'inputs', files: inputs.length });
       })
       : Promise.resolve();
-    staged.then(() => driver.run(ctx)).then(
+    Promise.all([staged, fleet]).then(() => driver.run(ctx)).then(
       (o) => this.finish(s, o),
       (err) => this.finish(s, { kind: 'failed', error: String((err as Error)?.message ?? err) }),
     );
+  }
+
+  private async fetchFleetToken(sessionId: string): Promise<{ token: string; tools: string[] }> {
+    if (this.partitioned) throw new Error('orchestrator_token_unavailable: network_partition');
+    const res = await fetch(`${this.opts.hubUrl}/node/v1/sessions/${encodeURIComponent(sessionId)}/fleet-token`, {
+      method: 'POST', headers: { authorization: `Bearer ${this.opts.token}`, 'content-type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) throw new Error(`orchestrator_token_unavailable: hub refused (${res.status})`);
+    const body = (await res.json()) as { token?: unknown; tools?: unknown };
+    if (typeof body.token !== 'string' || !Array.isArray(body.tools)) throw new Error('orchestrator_token_unavailable: bad response');
+    return { token: body.token, tools: body.tools.filter((t): t is string => typeof t === 'string' && /^[a-z_]{1,64}$/.test(t)) };
   }
 
   /** O2b: one dependency artifact, authorized by the Hub for THIS node's session only. */
@@ -574,7 +594,7 @@ export class NodeAgent {
   private redact(v: unknown, s: LocalSession): unknown {
     if (typeof v === 'string') {
       let out = v;
-      const secrets = [s.assignment.gatewayToken, s.localToken, this.opts.token,
+      const secrets = [s.assignment.gatewayToken, s.localToken, s.fleetToken, this.opts.token,
         ...Object.values(this.opts.localAccounts).map((a) => a.token)].filter((x): x is string => !!x && x.length >= 8);
       for (const secret of secrets) out = out.split(secret).join('[REDACTED]');
       for (const re of this.redactors) out = out.replace(re, '[REDACTED]');

@@ -49,6 +49,8 @@ export interface SessionSpec {
    * driver starts. Each is fetched with the node token and re-authorized by the Hub per request.
    */
   inputs?: ResolvedInput[];
+  /** Set by the Hub only: this session is the job's orchestrator (gets the Fleet MCP with a job token). */
+  role?: 'orchestrator';
 }
 
 export interface ResolvedInput {
@@ -221,6 +223,8 @@ export interface JobGrant {
   maxTasks: number;
   allowedNodeIds?: string[];
   allowedAccountIds?: string[];
+  /** Internal: the orchestrator session a token was issued to (revoked when it stops). */
+  sessionId?: string;
 }
 
 /** O2b: files from a completed dependency, staged into this task's workspace before it starts. */

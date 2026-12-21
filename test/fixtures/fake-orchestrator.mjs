@@ -1,0 +1,91 @@
+// Fake orchestrator CLI (stands in for `claude -p` as an orchestrator; no model, no quota).
+// It behaves like the real CLI towards the agent (stream-json on stdout, SIGINT = stop) and like an
+// orchestrating AI towards the Hub: it reads the --mcp-config it was given and calls the Fleet MCP
+// tools with the job-scoped token in that file.
+// Usage (via ClaudeCodeDriver binArgs): node fake-orchestrator.mjs <plan> [--record=<file>] [--hold-ms=N] -- <claude args…>
+//   plans: pipeline | forbidden | hold
+import { readFileSync, writeFileSync } from 'node:fs';
+
+const [plan, ...rest] = process.argv.slice(2);
+const opt = (name) => rest.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
+const arg = (name) => { const i = rest.indexOf(name); return i >= 0 ? rest[i + 1] : undefined; };
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+process.on('SIGINT', () => process.exit(130));
+
+const prompt = arg('-p') ?? '';
+const resumed = arg('--resume');
+const sid = resumed ?? `orch-${Math.random().toString(36).slice(2, 10)}`;
+const jobId = prompt.match(/Job id: ([\w-]+)\./)?.[1];
+const configPath = arg('--mcp-config');
+const config = configPath ? JSON.parse(readFileSync(configPath, 'utf8')) : { mcpServers: {} };
+const fleet = config.mcpServers?.fleet;
+const allowedTools = (() => { const i = rest.indexOf('--allowedTools'); return i < 0 ? [] : rest.slice(i + 1).filter((a) => !a.startsWith('--')); })();
+const calls = [];
+
+let rpcId = 0;
+async function call(name, args = {}) {
+  const res = await fetch(fleet.url, {
+    method: 'POST', headers: { ...fleet.headers, 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: ++rpcId, method: 'tools/call', params: { name, arguments: args } }),
+  });
+  if (!res.ok) { calls.push({ name, http: res.status }); return { error: `http_${res.status}` }; }
+  const body = await res.json();
+  if (body.error) { calls.push({ name, rpc: body.error.code }); return { error: `rpc_${body.error.code}` }; }
+  const r = body.result;
+  calls.push({ name, ok: !r.isError, ...(r.isError ? { error: r.structuredContent.error } : {}) });
+  return r.isError ? { error: r.structuredContent.error } : r.structuredContent.result;
+}
+
+const record = () => {
+  const file = opt('record');
+  if (!file) return;
+  const token = fleet?.headers?.Authorization?.replace(/^Bearer /, '') ?? '';
+  writeFileSync(file, JSON.stringify({
+    plan, jobId, resumed: !!resumed, servers: Object.keys(config.mcpServers ?? {}), allowedTools, configPath,
+    tokenPrefix: token.slice(0, 4), tokenInArgv: !!token && process.argv.some((a) => a.includes(token)), calls,
+  }));
+};
+
+out({ type: 'system', subtype: 'init', session_id: sid, apiKeySource: 'none', model: 'fake-orchestrator' });
+const say = (text) => out({ type: 'assistant', session_id: sid, message: { role: 'assistant', content: [{ type: 'text', text }] } });
+const finish = (text) => {
+  record();
+  out({ type: 'result', subtype: 'success', is_error: false, result: text, session_id: sid, terminal_reason: 'completed', usage: { input_tokens: 0, output_tokens: 0 } });
+  process.exit(0);
+};
+
+if (!fleet || !jobId) {
+  record();
+  out({ type: 'result', subtype: 'error', is_error: true, result: 'no fleet MCP server or job id', session_id: sid });
+  process.exit(1);
+}
+
+if (plan === 'pipeline') {
+  const caps = await call('fleet_capabilities');
+  say(`found ${caps.length} node(s)`);
+  const gen = await call('task_create', {
+    jobId, key: 'gen', title: 'generate numbers', kind: 'execution', requires: { tools: ['python3'] },
+    spec: { prompt: `run python3 -c "import json; json.dump([1, 2, 3, 4], open('nums.json', 'w'))"\n` },
+  });
+  const sum = await call('task_create', {
+    jobId, key: 'sum', title: 'sum numbers', kind: 'execution', dependsOn: ['gen'], inputs: [{ fromTask: 'gen', paths: ['nums.json'] }],
+    spec: { prompt: `run python3 -c "import json; print('sum =', sum(json.load(open('inputs/gen/nums.json'))))"\n` },
+  });
+  const waited = await call('task_wait', { taskIds: [gen.id, sum.id], mode: 'all', timeoutMs: 30000 });
+  const r = await call('task_result', { taskId: sum.id });
+  say(`tasks finished: ${waited.done.map((t) => `${t.key}=${t.status}`).join(', ')}`);
+  finish(`orchestrated 2 tasks; ${r.summary?.replace(/^Output:\n/, '') ?? r.error}`);
+} else if (plan === 'forbidden') {
+  // An orchestrator trying to escalate: every one of these must fail.
+  for (const [name, args] of [['session_create', {}], ['accounts_list', {}], ['account_register', { provider: 'x', mode: 'node_subscription', label: 'x' }],
+    ['fleet_enrollment_code_create', {}], ['job_create', { title: 'x' }], ['job_list', {}]]) await call(name, args);
+  await call('task_create', { jobId: 'not-my-job', title: 'x', kind: 'execution', spec: { prompt: 'run python3 -V\n' } });
+  finish(`escalation attempts: ${calls.filter((c) => !c.ok).length}/${calls.length} refused`);
+} else if (plan === 'hold') {
+  const until = Date.now() + Number(opt('hold-ms') ?? 60000);
+  await call('fleet_capabilities');
+  while (Date.now() < until) await new Promise((r) => setTimeout(r, 100));
+  finish('held');
+} else {
+  finish(`unknown plan ${plan}`);
+}

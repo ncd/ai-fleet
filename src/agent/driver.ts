@@ -36,6 +36,11 @@ export interface DriverContext {
   pauseReason(): PauseReason;
   /** Node-level MCP endpoint scoped to this session (report_progress etc.), for AI CLIs. */
   mcp?: { url: string; token: string };
+  /**
+   * O4: the Hub's Fleet MCP for an orchestrator session — a job-scoped token (never an owner token)
+   * and the only tools the CLI may call. Held in memory; never persisted.
+   */
+  fleet?: { url: string; token: string; tools: string[] };
 }
 
 export interface ArtifactReport {

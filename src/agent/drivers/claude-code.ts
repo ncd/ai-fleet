@@ -19,6 +19,8 @@ import type { DriverContext, DriverOutcome, SessionDriver, UsageReport } from '.
 export const NODE_MCP_SERVER = 'fleet-node';
 /** The only MCP tool an AI session gets from the node (least privilege). */
 export const NODE_MCP_ALLOWED_TOOLS = [`mcp__${NODE_MCP_SERVER}__session_report_progress`];
+/** O4: the Hub's Fleet MCP server, given only to orchestrator sessions (job-scoped token). */
+export const FLEET_MCP_SERVER = 'fleet';
 
 export interface ClaudeCodeDriverOptions {
   bin?: string;
@@ -51,14 +53,23 @@ export class ClaudeCodeDriver implements SessionDriver {
     if (ctx.spec.model) args.push('--model', ctx.spec.model);
 
     let tmp: string | null = null;
-    if (ctx.mcp) {
+    if (ctx.mcp || ctx.fleet) {
+      // Tokens go into a 0600 file in a private temp dir (never argv), deleted after the turn.
       tmp = await mkdtemp(path.join(tmpdir(), 'fleet-mcp-'));
       const file = path.join(tmp, 'mcp.json');
-      await writeFile(file, JSON.stringify({
-        mcpServers: { [NODE_MCP_SERVER]: { type: 'http', url: ctx.mcp.url, headers: { Authorization: `Bearer ${ctx.mcp.token}` } } },
-      }), { mode: 0o600 });
-      // Only our node server (not the user's other MCP servers), and only its progress tool.
-      args.push('--mcp-config', file, '--strict-mcp-config', '--allowedTools', ...NODE_MCP_ALLOWED_TOOLS);
+      const servers: Record<string, unknown> = {};
+      const allowed: string[] = [];
+      if (ctx.mcp) {
+        servers[NODE_MCP_SERVER] = { type: 'http', url: ctx.mcp.url, headers: { Authorization: `Bearer ${ctx.mcp.token}` } };
+        allowed.push(...NODE_MCP_ALLOWED_TOOLS);
+      }
+      if (ctx.fleet) {
+        servers[FLEET_MCP_SERVER] = { type: 'http', url: ctx.fleet.url, headers: { Authorization: `Bearer ${ctx.fleet.token}` } };
+        allowed.push(...ctx.fleet.tools.map((t) => `mcp__${FLEET_MCP_SERVER}__${t}`));
+      }
+      await writeFile(file, JSON.stringify({ mcpServers: servers }), { mode: 0o600 });
+      // Only our servers (not the user's other MCP servers), and only the listed tools.
+      args.push('--mcp-config', file, '--strict-mcp-config', '--allowedTools', ...allowed);
     }
 
     // The workspace may not exist yet (relative workspaces are created on first use).

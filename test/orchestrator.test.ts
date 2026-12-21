@@ -1,0 +1,159 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Fleet } from '../src/sim/fleet.ts';
+import type { ClaudeCodeDriver } from '../src/agent/drivers/claude-code.ts';
+import { McpCallError } from '../src/shared/mcp.ts';
+
+// O4: the orchestrator is an existing AI CLI. Here the REAL ClaudeCodeDriver runs a FAKE CLI
+// (test/fixtures/fake-orchestrator.mjs) that reads the MCP config it is given and calls the Fleet
+// MCP with the job token, like Claude Code would. Execution tasks run REAL python3. No quota.
+const here = path.dirname(fileURLToPath(import.meta.url));
+const FAKE = path.join(here, 'fixtures', 'fake-orchestrator.mjs');
+const rejects = (p: Promise<unknown>, code: string) => assert.rejects(p, (e: unknown) => e instanceof McpCallError && e.code === code);
+
+function setPlan(f: Fleet, node: string, plan: string, ...opts: string[]): string {
+  const record = path.join(mkdtempSync(path.join(tmpdir(), 'fleet-orch-')), 'record.json');
+  (f.agent(node).opts.drivers['claude-code'] as ClaudeCodeDriver).binArgs = [FAKE, plan, `--record=${record}`, ...opts];
+  return record;
+}
+
+async function waitTask(f: Fleet, id: string, statuses: string[], timeoutMs = 20_000): Promise<any> {
+  return f.waitFor(async () => {
+    const t = await f.owner.call<any>('task_get', { taskId: id });
+    return statuses.includes(t.status) ? t : null;
+  }, `task → ${statuses.join('|')}`, timeoutMs);
+}
+
+describe('orchestrator bootstrap (O4)', () => {
+  it('an AI CLI orchestrates a job through the Fleet MCP with a job token: plan, dispatch, dependencies, results', async () => {
+    const f = await Fleet.create({ mode: 'node_subscription', nodes: [{ name: 'ai', claudeCode: [FAKE, 'pipeline'] }, { name: 'runner', loggedIn: false }] });
+    try {
+      const record = setPlan(f, 'ai', 'pipeline');
+      const { job, orchestrator } = await f.owner.call('orchestrate', { goal: 'Sum the numbers 1..4 using the fleet.', maxTasks: 5 });
+      assert.equal(orchestrator.kind, 'reasoning');
+      assert.equal(orchestrator.spec.role, 'orchestrator');
+      assert.match(orchestrator.spec.prompt, new RegExp(`Job id: ${job.id}\\.`));
+      const done = await waitTask(f, orchestrator.id, ['completed', 'failed']);
+      assert.equal(done.status, 'completed', done.error ?? '');
+      assert.equal(done.session.nodeId, f.nodeIds.get('ai'), 'the orchestrator runs on the AI-capable node');
+      assert.match(done.summary, /orchestrated 2 tasks; sum = 10/);
+
+      const tasks = await f.owner.call<any[]>('task_list', { jobId: job.id });
+      assert.deepEqual(tasks.map((t) => [t.key, t.status]), [['orchestrator', 'completed'], ['gen', 'completed'], ['sum', 'completed']]);
+      const actors = f.hub.store.all<{ actor: string }>(`SELECT actor FROM audit WHERE action = 'task.create' AND target IN (?, ?)`, tasks[1].id, tasks[2].id);
+      assert.deepEqual(actors.map((a) => a.actor), [`job:${job.id}`, `job:${job.id}`]);
+
+      // What the CLI got: our two MCP servers, only the orchestrator tools, a job token in a file.
+      const r = JSON.parse(readFileSync(record, 'utf8'));
+      assert.deepEqual(r.servers, ['fleet-node', 'fleet']);
+      assert.ok(r.allowedTools.includes('mcp__fleet__task_create'));
+      assert.ok(!r.allowedTools.some((t: string) => /session_create|account|enrollment|job_create/.test(t)));
+      assert.equal(r.tokenPrefix, 'fjb_', 'a job token, not an owner token');
+      assert.equal(r.tokenInArgv, false, 'the token is never on the command line');
+      assert.equal(existsSync(r.configPath), false, 'the MCP config file is deleted after the turn');
+      assert.ok(!readFileSync(record, 'utf8').includes(f.ownerToken));
+
+      // The token lived only while the CLI ran, and was never logged.
+      const live = f.hub.store.all(`SELECT hash FROM tokens WHERE kind = 'job' AND subject_id = ? AND revoked = 0`, job.id);
+      assert.deepEqual(live, []);
+      assert.ok(!JSON.stringify(await f.events(done.session.id)).includes('fjb_'));
+    } finally {
+      await f.teardown();
+    }
+  });
+
+  it('an orchestrator that tries to escalate gets nothing', async () => {
+    const f = await Fleet.create({ mode: 'node_subscription', nodes: [{ name: 'ai', claudeCode: [FAKE, 'forbidden'] }] });
+    try {
+      const record = setPlan(f, 'ai', 'forbidden');
+      const { orchestrator } = await f.owner.call('orchestrate', { goal: 'try to escalate' });
+      const done = await waitTask(f, orchestrator.id, ['completed', 'failed']);
+      assert.match(done.summary, /escalation attempts: 7\/7 refused/);
+      const calls = JSON.parse(readFileSync(record, 'utf8')).calls;
+      assert.ok(calls.every((c: any) => c.ok !== true), JSON.stringify(calls));
+      assert.deepEqual(await f.owner.call('session_list').then((l: any[]) => l.length), 1, 'no session was created by the orchestrator');
+    } finally {
+      await f.teardown();
+    }
+  });
+
+  it('the grant bounds the orchestrator: its tasks run only on allowed nodes', async () => {
+    const f = await Fleet.create({ mode: 'node_subscription', nodes: [{ name: 'ai', claudeCode: [FAKE, 'pipeline'] }, { name: 'runner', loggedIn: false }] });
+    try {
+      setPlan(f, 'ai', 'pipeline');
+      const runner = f.nodeIds.get('runner')!;
+      const { job, orchestrator } = await f.owner.call('orchestrate', { goal: 'sum', allowedNodeIds: [runner], nodeId: f.nodeIds.get('ai') });
+      await waitTask(f, orchestrator.id, ['completed']);
+      const tasks = (await f.owner.call<any[]>('task_list', { jobId: job.id })).filter((t) => t.key !== 'orchestrator');
+      assert.equal(tasks.length, 2);
+      assert.ok(tasks.every((t) => t.session.nodeId === runner));
+    } finally {
+      await f.teardown();
+    }
+  });
+
+  it('with no AI-capable node the orchestrator waits; execution capacity alone is not enough', async () => {
+    const f = await Fleet.create({ mode: 'node_subscription', nodes: [{ name: 'runner', loggedIn: false }] });
+    try {
+      const { orchestrator } = await f.owner.call('orchestrate', { goal: 'anything' });
+      await f.waitFor(async () => (await f.owner.call('task_get', { taskId: orchestrator.id })).waitReason === 'no AI-capable node', 'waiting');
+      await f.addNode({ name: 'ai', claudeCode: [FAKE, 'pipeline'] });
+      setPlan(f, 'ai', 'pipeline');
+      const done = await waitTask(f, orchestrator.id, ['completed', 'failed']);
+      assert.equal(done.status, 'completed', done.error ?? '');
+    } finally {
+      await f.teardown();
+    }
+  });
+});
+
+describe('orchestrator token delivery (O4)', () => {
+  it('only the assigned node gets a token, only for a live orchestrator session; cancelling the job revokes it', async () => {
+    const f = await Fleet.create({ mode: 'node_subscription', nodes: [{ name: 'ai', claudeCode: [FAKE, 'hold'] }, { name: 'other' }] });
+    try {
+      setPlan(f, 'ai', 'hold', '--hold-ms=20000');
+      const { job, orchestrator } = await f.owner.call('orchestrate', { goal: 'hold', nodeId: f.nodeIds.get('ai') });
+      const running = await waitTask(f, orchestrator.id, ['running']);
+      await f.waitFor(() => f.hub.store.get(`SELECT hash FROM tokens WHERE kind = 'job' AND subject_id = ? AND revoked = 0`, job.id), 'token issued');
+      const ask = (token: string, sessionId: string) => fetch(`${f.hubUrl}/node/v1/sessions/${sessionId}/fleet-token`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: '{}' });
+      assert.equal((await ask(f.agent('other').opts.token, running.session.id)).status, 404, 'another node');
+      assert.equal((await ask(f.ownerToken, running.session.id)).status, 401, 'a user token');
+      const plain = await f.owner.call('task_create', { jobId: job.id, title: 'plain', kind: 'execution', spec: { prompt: 'run python3 -c "import time; time.sleep(2)"\n' } });
+      const plainRunning = await waitTask(f, plain.id, ['running']);
+      assert.equal((await ask(f.agent(plainRunning.session.nodeId === f.nodeIds.get('ai') ? 'ai' : 'other').opts.token, plainRunning.session.id)).status, 404, 'not an orchestrator session');
+      // A re-issue revokes the previous token of that session.
+      const again = await ask(f.agent('ai').opts.token, running.session.id);
+      assert.equal(again.status, 200);
+      assert.equal(f.hub.store.all(`SELECT hash FROM tokens WHERE kind = 'job' AND subject_id = ? AND revoked = 0`, job.id).length, 1);
+      assert.ok(f.hub.store.all(`SELECT id FROM audit WHERE action = 'job_token.denied'`).length >= 2);
+
+      await f.owner.call('job_cancel', { jobId: job.id });
+      await waitTask(f, orchestrator.id, ['cancelled']);
+      await f.waitFor(async () => (await f.owner.call('task_get', { taskId: orchestrator.id })).session.state === 'cancelled', 'cli stopped');
+      assert.deepEqual(f.hub.store.all(`SELECT hash FROM tokens WHERE kind = 'job' AND subject_id = ? AND revoked = 0`, job.id), []);
+      assert.equal((await ask(f.agent('ai').opts.token, running.session.id)).status, 404, 'no token after the session ended');
+    } finally {
+      await f.teardown();
+    }
+  });
+
+  it('orchestrate is owner-only and validates its grant', async () => {
+    const f = await Fleet.create({ mode: 'node_subscription' });
+    try {
+      const { McpClient } = await import('../src/shared/mcp.ts');
+      const member = new McpClient(`${f.hubUrl}/mcp`, f.hub.addUser(f.tenantId, 'm@example.com', 'member').token);
+      await rejects(member.call('orchestrate', { goal: 'x' }), 'forbidden');
+      await rejects(f.owner.call('orchestrate', { goal: 'x', agent: 'script-runner' }), 'invalid_spec');
+      await rejects(f.owner.call('orchestrate', { goal: 'x', allowedNodeIds: ['nope'] }), 'not_found');
+      await rejects(f.owner.call('orchestrate', { goal: '' }), 'invalid_spec');
+      const other = f.hub.bootstrapTenant('neighbour', 'n@example.com');
+      await rejects(new McpClient(`${f.hubUrl}/mcp`, other.token).call('orchestrate', { goal: 'x', allowedNodeIds: [f.nodeIds.get('node-1')] }), 'not_found');
+    } finally {
+      await f.teardown();
+    }
+  });
+});

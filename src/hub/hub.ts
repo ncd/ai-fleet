@@ -7,6 +7,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Store } from './store.ts';
 import { assertMasterKey, decryptSecret, encryptSecret } from './secrets.ts';
 import { buildHubTools } from './tools.ts';
+import { ORCHESTRATOR_KEY, orchestratorBrief } from './orchestrator.ts';
 import { requirementText, safeRelPath, satisfies, statusFromSession, TASK_KEY, TASK_LIMITS, validateRequires } from './tasks.ts';
 import { applySignal, isAvailable, parseRateLimit, type QuotaState } from '../shared/quota.ts';
 import { HttpError, readJson, readRaw, requestToken, sendJson } from '../shared/http.ts';
@@ -92,7 +93,10 @@ interface SessionRow {
   pin_node_id: string | null;
   task_id: string | null;
 }
-interface JobRow { id: string; tenant_id: string; title: string; status: 'open' | 'closed' | 'cancelled'; created_by: string; created_at: number; updated_at: number }
+interface JobRow {
+  id: string; tenant_id: string; title: string; status: 'open' | 'closed' | 'cancelled'; created_by: string; created_at: number; updated_at: number;
+  grant: string | null; orchestrator_task_id: string | null;
+}
 interface TaskRow {
   id: string; tenant_id: string; job_id: string; key: string | null; title: string; kind: TaskKind;
   spec: string; requires: string; depends_on: string; inputs: string; node_id: string | null; account_id: string | null;
@@ -215,6 +219,8 @@ export class Hub {
       if (p === '/node/v1/commands/ack' && req.method === 'POST') return sendJson(res, 200, this.ackCommands(node, await readJson(req)));
       if (p === '/node/v1/events' && req.method === 'POST') return sendJson(res, 200, this.ingestEvents(node, await readJson(req, 8_000_000)));
       if (p === '/node/v1/bye' && req.method === 'POST') return sendJson(res, 200, this.bye(node));
+      const ft = p.match(/^\/node\/v1\/sessions\/([\w-]{1,64})\/fleet-token$/);
+      if (ft && req.method === 'POST') return sendJson(res, 200, this.issueOrchestratorToken(node, ft[1]!));
       const art = p.match(/^\/node\/v1\/artifacts\/(\d{1,12})$/);
       if (art && req.method === 'GET') return this.serveInputArtifact(node, Number(art[1]), url.searchParams.get('sessionId') ?? '', res);
     }
@@ -1189,6 +1195,32 @@ export class Hub {
     return this.jobView(this.jobFor(ctx, j.id));
   }
 
+  /**
+   * O4: start an orchestrated job. The Hub creates the job and its orchestrator task — a reasoning
+   * session of an existing AI CLI on an AI-capable node — which then plans and dispatches the work
+   * through the Fleet MCP with a job-scoped token. The grant bounds what the orchestrator may do.
+   */
+  orchestrate(ctx: HubCtx, args: {
+    goal?: string; title?: string; agent?: string; model?: string; accountId?: string; nodeId?: string;
+    maxTasks?: number; allowedNodeIds?: string[]; allowedAccountIds?: string[];
+  }) {
+    requireOwner(ctx);
+    const goal = typeof args.goal === 'string' ? args.goal.trim() : '';
+    if (!goal || goal.length > 16_000) throw new ToolError('invalid_spec', 'goal must be 1–16000 characters');
+    const agent = args.agent ?? 'claude-code';
+    if (isExecutionDriver(agent)) throw new ToolError('invalid_spec', 'the orchestrator needs an AI driver');
+    const grant = this.validateGrant(ctx.tenantId, args);
+    const job = this.createJob(ctx, { title: args.title ?? goal.split('\n')[0]!.slice(0, 120) });
+    this.store.run('UPDATE jobs SET grant = ? WHERE id = ?', JSON.stringify(grant), job.id);
+    const task = this.createTask(ctx, {
+      jobId: job.id, key: ORCHESTRATOR_KEY, title: 'Orchestrator', kind: 'reasoning', nodeId: args.nodeId, accountId: args.accountId,
+      spec: { agent, prompt: orchestratorBrief(goal, job.id, JOB_TOKEN_TOOLS), ...(args.model ? { model: args.model } : {}) },
+    }, { role: 'orchestrator' });
+    this.store.run('UPDATE jobs SET orchestrator_task_id = ? WHERE id = ?', task.id, job.id);
+    this.audit(ctx.tenantId, actorOf(ctx), 'job.orchestrate', job.id, { agent, grant });
+    return { job: this.jobView(this.job(job.id)), orchestrator: this.taskView(this.task(task.id)!) };
+  }
+
   /** Owner: no new tasks; running ones finish. Revokes the job's orchestrator tokens. */
   closeJob(ctx: HubCtx, args: { jobId?: string }) {
     requireOwner(ctx);
@@ -1210,7 +1242,7 @@ export class Hub {
   createTask(ctx: HubCtx, args: {
     jobId?: string; key?: string; title?: string; kind?: string; spec?: Record<string, unknown>; requires?: unknown;
     dependsOn?: unknown; inputs?: unknown; nodeId?: string; accountId?: string; maxAttempts?: number;
-  }) {
+  }, internal: { role?: 'orchestrator' } = {}) {
     requireTaskWriter(ctx);
     const job = this.jobFor(ctx, String(args.jobId));
     if (job.status !== 'open') throw new ToolError('invalid_state', `job is ${job.status}`);
@@ -1223,7 +1255,8 @@ export class Hub {
     if (args.key && this.store.get('SELECT id FROM tasks WHERE job_id = ? AND key = ?', job.id, args.key)) throw new ToolError('invalid_spec', `key ${args.key} already used in this job`);
     const count = this.store.get<{ c: number }>('SELECT COUNT(*) AS c FROM tasks WHERE job_id = ?', job.id)!.c;
     if (count >= TASK_LIMITS.tasksPerJob) throw new ToolError('limit_exceeded', `at most ${TASK_LIMITS.tasksPerJob} tasks per job`);
-    if (grant && count >= grant.maxTasks) throw new ToolError('limit_exceeded', `this job token may create at most ${grant.maxTasks} tasks`);
+    const planned = this.store.get<{ c: number }>(`SELECT COUNT(*) AS c FROM tasks WHERE job_id = ? AND json_extract(spec, '$.role') IS NULL`, job.id)!.c;
+    if (grant && planned >= grant.maxTasks) throw new ToolError('limit_exceeded', `this job token may create at most ${grant.maxTasks} tasks`);
     const id = randomUUID();
     const rawSpec = args.spec && typeof args.spec === 'object' ? args.spec : {};
     const agent = typeof rawSpec.agent === 'string' && rawSpec.agent ? rawSpec.agent : kind === 'execution' ? 'script-runner' : 'claude-code';
@@ -1231,6 +1264,7 @@ export class Hub {
     if (kind === 'execution' && !isExecutionDriver(agent)) throw new ToolError('invalid_spec', `execution tasks run execution drivers only, not ${agent}`);
     if (kind === 'reasoning' && isExecutionDriver(agent)) throw new ToolError('invalid_spec', `reasoning tasks need an AI driver, not ${agent}`);
     const spec = validateSpec({ ...rawSpec, agent, workspace: typeof rawSpec.workspace === 'string' ? rawSpec.workspace : `jobs/${job.id}/${args.key ?? id}` } as Partial<SessionSpec>);
+    if (internal.role) spec.role = internal.role; // Hub-set only: never from tool arguments
     const requires = validateRequires(args.requires);
     // Grant restrictions travel with the task, so placement enforces them (Hub-set fields only).
     if (grant?.allowedNodeIds) requires.nodeIds = [...grant.allowedNodeIds];
@@ -1613,22 +1647,61 @@ export class Hub {
    * O3: mint a job-scoped orchestrator token (returned once; only its hash is stored). Used when
    * the Hub starts an orchestrator session (O4); never handed to a user interface.
    */
-  issueJobToken(jobId: string, opts: { maxTasks?: number; allowedNodeIds?: string[]; allowedAccountIds?: string[]; ttlMs?: number } = {}): string {
+  issueJobToken(jobId: string, opts: { maxTasks?: number; allowedNodeIds?: string[]; allowedAccountIds?: string[]; ttlMs?: number; sessionId?: string } = {}): string {
     const job = this.store.get<JobRow>('SELECT * FROM jobs WHERE id = ?', jobId);
     if (!job || job.status !== 'open') throw new ToolError('invalid_state', 'job tokens are only issued for open jobs');
-    const maxTasks = opts.maxTasks ?? 50;
-    if (!Number.isInteger(maxTasks) || maxTasks < 1 || maxTasks > JOB_TOKEN_LIMITS.maxTasks) throw new ToolError('invalid_spec', 'maxTasks out of range');
-    const ids = (list: string[] | undefined, table: 'nodes' | 'accounts') => list === undefined ? undefined : list.map((id) => {
-      if (!this.store.get(`SELECT id FROM ${table} WHERE id = ? AND tenant_id = ?`, id, job.tenant_id)) throw new ToolError('not_found', `${table.slice(0, -1)} not found`);
-      return id;
-    });
-    const grant: JobGrant = { maxTasks, allowedNodeIds: ids(opts.allowedNodeIds, 'nodes'), allowedAccountIds: ids(opts.allowedAccountIds, 'accounts') };
+    const grant: JobGrant = { ...this.validateGrant(job.tenant_id, opts), ...(opts.sessionId ? { sessionId: opts.sessionId } : {}) };
     const ttl = Math.min(Math.max(opts.ttlMs ?? JOB_TOKEN_LIMITS.defaultTtlMs, 1000), JOB_TOKEN_LIMITS.maxTtlMs);
     const token = newToken('fjb');
     this.store.run('INSERT INTO tokens (hash, kind, tenant_id, subject_id, scope, expires_at) VALUES (?,?,?,?,?,?)',
       sha256(token), 'job', job.tenant_id, job.id, JSON.stringify(grant), Date.now() + ttl);
     this.audit(job.tenant_id, 'hub', 'job_token.issue', job.id, { ...grant, ttlMs: ttl });
     return token;
+  }
+
+  private validateGrant(tenantId: string, opts: { maxTasks?: unknown; allowedNodeIds?: unknown; allowedAccountIds?: unknown }): JobGrant {
+    const maxTasks = opts.maxTasks === undefined ? 50 : Number(opts.maxTasks);
+    if (!Number.isInteger(maxTasks) || maxTasks < 1 || maxTasks > JOB_TOKEN_LIMITS.maxTasks) throw new ToolError('invalid_spec', 'maxTasks out of range');
+    const ids = (list: unknown, table: 'nodes' | 'accounts') => {
+      if (list === undefined || list === null) return undefined;
+      if (!Array.isArray(list) || list.length > 100) throw new ToolError('invalid_spec', `${table} must be a list`);
+      return list.map((id) => {
+        if (typeof id !== 'string' || !this.store.get(`SELECT id FROM ${table} WHERE id = ? AND tenant_id = ?`, id, tenantId)) throw new ToolError('not_found', `${table.slice(0, -1)} not found`);
+        return id;
+      });
+    };
+    const grant: JobGrant = { maxTasks };
+    const nodes = ids(opts.allowedNodeIds, 'nodes');
+    const accounts = ids(opts.allowedAccountIds, 'accounts');
+    if (nodes) grant.allowedNodeIds = nodes;
+    if (accounts) grant.allowedAccountIds = accounts;
+    return grant;
+  }
+
+  private revokeSessionJobTokens(sessionId: string): void {
+    this.store.run(`UPDATE tokens SET revoked = 1 WHERE kind = 'job' AND revoked = 0 AND json_extract(scope, '$.sessionId') = ?`, sessionId);
+  }
+
+  /**
+   * O4: the node asks for its orchestrator session's Fleet MCP token right before it starts the
+   * CLI. Node-authenticated; only for an orchestrator session assigned to THIS node and live; the
+   * previous token of that session is revoked; the token is returned once and only its hash stored.
+   */
+  private issueOrchestratorToken(node: NodeRow, sessionId: string): { token: string; tools: readonly string[] } {
+    const s = this.store.get<SessionRow>('SELECT * FROM sessions WHERE id = ? AND tenant_id = ?', sessionId, node.tenant_id);
+    const deny = (why: string): never => {
+      this.audit(node.tenant_id, `node:${node.id}`, 'job_token.denied', sessionId.slice(0, 64), { why });
+      throw new HttpError(404, 'not_found');
+    };
+    if (!s || s.node_id !== node.id || !['assigned', 'running', 'resuming'].includes(s.state) || s.desired !== 'running') return deny('session not live on this node');
+    if ((JSON.parse(s.spec) as SessionSpec).role !== 'orchestrator' || !s.task_id) return deny('not an orchestrator session');
+    const t = this.task(s.task_id)!;
+    const job = this.job(t.job_id);
+    if (job.status !== 'open' || job.orchestrator_task_id !== t.id || t.current_session_id !== s.id) return deny('job closed or attempt superseded');
+    this.revokeSessionJobTokens(s.id);
+    const grant = JSON.parse(job.grant ?? '{}') as JobGrant;
+    const token = this.issueJobToken(job.id, { ...grant, sessionId: s.id });
+    return { token, tools: JOB_TOKEN_TOOLS };
   }
 
   private revokeJobTokens(jobId: string): void {
@@ -1648,7 +1721,8 @@ export class Hub {
 
   private jobView(j: JobRow) {
     const counts = Object.fromEntries(this.store.all<{ status: string; c: number }>('SELECT status, COUNT(*) AS c FROM tasks WHERE job_id = ? GROUP BY status', j.id).map((r) => [r.status, r.c]));
-    return { id: j.id, title: j.title, status: j.status, tasks: counts, createdBy: j.created_by, createdAt: j.created_at, updatedAt: j.updated_at };
+    return { id: j.id, title: j.title, status: j.status, tasks: counts, orchestratorTaskId: j.orchestrator_task_id, grant: j.grant ? JSON.parse(j.grant) : null,
+      createdBy: j.created_by, createdAt: j.created_at, updatedAt: j.updated_at };
   }
 
   private taskView(t: TaskRow) {
@@ -1695,6 +1769,8 @@ export class Hub {
     if ('state' in fields) {
       const t = this.store.get<{ task_id: string | null }>('SELECT task_id FROM sessions WHERE id = ?', id);
       if (t?.task_id) this.syncTask(t.task_id);
+      // O4: an orchestrator's job token lives only while its CLI runs (a new turn gets a new one).
+      if (!['assigned', 'running', 'resuming'].includes(String(fields.state))) this.revokeSessionJobTokens(id);
     }
   }
 

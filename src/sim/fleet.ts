@@ -6,6 +6,7 @@ import { Hub, type HubOptions } from '../hub/hub.ts';
 import { NodeAgent, type AgentOptions, type LocalAccount } from '../agent/agent.ts';
 import { ScriptedDriver } from '../agent/drivers/scripted.ts';
 import { ScriptRunnerDriver } from '../agent/drivers/script-runner.ts';
+import { ClaudeCodeDriver } from '../agent/drivers/claude-code.ts';
 import type { LocalPolicy } from '../agent/policy.ts';
 import { McpClient } from '../shared/mcp.ts';
 import { sleep } from '../shared/http.ts';
@@ -29,6 +30,8 @@ export interface NodeSetup {
   durable?: boolean;
   /** O1: labels advertised for capability-based placement. */
   labels?: Record<string, string>;
+  /** O4: also run the real ClaudeCodeDriver with this fake CLI (`node <binArgs…>`); never the real CLI. */
+  claudeCode?: string[];
 }
 
 export interface FleetOptions {
@@ -144,11 +147,12 @@ export class Fleet {
       drivers: {
         scripted: new ScriptedDriver({ retryMs: TEST_TIMINGS.driverRetryMs }),
         'script-runner': new ScriptRunnerDriver({ allowedCommands: ['python3'], runTimeoutMs: 10_000 }),
+        ...(n.claudeCode ? { 'claude-code': new ClaudeCodeDriver({ bin: process.execPath, binArgs: n.claudeCode }) } : {}),
       },
       localAccounts,
       policy: {
         allowedModes: [this.mode],
-        agents: ['scripted', 'script-runner'],
+        agents: ['scripted', 'script-runner', ...(n.claudeCode ? ['claude-code'] : [])],
         commands: ['python3'],
         workspaceRoots: [this.workspaceRoot],
         maxConcurrency: 2,

@@ -154,6 +154,15 @@ export function buildHubTools(hub: Hub): McpTool<HubCtx>[] {
     },
     // ── O2: jobs and tasks (logical work; each attempt runs as a session on a node) ──
     {
+      name: 'orchestrate',
+      description: 'Owner only. Start an orchestrated job: an existing AI CLI (Claude Code) runs as the job\u2019s orchestrator on an AI-capable node and plans and dispatches the work through the Fleet MCP with a job-scoped token. maxTasks / allowedNodeIds / allowedAccountIds bound what it may do.',
+      inputSchema: obj({
+        goal: { type: 'string' }, title: { type: 'string' }, agent: { type: 'string' }, model: { type: 'string' }, accountId: id, nodeId: id,
+        maxTasks: { type: 'integer' }, allowedNodeIds: { type: 'array', items: id }, allowedAccountIds: { type: 'array', items: id },
+      }, ['goal']),
+      handler: (a, ctx) => hub.orchestrate(ctx, a),
+    },
+    {
       name: 'job_create',
       description: 'Owner only. Create a job: the container and authorization scope for the tasks of one orchestration.',
       inputSchema: obj({ title: { type: 'string' } }, ['title']),

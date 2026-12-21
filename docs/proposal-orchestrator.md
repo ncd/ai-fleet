@@ -1,6 +1,6 @@
 # 15. Proposal — CLI-based AI Orchestrator, capability-based execution, Mode B out of scope
 
-Date: 2026-12-21. Status: **revision 3 — approved; O0, O1, O2a, O2b and O3 implemented on `feat/interaction-prototype` (see 15.8). O4+ not started.**
+Date: 2026-12-21. Status: **revision 3 — approved; O0–O4 implemented on `feat/interaction-prototype` (see 15.8 and 15.11).**
 Branch: `feat/interaction-prototype` (head `b8277a9`). Nothing is merged to `main`, and nothing will be.
 
 ## 15.00 Owner decisions on revision 2 (approved with changes)
@@ -258,7 +258,7 @@ The original design follows.
 | **O2a** | Jobs/tasks, capability-based dispatch, no-AI rule | done |
 | **O2b** | Dependencies, failure propagation, cross-node artifact transfer | done |
 | **O3** | Job tokens (migration) + Fleet MCP for the orchestrator | done |
-| O4 | Orchestrator bootstrap, validated with a fake orchestrator CLI | later |
+| **O4** | Orchestrator bootstrap, validated with a fake orchestrator CLI | done |
 | O5 | Approvals + reports | later |
 | O6 | Handover + reasoning pause | later |
 | O7 | LIVE PWA task tree | later |
@@ -390,3 +390,24 @@ Each invariant below lists the mechanism that enforces it and the test that prov
   5. Agent: a `local` provider assignment is refused (`local_account_ai_driver`) unless the driver declares `kind: 'execution'`. The agent gives such sessions no model access at all: no env, no headers, no base URL.
   6. Quota and usage events reported for local-account sessions are ignored, so the local account never has quota.
 - *Tests:* each point is tested negatively: reasoning `task_create` with the local account; a session forced onto the local account with `claude-code`/`scripted` is never placed; the agent refuses a forged assignment; a direct `session_create` on the local account by a member is refused.
+
+## 15.11 As built: O4 orchestrator bootstrap
+
+- **`orchestrate { goal, agent?, model?, accountId?, nodeId?, maxTasks?, allowedNodeIds?, allowedAccountIds? }`** (owner only) creates:
+  - a job, with its grant stored on `jobs.grant`;
+  - an orchestrator task: a reasoning task with key `orchestrator`, whose spec has the Hub-set field `role: 'orchestrator'` and an operating brief (`src/hub/orchestrator.ts`) built from the goal.
+
+  The orchestrator waits like any reasoning task ("no AI-capable node"). It does not count against `maxTasks`.
+- **Token delivery.** On every turn (start, resume or follow-up), the agent calls `POST /node/v1/sessions/:id/fleet-token`, authenticated with its node token.
+  - The Hub issues a token only for a live orchestrator session assigned to that node, whose job is open and whose task still points at this attempt.
+  - Each request revokes the session's previous token and mints a fresh job token bound to the session (`grant.sessionId`).
+  - When the session stops (paused, completed, failed, cancelled or lost), its tokens are revoked.
+  - Refusals return 404 and are audited.
+- **On the node,** the token stays in memory and is redacted from events. The Claude Code driver writes it into the per-turn MCP config: a 0600 file in a private temp directory, never argv, deleted after the turn.
+  - The config declares two servers: `fleet-node` (progress) and `fleet` (the Hub `/mcp`).
+  - It sets `--strict-mcp-config` and `--allowedTools` to the progress tool plus `mcp__fleet__<JOB_TOKEN_TOOLS>`.
+- **Validated with `test/fixtures/fake-orchestrator.mjs`** running under the real `ClaudeCodeDriver`. The fake CLI reads the MCP config it was given and calls the Fleet MCP with the job token. Plans:
+  - `pipeline`: dependent tasks with an input transfer;
+  - `forbidden`: escalation attempts, all refused;
+  - `hold`: keeps the session running for the token tests.
+- **Open for G1 (real CLI, needs approval).** Confirm which of Claude Code's own local tools (Bash, Edit…) the orchestrator should keep. Today only the MCP tools are pre-approved; the CLI's other tools follow its own permission defaults in `-p` mode.
