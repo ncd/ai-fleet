@@ -353,6 +353,13 @@ details.table-view td, details.table-view th { padding: 4px 8px; border-bottom: 
 .mode-badge.live { background: var(--good-soft); color: var(--good-ink); border: 1px solid var(--good); }
 .mode-badge.live::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--good); margin-right: 6px; }
 .login { max-width: 420px; margin: 10vh auto; }
+/* Signed out: a full-page sign-in — no navigation, top bar or tab bar until the Hub accepts the token. */
+body.signed-out .sidebar, body.signed-out .topbar, body.signed-out .tabbar { display: none !important; }
+body.signed-out .app { display: block; }
+body.signed-out .main { min-height: 100vh; justify-content: center; }
+body.signed-out .login { margin: 0 auto; box-shadow: var(--shadow-lg, 0 10px 30px rgba(0,0,0,.08)); }
+.login-brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; margin-bottom: 18px; }
+.login-brand small { display: block; font-weight: 500; font-size: 11.5px; color: var(--text-3); }
 
 /* ───────── responsive ───────── */
 @media (max-width: 1240px) {

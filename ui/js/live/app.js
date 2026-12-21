@@ -46,10 +46,16 @@ function set(id, html) {
 
 // ───────── login ─────────
 function loginScreen(error = '') {
+  // Full-page sign-in: nothing of the app (navigation, data) is shown until the Hub accepts the token.
+  document.body.classList.add('signed-out');
+  const brand = document.querySelector('.sidebar .brand-mark')?.outerHTML ?? '';
   $('content').innerHTML = `<section class="card card-pad login">
+    <div class="login-brand">${brand}<div>AI Fleet<small>personal AI infrastructure</small></div></div>
     <h1>Connect to this Hub</h1>
-    <p class="muted mt-s">LIVE mode shows your real fleet. Paste the owner token (on the Hub machine: <code>.fleet/owner.token</code>).
+    <p class="muted mt-s">LIVE mode shows your real fleet. Paste the owner token from the Hub machine
+    (<code>owner.token</code> in the Hub's data directory, e.g. <code>.fleet/owner.token</code>).
     It is kept only in this tab's session storage and sent only to this Hub.</p>
+    <p class="small muted mt-s">${icon('lock', 'sm')} ${esc(location.host)}</p>
     <form id="login" class="stack mt">
       <input class="input" type="password" name="token" autocomplete="off" autofocus required placeholder="fus_…" aria-label="Owner token">
       ${error ? `<div class="notice crit">${icon('alert', 'sm')}<span>${esc(error)}</span></div>` : ''}
@@ -120,6 +126,7 @@ function render() {
 }
 
 function start() {
+  document.body.classList.remove('signed-out');
   window.addEventListener('hashchange', () => { routeKey = ''; render(); });
   poll();
   setInterval(() => { if (!document.hidden) poll(); }, 1500);
