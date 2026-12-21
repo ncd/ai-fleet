@@ -13,10 +13,12 @@ import type { AgentEvent, PauseReason, SessionAssignment } from '../shared/types
 export interface PersistedSession {
   id: string;
   assignment: SessionAssignment; // gatewayToken stripped
-  state: 'running' | 'paused' | 'done';
+  state: 'running' | 'paused' | 'idle' | 'done';
   seq: number;
   checkpoint: unknown;
   pauseReason: PauseReason;
+  /** Instruction of the current/next turn (interactive), so a crash mid-turn replays the same input. */
+  input?: string;
 }
 
 const SCHEMA = `
@@ -44,6 +46,8 @@ export class AgentStore {
     // FULL sync: an event the agent believes is persisted must survive a power loss.
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;');
     this.db.exec(SCHEMA);
+    const cols = (this.db.prepare('PRAGMA table_info(sessions)').all() as { name: string }[]).map((c) => c.name);
+    if (!cols.includes('turn_input')) this.db.exec('ALTER TABLE sessions ADD COLUMN turn_input TEXT');
   }
 
   get isClosed(): boolean {
@@ -53,17 +57,17 @@ export class AgentStore {
   loadSessions(): PersistedSession[] {
     return (this.db.prepare(`SELECT * FROM sessions WHERE state != 'done'`).all() as any[]).map((r) => ({
       id: r.id, assignment: JSON.parse(r.assignment), state: r.state, seq: r.seq,
-      checkpoint: r.checkpoint ? JSON.parse(r.checkpoint) : undefined, pauseReason: r.pause_reason,
+      checkpoint: r.checkpoint ? JSON.parse(r.checkpoint) : undefined, pauseReason: r.pause_reason, input: r.turn_input ?? undefined,
     }));
   }
 
   saveSession(s: PersistedSession): void {
     if (this.closed) return;
     const { gatewayToken: _never, ...assignment } = s.assignment;
-    this.db.prepare(`INSERT INTO sessions (id, assignment, state, seq, checkpoint, pause_reason, updated_at) VALUES (?,?,?,?,?,?,?)
+    this.db.prepare(`INSERT INTO sessions (id, assignment, state, seq, checkpoint, pause_reason, updated_at, turn_input) VALUES (?,?,?,?,?,?,?,?)
       ON CONFLICT(id) DO UPDATE SET assignment = excluded.assignment, state = excluded.state, seq = excluded.seq,
-      checkpoint = excluded.checkpoint, pause_reason = excluded.pause_reason, updated_at = excluded.updated_at`)
-      .run(s.id, JSON.stringify(assignment), s.state, s.seq, s.checkpoint === undefined ? null : JSON.stringify(s.checkpoint), s.pauseReason, Date.now());
+      checkpoint = excluded.checkpoint, pause_reason = excluded.pause_reason, updated_at = excluded.updated_at, turn_input = excluded.turn_input`)
+      .run(s.id, JSON.stringify(assignment), s.state, s.seq, s.checkpoint === undefined ? null : JSON.stringify(s.checkpoint), s.pauseReason, Date.now(), s.input ?? null);
   }
 
   /** Persist an event and the session's new seq atomically (persist-before-send). */

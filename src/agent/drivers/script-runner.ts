@@ -162,9 +162,12 @@ export class ScriptRunnerDriver implements SessionDriver {
 
     // Report files created or changed in this turn as artifacts.
     const after = await snapshot(workspace);
+    let inlineBudget = 1024 * 1024; // total inline content per turn
     for (const [rel, info] of after) {
       if (before.get(rel)?.sha256 === info.sha256) continue;
-      const content = info.size <= this.opts.maxArtifactBytes ? await readFile(path.join(workspace, rel)) : null;
+      const inline = info.size <= this.opts.maxArtifactBytes && info.size <= inlineBudget;
+      if (inline) inlineBudget -= info.size;
+      const content = inline ? await readFile(path.join(workspace, rel)) : null;
       ctx.artifact?.({ path: rel, size: info.size, sha256: info.sha256, content: content ? content.toString('base64') : undefined });
     }
     ctx.saveCheckpoint?.({ turn: turn + 1, done: 0 });

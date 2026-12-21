@@ -54,6 +54,18 @@ CREATE INDEX IF NOT EXISTS usage_account_ts ON usage (account_id, ts);
 CREATE TABLE IF NOT EXISTS quota_signals (
   id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL, kind TEXT NOT NULL,
   reset_at INTEGER, source TEXT NOT NULL, reporter TEXT NOT NULL, raw TEXT, ts INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS instructions (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, session_id TEXT NOT NULL, text TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('queued','sent','delivered','acknowledged','rejected','cancelled')),
+  created_by TEXT NOT NULL, created_at INTEGER NOT NULL, sent_at INTEGER, delivered_at INTEGER, acked_at INTEGER, reason TEXT);
+CREATE INDEX IF NOT EXISTS instructions_session ON instructions (session_id, created_at);
+CREATE TABLE IF NOT EXISTS artifacts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id TEXT NOT NULL, session_id TEXT NOT NULL, path TEXT NOT NULL,
+  size INTEGER NOT NULL, sha256 TEXT NOT NULL, content TEXT, created_at INTEGER NOT NULL, UNIQUE (session_id, path, sha256));
+CREATE TABLE IF NOT EXISTS node_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id TEXT NOT NULL, node_id TEXT NOT NULL, type TEXT NOT NULL,
+  data TEXT NOT NULL, ts INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS node_events_node ON node_events (node_id, id);
 CREATE TABLE IF NOT EXISTS audit (
   id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id TEXT, actor TEXT NOT NULL, action TEXT NOT NULL,
   target TEXT, data TEXT, ts INTEGER NOT NULL);
@@ -75,6 +87,8 @@ export class Store {
     this.ensureColumn('accounts', 'quota_windows_at', 'INTEGER');
     this.ensureColumn('usage', 'cache_creation_tokens', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumn('usage', 'cache_read_tokens', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('sessions', 'pin_node_id', 'TEXT');
+    this.ensureColumn('nodes', 'boot_id', 'TEXT');
   }
 
   private ensureColumn(table: string, column: string, ddl: string): void {

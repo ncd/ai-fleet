@@ -17,6 +17,8 @@ export type SessionState =
   | 'paused'
   | 'resuming'
   | 'disconnected'
+  /** Interactive session: a turn finished; waiting for the next instruction (not terminal). */
+  | 'awaiting_input'
   | 'completed'
   | 'failed'
   | 'cancelled'
@@ -33,8 +35,10 @@ export type PauseReason = 'user' | 'quota' | 'recovery';
 export interface SessionSpec {
   /** Driver id on the node, e.g. "scripted" or "claude-code". */
   agent: string;
-  /** Absolute path on the node; must be inside the node's local policy roots. */
+  /** Absolute path on the node, or a relative path resolved inside the node's first workspace root. */
   workspace: string;
+  /** After each turn wait for an instruction (awaiting_input) instead of completing. */
+  interactive?: boolean;
   prompt: string;
   model?: string;
   /** Scripted driver only: number of model calls and delay between them. */
@@ -125,11 +129,13 @@ export type NodeCommandPayload =
   | { type: 'start'; assignment: SessionAssignment }
   | { type: 'pause'; sessionId: string; reason: PauseReason }
   | { type: 'resume'; sessionId: string; gatewayToken?: string }
-  | { type: 'cancel'; sessionId: string };
+  | { type: 'cancel'; sessionId: string }
+  | { type: 'message'; sessionId: string; messageId: string; text: string; gatewayToken?: string }
+  | { type: 'close'; sessionId: string };
 
 export type NodeCommand = NodeCommandPayload & { id: number };
 
-export type AgentEventType = 'state' | 'progress' | 'quota' | 'usage' | 'result' | 'artifact';
+export type AgentEventType = 'state' | 'progress' | 'quota' | 'usage' | 'result' | 'artifact' | 'instruction';
 
 export interface AgentEvent {
   sessionId: string;
@@ -144,7 +150,9 @@ export interface NodeHello {
   name: string;
   capabilities: NodeCapabilities;
   /** Sessions the node still holds; the Hub reconciles against these after reconnects/restarts. */
-  sessions: { sessionId: string; state: 'running' | 'paused'; pauseReason?: PauseReason }[];
+  sessions: { sessionId: string; state: 'running' | 'paused' | 'idle'; pauseReason?: PauseReason }[];
+  /** Random per agent process start: lets the Hub record agent restarts. */
+  bootId?: string;
 }
 
 export interface NodeCapabilities {

@@ -51,7 +51,7 @@ export interface HubCtx {
 
 interface TokenRow { hash: string; kind: string; tenant_id: string; subject_id: string; scope: string | null; expires_at: number | null; revoked: number }
 interface UserRow { id: string; tenant_id: string; email: string; role: 'owner' | 'member' }
-interface NodeRow { id: string; tenant_id: string; name: string; capabilities: string; online: number; last_seen_at: number | null }
+interface NodeRow { id: string; tenant_id: string; name: string; capabilities: string; online: number; last_seen_at: number | null; boot_id: string | null }
 interface AccountRow {
   id: string; tenant_id: string; provider: string; mode: ExecutionMode; scope: 'personal' | 'tenant';
   owner_user_id: string | null; label: string; secret_enc: string | null; policy: string;
@@ -63,7 +63,9 @@ interface SessionRow {
   node_id: string | null; state: SessionState; desired: 'running' | 'paused' | 'cancelled';
   pause_reason: string | null; spec: string; checkpoint: string | null; rejected_by: string;
   summary: string | null; error: string | null; created_at: number; updated_at: number; disconnected_at: number | null;
+  pin_node_id: string | null;
 }
+interface InstructionRow { id: string; session_id: string; text: string; state: string; created_at: number; sent_at: number | null; delivered_at: number | null; acked_at: number | null; reason: string | null }
 
 /** quota and recovery pauses resume automatically (desired stays running); user pauses never do. */
 const PAUSE_REASONS: string[] = ['user', 'quota', 'recovery'];
@@ -161,7 +163,8 @@ export class Hub {
       if (p === '/node/v1/hello' && req.method === 'POST') return sendJson(res, 200, this.hello(node, await readJson(req)));
       if (p === '/node/v1/commands' && req.method === 'GET') return this.pollCommands(node, url, res);
       if (p === '/node/v1/commands/ack' && req.method === 'POST') return sendJson(res, 200, this.ackCommands(node, await readJson(req)));
-      if (p === '/node/v1/events' && req.method === 'POST') return sendJson(res, 200, this.ingestEvents(node, await readJson(req)));
+      if (p === '/node/v1/events' && req.method === 'POST') return sendJson(res, 200, this.ingestEvents(node, await readJson(req, 8_000_000)));
+      if (p === '/node/v1/bye' && req.method === 'POST') return sendJson(res, 200, this.bye(node));
     }
     throw new HttpError(404, 'not_found');
   }
@@ -249,6 +252,7 @@ export class Hub {
       const token = newToken('fnd');
       this.store.run('INSERT INTO tokens (hash, kind, tenant_id, subject_id) VALUES (?,?,?,?)', sha256(token), 'node', row.tenant_id, nodeId);
       this.audit(row.tenant_id, `user:${row.created_by}`, 'node.enroll', nodeId, { name: body.name });
+      this.nodeEvent(row.tenant_id, nodeId, 'enrolled', { name: body.name!.trim() });
       return { nodeId, token };
     });
   }
@@ -256,15 +260,19 @@ export class Hub {
   private hello(node: NodeRow, body: NodeHello): { nodeId: string } {
     const caps = sanitizeCapabilities(body.capabilities);
     const reported = new Map((Array.isArray(body.sessions) ? body.sessions : []).map((s) => [String(s.sessionId), {
-      state: s.state === 'paused' ? 'paused' as const : 'running' as const,
+      state: s.state === 'paused' ? 'paused' as const : s.state === 'idle' ? 'idle' as const : 'running' as const,
       pauseReason: PAUSE_REASONS.includes(s.pauseReason as string) ? (s.pauseReason as string) : 'user',
     }]));
     const now = Date.now();
     this.store.tx(() => {
-      this.store.run('UPDATE nodes SET capabilities = ?, online = 1, last_seen_at = ? WHERE id = ?', JSON.stringify(caps), now, node.id);
+      const bootId = typeof body.bootId === 'string' ? body.bootId.slice(0, 64) : null;
+      if (node.last_seen_at === null) this.nodeEvent(node.tenant_id, node.id, 'online', { first: true });
+      else if (node.online === 0) this.nodeEvent(node.tenant_id, node.id, 'reconnected', { offlineForMs: now - node.last_seen_at });
+      if (bootId && node.boot_id && bootId !== node.boot_id) this.nodeEvent(node.tenant_id, node.id, 'restarted', { reason: 'agent process restarted' });
+      this.store.run('UPDATE nodes SET capabilities = ?, online = 1, last_seen_at = ?, boot_id = COALESCE(?, boot_id) WHERE id = ?', JSON.stringify(caps), now, bootId, node.id);
       // Reconcile what the Hub believes runs on this node with what the node actually holds.
       const mine = this.store.all<SessionRow>(
-        `SELECT * FROM sessions WHERE node_id = ? AND state IN ('running','resuming','disconnected','paused')`, node.id);
+        `SELECT * FROM sessions WHERE node_id = ? AND state IN ('running','resuming','disconnected','paused','awaiting_input')`, node.id);
       for (const s of mine) {
         const r = reported.get(s.id);
         reported.delete(s.id);
@@ -274,10 +282,10 @@ export class Hub {
           if (s.state === 'resuming' && this.store.get(
             `SELECT id FROM commands WHERE node_id = ? AND session_id = ? AND acked = 0 AND json_extract(payload,'$.type') = 'resume'`, node.id, s.id)) continue;
           // The node is authoritative for what it actually holds (e.g. paused after a restart).
-          if (s.state === 'disconnected' || s.state === 'resuming' || (s.state === 'running' && r.state === 'paused')) {
+          if (s.state === 'disconnected' || s.state === 'resuming' || (s.state === 'running' && r.state !== 'running')) {
             this.updateSession(s.id, r.state === 'paused'
               ? { state: 'paused', pause_reason: r.pauseReason, disconnected_at: null }
-              : { state: 'running', disconnected_at: null });
+              : r.state === 'idle' ? { state: 'awaiting_input', disconnected_at: null } : { state: 'running', disconnected_at: null });
             this.hubEvent(s, 'reconnected', { nodeId: node.id, state: r.state, pauseReason: r.state === 'paused' ? r.pauseReason : undefined });
           }
           continue;
@@ -330,8 +338,30 @@ export class Hub {
   private ackCommands(node: NodeRow, body: { ids?: unknown }): { acked: number } {
     const ids = Array.isArray(body.ids) ? body.ids.filter((x): x is number => Number.isInteger(x)) : [];
     let acked = 0;
-    for (const id of ids) acked += Number(this.store.run('UPDATE commands SET acked = 1 WHERE id = ? AND node_id = ?', id, node.id).changes);
+    for (const id of ids) {
+      const changed = Number(this.store.run('UPDATE commands SET acked = 1 WHERE id = ? AND node_id = ? AND acked = 0', id, node.id).changes);
+      acked += changed;
+      if (!changed) continue;
+      // An acknowledged `message` command means the node has the instruction.
+      const c = this.store.get<{ payload: string }>('SELECT payload FROM commands WHERE id = ?', id);
+      const payload = c ? JSON.parse(c.payload) : null;
+      if (payload?.type === 'message') {
+        this.store.run(`UPDATE instructions SET state = 'delivered', delivered_at = ? WHERE id = ? AND state = 'sent'`, Date.now(), payload.messageId);
+        this.bus.emit(`session:${payload.sessionId}`);
+      }
+    }
     return { acked };
+  }
+
+  /** Graceful agent shutdown: mark offline now instead of waiting for the heartbeat timeout. */
+  private bye(node: NodeRow): { ok: true } {
+    this.store.run('UPDATE nodes SET online = 0 WHERE id = ?', node.id);
+    this.nodeEvent(node.tenant_id, node.id, 'offline', { reason: 'agent stopped (graceful)' });
+    return { ok: true };
+  }
+
+  private nodeEvent(tenantId: string, nodeId: string, type: string, data: Record<string, unknown>): void {
+    this.store.run('INSERT INTO node_events (tenant_id, node_id, type, data, ts) VALUES (?,?,?,?,?)', tenantId, nodeId, type, JSON.stringify(data), Date.now());
   }
 
   private ingestEvents(node: NodeRow, body: { events?: AgentEvent[] }): { accepted: number } {
@@ -360,12 +390,30 @@ export class Hub {
       this.audit(node.tenant_id, `node:${node.id}`, 'event.rejected_foreign_session', s.id, { type: e.type });
       return false;
     }
-    const data = e.data && typeof e.data === 'object' ? e.data : {};
+    let data: Record<string, unknown> = e.data && typeof e.data === 'object' ? e.data : {};
+    let artifact: { path: string; size: number; sha256: string; content: string | null } | null = null;
+    if (e.type === 'artifact') {
+      artifact = sanitizeArtifact(data);
+      if (!artifact) {
+        this.audit(node.tenant_id, `node:${node.id}`, 'artifact.rejected', s.id, { path: String(data.path ?? '').slice(0, 200) });
+        return false;
+      }
+      // Content lives in the artifacts table; the event log keeps metadata only.
+      data = { path: artifact.path, size: artifact.size, sha256: artifact.sha256, inline: artifact.content !== null };
+    }
     const ins = this.store.run(
       'INSERT OR IGNORE INTO events (tenant_id, session_id, seq, source, type, data, ts) VALUES (?,?,?,?,?,?,?)',
       s.tenant_id, s.id, e.seq, `node:${node.id}`, String(e.type), JSON.stringify(data), Number(e.ts) || Date.now());
     if (Number(ins.changes) === 0) return false; // duplicate delivery (retry after timeout / reconnect)
 
+    if (artifact) {
+      this.store.run('INSERT OR IGNORE INTO artifacts (tenant_id, session_id, path, size, sha256, content, created_at) VALUES (?,?,?,?,?,?,?)',
+        s.tenant_id, s.id, artifact.path, artifact.size, artifact.sha256, artifact.content, Date.now());
+    }
+    if (e.type === 'instruction' && typeof data.messageId === 'string') {
+      if (data.state === 'acknowledged') this.store.run(`UPDATE instructions SET state = 'acknowledged', acked_at = ? WHERE id = ? AND session_id = ? AND state IN ('sent','delivered')`, Date.now(), data.messageId, s.id);
+      if (data.state === 'rejected') this.store.run(`UPDATE instructions SET state = 'rejected', reason = ? WHERE id = ? AND session_id = ?`, String(data.reason ?? '').slice(0, 300), data.messageId, s.id);
+    }
     if (e.type === 'state') this.onNodeState(s, data);
     else if (e.type === 'quota' && data.kind === 'status') this.onQuotaStatus(s.account_id, sanitizeWindows(data.windows), `node:${node.id}`);
     else if (e.type === 'quota') this.onQuotaSignal(s.account_id, sanitizeSignal(data), `node:${node.id}`);
@@ -411,6 +459,11 @@ export class Hub {
         });
         this.revokeGatewayTokens(s.id);
         if (s.desired === 'cancelled') this.enqueue(s.node_id!, { type: 'cancel', sessionId: s.id });
+        break;
+      case 'awaiting_input':
+        this.updateSession(s.id, { state: 'awaiting_input', pause_reason: null, summary: typeof d.summary === 'string' ? d.summary.slice(0, 4000) : null, error: null });
+        this.revokeGatewayTokens(s.id);
+        this.deliverNextInstruction(this.session(s.id));
         break;
       case 'completed':
       case 'failed':
@@ -496,6 +549,7 @@ export class Hub {
     this.store.tx(() => {
       for (const n of this.store.all<NodeRow>('SELECT * FROM nodes WHERE online = 1 AND last_seen_at < ?', now - this.opts.nodeTimeoutMs)) {
         this.store.run('UPDATE nodes SET online = 0 WHERE id = ?', n.id);
+        this.nodeEvent(n.tenant_id, n.id, 'offline', { reason: 'no heartbeat', lastSeenAt: n.last_seen_at });
         for (const s of this.store.all<SessionRow>(`SELECT * FROM sessions WHERE node_id = ? AND state IN ${ACTIVE}`, n.id)) {
           this.updateSession(s.id, { state: 'disconnected', disconnected_at: now });
           this.hubEvent(s, 'disconnected', { nodeId: n.id });
@@ -560,6 +614,7 @@ export class Hub {
     const rejected = new Set<string>(JSON.parse(s.rejected_by));
     return this.store.all<NodeRow>('SELECT * FROM nodes WHERE tenant_id = ?', s.tenant_id).filter((n) => {
       if (rejected.has(n.id)) return false;
+      if (s.pin_node_id && n.id !== s.pin_node_id) return false;
       const caps = parseCaps(n.capabilities);
       if (!caps.modes.includes(s.mode) || !caps.agents.includes(spec.agent)) return false;
       if (s.mode === 'node_subscription') {
@@ -766,17 +821,23 @@ export class Hub {
     return this.accountView(this.account(a.id));
   }
 
-  createSession(ctx: HubCtx, args: { accountId?: string; spec?: Partial<SessionSpec> }) {
+  createSession(ctx: HubCtx, args: { accountId?: string; spec?: Partial<SessionSpec>; nodeId?: string }) {
     const a = this.accountFor(ctx, String(args.accountId));
     if (a.scope === 'personal' && a.owner_user_id !== ctx.userId) {
       throw new ToolError('account_scope_violation', 'Personal subscription accounts can only be used by their owner.');
     }
     const spec = validateSpec(args.spec);
+    let pin: string | null = null;
+    if (args.nodeId !== undefined && args.nodeId !== null && args.nodeId !== '') {
+      const n = this.store.get<NodeRow>('SELECT * FROM nodes WHERE id = ? AND tenant_id = ?', String(args.nodeId), ctx.tenantId);
+      if (!n) throw new ToolError('not_found', 'node not found');
+      pin = n.id;
+    }
     const id = randomUUID();
     const now = Date.now();
     this.store.run(
-      `INSERT INTO sessions (id, tenant_id, created_by, account_id, mode, state, desired, spec, created_at, updated_at) VALUES (?,?,?,?,?,'queued','running',?,?,?)`,
-      id, ctx.tenantId, ctx.userId, a.id, a.mode, JSON.stringify(spec), now, now);
+      `INSERT INTO sessions (id, tenant_id, created_by, account_id, mode, state, desired, spec, created_at, updated_at, pin_node_id) VALUES (?,?,?,?,?,'queued','running',?,?,?,?)`,
+      id, ctx.tenantId, ctx.userId, a.id, a.mode, JSON.stringify(spec), now, now, pin);
     this.audit(ctx.tenantId, `user:${ctx.userId}`, 'session.create', id, { accountId: a.id, agent: spec.agent });
     const s = this.session(id);
     this.hubEvent(s, 'created', { accountId: a.id });
@@ -837,10 +898,75 @@ export class Hub {
     return this.sessionView(this.session(s.id));
   }
 
+  /** Send an instruction to an interactive session. Delivered now if it is waiting, otherwise queued. */
+  sendInstruction(ctx: HubCtx, args: { sessionId?: string; text?: string }) {
+    const s = this.sessionFor(ctx, String(args.sessionId));
+    if (isTerminal(s.state)) throw new ToolError('invalid_state', `session is ${s.state}`);
+    const spec = JSON.parse(s.spec) as SessionSpec;
+    if (!spec.interactive) throw new ToolError('not_interactive', 'Instructions need an interactive session.');
+    const text = typeof args.text === 'string' ? args.text : '';
+    if (!text.trim() || text.length > 16_000) throw new ToolError('invalid_text', 'text must be 1–16000 characters');
+    const id = randomUUID();
+    this.store.run(`INSERT INTO instructions (id, tenant_id, session_id, text, state, created_by, created_at) VALUES (?,?,?,?,'queued',?,?)`, id, ctx.tenantId, s.id, text, ctx.userId, Date.now());
+    this.audit(ctx.tenantId, `user:${ctx.userId}`, 'session.send', s.id, { instructionId: id, length: text.length });
+    this.hubEvent(s, 'instruction_queued', { instructionId: id });
+    if (s.state === 'awaiting_input') this.deliverNextInstruction(this.session(s.id));
+    return { instruction: this.instructionView(this.store.get<InstructionRow>('SELECT * FROM instructions WHERE id = ?', id)!), session: this.sessionView(this.session(s.id)) };
+  }
+
+  private deliverNextInstruction(s: SessionRow): void {
+    if (s.state !== 'awaiting_input' || !s.node_id) return;
+    const next = this.store.get<InstructionRow>(`SELECT * FROM instructions WHERE session_id = ? AND state = 'queued' ORDER BY created_at LIMIT 1`, s.id);
+    if (!next) return;
+    const gatewayToken = s.mode === 'hub_api' ? this.issueGatewayToken(s) : undefined;
+    this.store.run(`UPDATE instructions SET state = 'sent', sent_at = ? WHERE id = ?`, Date.now(), next.id);
+    this.updateSession(s.id, { state: 'resuming' });
+    this.enqueue(s.node_id, { type: 'message', sessionId: s.id, messageId: next.id, text: next.text, gatewayToken });
+    this.hubEvent(s, 'instruction_sent', { instructionId: next.id, nodeId: s.node_id });
+  }
+
+  closeSession(ctx: HubCtx, args: { sessionId?: string }) {
+    const s = this.sessionFor(ctx, String(args.sessionId));
+    if (isTerminal(s.state)) return this.sessionView(s);
+    if (s.state !== 'awaiting_input' && s.state !== 'paused') throw new ToolError('invalid_state', `close an interactive session while it waits (it is ${s.state})`);
+    this.store.run(`UPDATE instructions SET state = 'cancelled' WHERE session_id = ? AND state = 'queued'`, s.id);
+    this.updateSession(s.id, { state: 'completed', desired: 'cancelled' });
+    this.revokeGatewayTokens(s.id);
+    if (s.node_id) this.enqueue(s.node_id, { type: 'close', sessionId: s.id });
+    this.hubEvent(s, 'closed', { by: ctx.userId });
+    this.audit(ctx.tenantId, `user:${ctx.userId}`, 'session.close', s.id, {});
+    return this.sessionView(this.session(s.id));
+  }
+
+  /** Artifact list (metadata), or one artifact with its content when artifactId is given. */
+  sessionArtifacts(ctx: HubCtx, args: { sessionId?: string; artifactId?: number }) {
+    const s = this.sessionFor(ctx, String(args.sessionId));
+    if (args.artifactId !== undefined) {
+      const a = this.store.get<any>('SELECT * FROM artifacts WHERE id = ? AND session_id = ? AND tenant_id = ?', Number(args.artifactId), s.id, ctx.tenantId);
+      if (!a) throw new ToolError('not_found', 'artifact not found');
+      return { id: a.id, path: a.path, size: a.size, sha256: a.sha256, createdAt: a.created_at, contentBase64: a.content };
+    }
+    return this.store.all<any>('SELECT id, path, size, sha256, content IS NOT NULL AS inline, created_at FROM artifacts WHERE session_id = ? AND tenant_id = ? ORDER BY id', s.id, ctx.tenantId)
+      .map((a) => ({ id: a.id, path: a.path, size: a.size, sha256: a.sha256, inline: a.inline === 1, createdAt: a.created_at }));
+  }
+
+  nodeHistory(ctx: HubCtx, args: { nodeId?: string; limit?: number }) {
+    const n = this.store.get<NodeRow>('SELECT * FROM nodes WHERE id = ? AND tenant_id = ?', String(args.nodeId), ctx.tenantId);
+    if (!n) throw new ToolError('not_found', 'node not found');
+    const limit = Math.min(Math.max(Number(args.limit ?? 100) || 100, 1), 1000);
+    return this.store.all<{ id: number; type: string; data: string; ts: number }>('SELECT id, type, data, ts FROM node_events WHERE node_id = ? AND tenant_id = ? ORDER BY id DESC LIMIT ?', n.id, ctx.tenantId, limit)
+      .map((e) => ({ ...e, data: JSON.parse(e.data) }));
+  }
+
+  private instructionView(i: InstructionRow) {
+    return { id: i.id, text: i.text, state: i.state, createdAt: i.created_at, sentAt: i.sent_at, deliveredAt: i.delivered_at, acknowledgedAt: i.acked_at, reason: i.reason };
+  }
+
   cancelSession(ctx: HubCtx, args: { sessionId?: string }) {
     const s = this.sessionFor(ctx, String(args.sessionId));
     if (isTerminal(s.state)) return this.sessionView(s);
     this.updateSession(s.id, { desired: 'cancelled' });
+    this.store.run(`UPDATE instructions SET state = 'cancelled' WHERE session_id = ? AND state = 'queued'`, s.id);
     if (!s.node_id || s.state === 'queued') this.markTerminal(s, 'cancelled', 'cancelled_before_start');
     else this.enqueue(s.node_id, { type: 'cancel', sessionId: s.id });
     this.audit(ctx.tenantId, `user:${ctx.userId}`, 'session.cancel', s.id, {});
@@ -917,7 +1043,9 @@ export class Hub {
       id: s.id, accountId: s.account_id, mode: s.mode, nodeId: s.node_id, state: s.state, desired: s.desired,
       phase: phaseOf(s.state), pauseReason: s.pause_reason, spec: JSON.parse(s.spec) as SessionSpec,
       latestProgress: latest ? JSON.parse(latest.data) : null, summary: s.summary, error: s.error,
-      createdBy: s.created_by, createdAt: s.created_at, updatedAt: s.updated_at,
+      createdBy: s.created_by, createdAt: s.created_at, updatedAt: s.updated_at, pinnedNodeId: s.pin_node_id,
+      instructions: this.store.all<InstructionRow>('SELECT * FROM instructions WHERE session_id = ? ORDER BY created_at', s.id).map((i) => this.instructionView(i)),
+      artifactCount: this.store.get<{ c: number }>('SELECT COUNT(*) AS c FROM artifacts WHERE session_id = ?', s.id)!.c,
     };
   }
 }
@@ -938,6 +1066,7 @@ function phaseOf(state: SessionState): string {
     case 'assigned': case 'running': case 'resuming': return 'IN_PROGRESS';
     case 'paused': return 'PAUSED';
     case 'disconnected': return 'DEGRADED';
+    case 'awaiting_input': return 'WAITING';
     default: return state.toUpperCase();
   }
 }
@@ -1035,7 +1164,9 @@ function validateSpec(raw: Partial<SessionSpec> | undefined): SessionSpec {
   if (!raw || typeof raw !== 'object') throw new ToolError('invalid_spec');
   const { agent, workspace, prompt } = raw;
   if (typeof agent !== 'string' || !agent) throw new ToolError('invalid_spec', 'agent required');
-  if (typeof workspace !== 'string' || !workspace.startsWith('/')) throw new ToolError('invalid_spec', 'absolute workspace path required');
+  // Absolute path on the node, or a relative one (resolved by the node inside its workspace root).
+  const relOk = typeof workspace === 'string' && /^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(workspace) && !workspace.split('/').includes('..');
+  if (typeof workspace !== 'string' || (!workspace.startsWith('/') && !relOk)) throw new ToolError('invalid_spec', 'workspace must be absolute or a safe relative path');
   if (typeof prompt !== 'string' || !prompt) throw new ToolError('invalid_spec', 'prompt required');
   const spec: SessionSpec = { agent, workspace, prompt };
   if (raw.model !== undefined) spec.model = String(raw.model);
@@ -1044,7 +1175,26 @@ function validateSpec(raw: Partial<SessionSpec> | undefined): SessionSpec {
     spec.steps = raw.steps;
   }
   if (raw.stepDelayMs !== undefined) spec.stepDelayMs = Math.min(Math.max(Number(raw.stepDelayMs) || 0, 0), 60_000);
+  if (raw.interactive !== undefined) spec.interactive = raw.interactive === true;
+  if (prompt.length > 64_000) throw new ToolError('invalid_spec', 'prompt too long');
   return spec;
+}
+
+/** Validate an artifact event; inline content must match the reported sha256 and size. */
+function sanitizeArtifact(d: Record<string, unknown>): { path: string; size: number; sha256: string; content: string | null } | null {
+  const p = typeof d.path === 'string' ? d.path : '';
+  const sha = typeof d.sha256 === 'string' ? d.sha256 : '';
+  const size = Number(d.size);
+  if (!p || p.length > 512 || p.includes('\0') || p.startsWith('/') || p.split('/').includes('..')) return null;
+  if (!/^[0-9a-f]{64}$/.test(sha) || !Number.isInteger(size) || size < 0) return null;
+  let content: string | null = null;
+  if (typeof d.content === 'string') {
+    if (d.content.length > 360_000) return null; // > ~256 KB decoded
+    const bytes = Buffer.from(d.content, 'base64');
+    if (bytes.length !== size || createHash('sha256').update(bytes).digest('hex') !== sha) return null;
+    content = d.content;
+  }
+  return { path: p, size, sha256: sha, content };
 }
 
 function toInt(v: unknown): number {

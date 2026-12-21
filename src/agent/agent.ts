@@ -1,4 +1,5 @@
 import http from 'node:http';
+import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { randomBytes } from 'node:crypto';
 import { checkAssignment, type LocalPolicy } from './policy.ts';
@@ -53,9 +54,11 @@ export interface AgentOptions {
 interface LocalSession {
   id: string;
   assignment: SessionAssignment;
-  state: 'running' | 'paused' | 'done';
+  state: 'running' | 'paused' | 'idle' | 'done';
   seq: number;
   checkpoint: unknown;
+  /** Instruction for the current turn of an interactive session. */
+  input?: string;
   stopRequest: 'pause' | 'cancel' | null;
   pauseReason: PauseReason;
   /** Session-scoped token for the node MCP server; lets an AI CLI report only on itself. */
@@ -82,6 +85,8 @@ export class NodeAgent {
   private redactors: RegExp[];
   private store: AgentStore | null = null;
   private crashed = false;
+  /** Random per process start; the Hub records a 'restarted' node event when it changes. */
+  private readonly bootId = randomBytes(9).toString('base64url');
 
   constructor(opts: AgentOptions) {
     this.opts = { pollWaitMs: 20_000, retryMs: 1000, flushMs: 250, mcp: true, localAccounts: {}, ...opts };
@@ -142,6 +147,8 @@ export class NodeAgent {
     this.running = false;
     this.pollCtrl?.abort();
     await Promise.allSettled(this.loops);
+    // Tell the Hub we are going away on purpose (best effort; offline is detected anyway).
+    await this.hubFetch('/node/v1/bye', { method: 'POST', body: '{}' }).catch(() => {});
     await this.closeMcp();
     this.store?.close();
   }
@@ -166,7 +173,7 @@ export class NodeAgent {
 
   private persist(s: LocalSession): void {
     if (this.crashed || !this.store) return;
-    this.store.saveSession({ id: s.id, assignment: s.assignment, state: s.state, seq: s.seq, checkpoint: s.checkpoint, pauseReason: s.pauseReason });
+    this.store.saveSession({ id: s.id, assignment: s.assignment, state: s.state, seq: s.seq, checkpoint: s.checkpoint, pauseReason: s.pauseReason, input: s.input });
   }
 
   /** Simulates losing the network path to the Hub (Tailscale down, Wi-Fi off…). */
@@ -207,7 +214,8 @@ export class NodeAgent {
       },
       sessions: [...this.sessions.values()]
         .filter((s) => s.state !== 'done')
-        .map((s) => ({ sessionId: s.id, state: s.state as 'running' | 'paused', pauseReason: s.state === 'paused' ? s.pauseReason : undefined })),
+        .map((s) => ({ sessionId: s.id, state: s.state as 'running' | 'paused' | 'idle', pauseReason: s.state === 'paused' ? s.pauseReason : undefined })),
+      bootId: this.bootId,
     };
     await this.hubFetch('/node/v1/hello', { method: 'POST', body: JSON.stringify(body) });
   }
@@ -250,7 +258,15 @@ export class NodeAgent {
 
   private async flush(): Promise<void> {
     if (this.outbox.length === 0 || this.partitioned) return;
-    const batch = this.outbox.slice(0, 200);
+    // Batch by count and size (artifact events can carry up to ~256 KB of content).
+    const batch: AgentEvent[] = [];
+    let bytes = 0;
+    for (const e of this.outbox) {
+      const size = JSON.stringify(e).length;
+      if (batch.length && (batch.length >= 200 || bytes + size > 2_000_000)) break;
+      batch.push(e);
+      bytes += size;
+    }
     try {
       await this.hubFetch('/node/v1/events', { method: 'POST', body: JSON.stringify({ events: batch }) });
       // Only drop after the Hub acknowledged them; a crash before this line replays them and the
@@ -267,6 +283,10 @@ export class NodeAgent {
   private handle(c: NodeCommand): void {
     if (c.type === 'start') {
       const a = c.assignment;
+      // Relative workspace → inside this node's first workspace root (still checked by the policy below).
+      if (!path.isAbsolute(a.spec.workspace) && this.opts.policy.workspaceRoots[0]) {
+        a.spec = { ...a.spec, workspace: path.join(this.opts.policy.workspaceRoots[0], a.spec.workspace) };
+      }
       if (this.sessions.has(a.sessionId)) return;
       const s: LocalSession = {
         id: a.sessionId, assignment: a, state: 'running', seq: 0, checkpoint: a.checkpoint,
@@ -300,9 +320,25 @@ export class NodeAgent {
       } else if (s.state === 'running') {
         this.emit(s, 'state', { state: 'running' });
       }
+    } else if (c.type === 'message') {
+      if (s.state !== 'idle') {
+        this.emit(s, 'instruction', { messageId: c.messageId, state: 'rejected', reason: `session is ${s.state}` });
+        return;
+      }
+      if (c.gatewayToken) s.assignment.gatewayToken = c.gatewayToken;
+      s.input = c.text;
+      this.persist(s);
+      this.emit(s, 'instruction', { messageId: c.messageId, state: 'acknowledged' });
+      this.launch(s);
+    } else if (c.type === 'close') {
+      if (s.state === 'idle' || s.state === 'paused') {
+        s.state = 'done';
+        this.persist(s);
+        this.emit(s, 'state', { state: 'completed', summary: 'closed by owner' });
+      }
     } else if (c.type === 'cancel') {
       if (s.state === 'running') s.stopRequest = 'cancel';
-      else if (s.state === 'paused') {
+      else if (s.state === 'paused' || s.state === 'idle') {
         s.state = 'done';
         this.persist(s);
         this.emit(s, 'state', { state: 'cancelled' });
@@ -335,6 +371,7 @@ export class NodeAgent {
       mode: s.assignment.mode,
       spec: s.assignment.spec,
       checkpoint: s.checkpoint,
+      input: s.input,
       access,
       fetch: access.viaHub ? this.hubRoutedFetch : fetch,
       progress: (text, data) => this.emit(s, 'progress', { text, ...data }),
@@ -395,9 +432,16 @@ export class NodeAgent {
   private finishState(s: LocalSession, o: DriverOutcome): void {
     switch (o.kind) {
       case 'completed':
-        s.state = 'done';
         this.emit(s, 'result', { summary: o.summary });
-        this.emit(s, 'state', { state: 'completed', summary: o.summary });
+        if (s.assignment.spec.interactive) {
+          // Interactive: keep the session (and its workspace) and wait for the next instruction.
+          s.state = 'idle';
+          s.input = undefined;
+          this.emit(s, 'state', { state: 'awaiting_input', summary: o.summary });
+        } else {
+          s.state = 'done';
+          this.emit(s, 'state', { state: 'completed', summary: o.summary });
+        }
         break;
       case 'paused':
         s.state = 'paused';

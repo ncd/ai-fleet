@@ -46,6 +46,7 @@ if (process.env.FLEET_HUB_URL) cfg.hubUrl = process.env.FLEET_HUB_URL;
 if (process.env.FLEET_NODE_NAME) cfg.name = process.env.FLEET_NODE_NAME;
 if (process.env.FLEET_ENROLL_CODE) cfg.enrollCode = process.env.FLEET_ENROLL_CODE;
 const tokenFile = expand(cfg.tokenFile);
+cfg.policy.workspaceRoots = cfg.policy.workspaceRoots.map(expand);
 
 if (!existsSync(tokenFile)) {
   if (!cfg.enrollCode) throw new Error(`no token at ${tokenFile} and no enrollCode in config`);

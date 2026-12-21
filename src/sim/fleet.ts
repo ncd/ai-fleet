@@ -5,6 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { Hub, type HubOptions } from '../hub/hub.ts';
 import { NodeAgent, type AgentOptions, type LocalAccount } from '../agent/agent.ts';
 import { ScriptedDriver } from '../agent/drivers/scripted.ts';
+import { ScriptRunnerDriver } from '../agent/drivers/script-runner.ts';
 import type { LocalPolicy } from '../agent/policy.ts';
 import { McpClient } from '../shared/mcp.ts';
 import { sleep } from '../shared/http.ts';
@@ -112,7 +113,8 @@ export class Fleet {
     const { code } = await this.owner.call<{ code: string }>('fleet_enrollment_code_create');
     const { nodeId, token } = await NodeAgent.enroll(this.hubUrl, code, n.name);
     this.setupSteps.push(`${n.name}: install + enroll agent`);
-    const localAccounts: Record<string, LocalAccount> = {};
+    // Every node can run non-AI scripts: a credential-free "local-runner" login reference.
+    const localAccounts: Record<string, LocalAccount> = { 'local-runner': { provider: 'local' } };
     if (this.mode === 'node_subscription' && n.loggedIn !== false) {
       // The owner logs in on this machine; the resulting credential exists only on this node.
       const credential = `sub-${n.name}-${randomBytes(8).toString('hex')}`;
@@ -129,11 +131,15 @@ export class Fleet {
       hubUrl: this.hubUrl,
       token,
       name: n.name,
-      drivers: { scripted: new ScriptedDriver({ retryMs: TEST_TIMINGS.driverRetryMs }) },
+      drivers: {
+        scripted: new ScriptedDriver({ retryMs: TEST_TIMINGS.driverRetryMs }),
+        'script-runner': new ScriptRunnerDriver({ allowedCommands: ['python3'], runTimeoutMs: 10_000 }),
+      },
       localAccounts,
       policy: {
         allowedModes: [this.mode],
-        agents: ['scripted'],
+        agents: ['scripted', 'script-runner'],
+        commands: ['python3'],
         workspaceRoots: [this.workspaceRoot],
         maxConcurrency: 2,
         ...n.policy,
@@ -154,6 +160,13 @@ export class Fleet {
       this.setupSteps.push(`${n.name}: bind account to node`);
     }
     return agent;
+  }
+
+  /** Register the credential-free "Local runner (no AI)" account and bind it to every node. */
+  async addLocalRunnerAccount(): Promise<string> {
+    const acc = await this.owner.call('account_register', { provider: 'local', mode: 'node_subscription', label: 'Local runner (no AI)', policy: { maxConcurrentSessions: 3 } });
+    for (const nodeId of this.nodeIds.values()) await this.owner.call('account_bind_node', { accountId: acc.id, nodeId, localRef: 'local-runner' });
+    return acc.id;
   }
 
   agent(name: string): NodeAgent {

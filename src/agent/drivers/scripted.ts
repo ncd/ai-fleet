@@ -58,6 +58,17 @@ export class ScriptedDriver implements SessionDriver {
       ctx.progress(`step ${step}/${total} done`, { step, total });
       if (ctx.spec.stepDelayMs) await sleep(ctx.spec.stepDelayMs);
     }
+    if (ctx.input) {
+      // Interactive follow-up: one model call carrying the instruction.
+      const res = await ctx.fetch(`${ctx.access.baseUrl}/v1/messages`, {
+        method: 'POST',
+        headers: { ...ctx.access.headers, 'content-type': 'application/json', 'anthropic-version': '2023-06-01' },
+        body: JSON.stringify({ model: ctx.spec.model ?? 'simulated', max_tokens: 16, messages: [{ role: 'user', content: ctx.input }] }),
+      }).catch(() => null);
+      if (!res || !res.ok) return { kind: 'failed', error: `follow-up call failed: ${res?.status ?? 'network'}` };
+      ctx.progress(`follow-up done: ${ctx.input.slice(0, 60)}`);
+      return { kind: 'completed', summary: `follow-up handled: ${ctx.input.slice(0, 120)}` };
+    }
     return { kind: 'completed', summary: `${total} steps completed` };
   }
 }
