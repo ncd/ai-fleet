@@ -226,3 +226,11 @@ session, and node-MCP progress from a real AI session (needs V6 approval for quo
 | ∥ | U1 task experience (mock) | Can run in parallel; it defines the target UX that R3 follows |
 
 Each step: one commit, tests, report, stop for review.
+
+### Status update (2026-12-21, owner decisions)
+- **Mode B (Hub-owned API key) is paused.** Code already committed stays (gateway, fake-CLI Docker
+  check `7ae76f6`), but no further mode B work and no Anthropic API key is requested. Its Docker test
+  only runs with `FLEET_MODE_B=1`.
+- **Current focus:** mode A — Claude Code with the Claude Max/Pro subscription logged in on the node.
+  The Hub only dispatches and receives status/events; it never takes or stores the credential.
+  No real CLI run or quota use without explicit owner permission.

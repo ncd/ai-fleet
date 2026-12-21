@@ -100,7 +100,9 @@ describe('Docker node (R4) — real container', { skip: enabled ? false : 'set F
   });
 });
 
-describe('Docker node, mode B (hub_api) — fake Claude CLI through the real gateway', { skip: enabled ? false : 'set FLEET_DOCKER_E2E=1 (and have Docker running) to run' }, () => {
+// Mode B is PAUSED (owner decision 2026-12-21): this test only runs with FLEET_MODE_B=1 as well.
+const modeB = enabled && process.env.FLEET_MODE_B === '1';
+describe('Docker node, mode B (hub_api) — fake Claude CLI through the real gateway', { skip: modeB ? false : 'mode B is paused — set FLEET_MODE_B=1 (with FLEET_DOCKER_E2E=1) to run' }, () => {
   // Real Hub + real gateway + real container; the CLI is a fake that makes ONE real HTTP call to
   // ANTHROPIC_BASE_URL with ANTHROPIC_AUTH_TOKEN; the gateway forwards to the simulated provider.
   const name = `tb-${randomBytes(3).toString('hex')}`;
