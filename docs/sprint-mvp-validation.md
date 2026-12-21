@@ -147,3 +147,82 @@ output tokens). Output: sanitized fixtures + findings appended to `ab-evaluation
 ## 12.3 Out of scope (per sprint constraints)
 PWA, Google OAuth, billing, team features, new infrastructure (no Postgres, broker, or WSS),
 Codex driver, orchestrator tokens.
+
+## 12.4 Plan update (2026-12-21): Real Interaction Prototype + PWA UI
+
+Goal: see the product working with **real processes** end to end (Hub, transport, two Native
+Agents, persistence), driven from the PWA, before building the rest of V4. No AI quota is used:
+execution is done by a deterministic, non-AI driver. Nothing is merged to `main`.
+
+```
+Main Mac                                        Docker Desktop (linux/arm64)
+┌──────────────────────────────────┐            ┌──────────────────────────────────┐
+│ Hub (SQLite) ── serves PWA (live)│◄── HTTP ───│ Native Agent "docker-1" (Node 2) │
+│ Native Agent "mac-1" (Node 1)    │  long-poll │  non-root, read-only rootfs      │
+│ PWA in browser: MOCK | LIVE      │            │  /work (workspace) /state (V3)   │
+└──────────────────────────────────┘            │  /identity (node token, separate)│
+                                                └──────────────────────────────────┘
+```
+
+### Tracks and milestones
+
+**Track U — PWA UI**
+
+| ID | Milestone | Acceptance criteria | Depends on |
+|---|---|---|---|
+| U1 | Task experience (mock mode) | Phase stepper (Submitted → Planning → Running → Waiting for you → Report ready → Closed); "what's happening now" line; Activity / Log tabs; instruction thread with delivery states (queued → delivered → acknowledged); pause reasons user / quota / **recovery**; report card (summary, outcomes, files, tokens/cost; open / follow up / close); optional plan review before execution; Tasks list = root tasks. Click-through checks pass; no horizontal overflow at 390 px | — (branch already has the base prototype) |
+| U2 | Mock / live separation | One view layer, two data adapters (`mock`, `live`). A persistent **MOCK · demo data** or **LIVE · <hub>** badge on every screen. Live mode never imports or starts the simulator and never shows mock data; screens or features not supported live are hidden or marked "not in live yet". Switching mode requires a reload | U1 |
+
+**Track R — Real Interaction Prototype**
+
+| ID | Milestone | Acceptance criteria | Depends on |
+|---|---|---|---|
+| R1 | Script-runner driver (no AI) | Executes a small, explicit task DSL in the session workspace: `write <path>` blocks and `run <command>` lines; only commands allowed by the node's local policy (default `python3`); per-run timeout, output and file-size caps; captures stdout/stderr, exit code and generated files (path, size, sha256, text preview). Checkpoint after each action; interactive: every instruction is a new turn in the same workspace. Unit tests: happy path, disallowed command, path traversal (`../`, absolute paths, symlinks), timeout, oversized output | V3 |
+| R2 | Hub/agent additions ("V4-lite") | Interactive sessions (`awaiting_input` after a turn); `session_send` with delivery states; artifacts (metadata + inline content ≤ 256 KB in the Hub DB); `session_close`; node history (`enrolled`, `online`, `offline`, `reconnected`, with reason); MCP tools `session_send`, `session_close`, `session_artifacts`, `node_history`. Tenancy and least-privilege tests extended to all new tools. Existing 63 tests stay green | R1 |
+| R3 | PWA live mode | The Hub serves the PWA (same origin, no CORS). The browser uses the existing MCP endpoint with the owner token (kept in `sessionStorage`, never logged or sent elsewhere). Live updates via `session_events` long-poll plus periodic node refresh. Live screens: Dashboard (live subset), Nodes, Tasks / Session detail (events, logs, instruction, pause/resume/cancel, output and files), node / session / event history | U2, R2 |
+| R4 | Docker Node | Image: Node runtime + `python3`, agent code only. Runs as a non-root uid; read-only root filesystem; `tmpfs /tmp`; named volumes only (`/work`, `/state`, `/identity`), **no host bind mounts**; `--cap-drop=ALL`, `no-new-privileges`, pids/memory/CPU limits; no host environment, no `ANTHROPIC_*`, no `~/.claude*`, no Claude CLI in the image. Local policy: drivers `script-runner` only, commands `python3` only, workspace `/work`. Enrolls with a one-time code on first start; token in `/identity` (outside `/state`, per V3 AC 6). Reaches the Hub via `host.docker.internal` (to verify on Docker Desktop; fallback documented). Checks: `docker inspect` (User, ReadonlyRootfs, CapDrop, Mounts) and a scan of the container env/filesystem for credentials and host paths | R1, V3 |
+| R5 | End-to-end demo + automated e2e | `npm run demo:live` brings up the Hub, the Mac node and the Docker node. The 7 demo steps below pass with evidence (Hub records + screenshots). Opt-in automated test `FLEET_DOCKER_E2E=1 npm run test:docker` (skipped when Docker is not available) | R2, R3, R4 |
+| R6 | Docs | Demo runbook, security notes for the Docker node, and the test matrix (below) | R5 |
+
+### The 7 demo steps (R5 acceptance)
+
+| # | Step | Evidence required (live mode, nothing simulated) |
+|---|---|---|
+| 1 | Register the Docker node; it shows online in the PWA | `node_history` has `enrolled` + `online` from the real container; the PWA Nodes screen shows it online with its capabilities |
+| 2 | Dispatch "Hello World (Python)" from the PWA to the Docker node | The session is placed on `docker-1`; the Hub's `commands` row was delivered to that node |
+| 3 | Real-time execution events and logs | Events arrive in the PWA while running (seq-ordered, from `node:docker-1`), incl. the `run python3 hello.py` step |
+| 4 | Actual output and generated files | stdout `Hello, World!` and `hello.py` (+ any generated file) shown with size and sha256 from the container |
+| 5 | Follow-up instruction in the interactive session | After `awaiting_input`, an instruction from the PWA runs as a new turn in the same `/work` (e.g. change the greeting, write `output.txt`); delivery states visible |
+| 6 | Stop / restart the Docker node | `docker stop` → node offline, session `paused (recovery)`; `docker start` → reconnect, resume, and finish from the checkpoint; also `docker kill` (SIGKILL) → same recovery |
+| 7 | History | The PWA shows node history (online/offline/reconnected), session state history and the full event log for the demo |
+
+### Test matrix (what is real vs scripted)
+
+| Test | Hub | Native Agent | Driver | Model provider | Real OS processes |
+|---|---|---|---|---|---|
+| `test/units.test.ts` | — | — | — | — | — |
+| `test/security.test.ts`, `test/ab-scenarios.test.ts`, `test/quota-status.test.ts` | Real HTTP server (in test process) | Real code, in test process | Scripted | Simulated (FakeProvider over HTTP) | No |
+| `test/durable-agent.test.ts` | Real | Real code; one test runs the agent in a **child process** killed with `SIGKILL` | Scripted | Simulated | Yes (agent process) |
+| `test/claude-stream.test.ts` | — | — | **Real** `ClaudeCodeDriver` | Fake CLI replaying sanitized real Claude Code output | Yes (fake CLI process) |
+| UI click-through checks (`/tmp/ui-qa`, to be moved into the repo in U2) | — (mock mode) | — | — | — | Headless Chrome |
+| R1 script-runner tests (planned) | — | — | Script-runner | none (no AI) | Yes (`python3`) |
+| R5 docker e2e (planned, opt-in) | Real | Real, **in a Docker container** + Mac node | Script-runner | none (no AI) | Yes (container, `python3`) |
+
+### Relation to V4
+R2 delivers part of V4 (interactive sessions, instructions, artifacts/report) for any driver.
+Still in V4 afterwards: the `fleet` CLI, Claude Code interactive turns via `--resume` in a real
+session, and node-MCP progress from a real AI session (needs V6 approval for quota).
+
+### Proposed sequence ("walking skeleton": something real visible early)
+
+| Step | Work | Demo checkpoint after the step |
+|---|---|---|
+| 1 | R1 script-runner driver | Unit tests run real `python3` locally |
+| 2 | R4 Docker node | Container enrolls and shows **online** in the Hub (steps 1, partly 6) |
+| 3 | U2 adapters + R3 minimal (Hub serves PWA, live Nodes screen) | Docker node visible **online in the PWA** (step 1) |
+| 4 | R2 V4-lite in Hub/agent | Dispatch, events, output/files, follow-up via MCP (steps 2–5) |
+| 5 | R3 full live Session detail + history | Steps 2–7 from the PWA |
+| 6 | R5 demo script + opt-in docker e2e, R6 docs | All 7 steps reproducible with one command |
+| ∥ | U1 task experience (mock) | Can run in parallel; it defines the target UX that R3 follows |
+
+Each step: one commit, tests, report, stop for review.
