@@ -85,6 +85,8 @@ export class NodeAgent {
   private redactors: RegExp[];
   private store: AgentStore | null = null;
   private crashed = false;
+  /** Shutting down: accept no new commands (a resume sent now is picked up after the restart). */
+  private stopping = false;
   private lastHubError: string | null = null;
   /** Random per process start; the Hub records a 'restarted' node event when it changes. */
   private readonly bootId = randomBytes(9).toString('base64url');
@@ -141,6 +143,10 @@ export class NodeAgent {
    * (reason: recovery) so they resume after the restart; without it they are cancelled.
    */
   async stop(): Promise<void> {
+    // 1) Stop taking commands first, so the Hub cannot resume work we are about to pause.
+    this.stopping = true;
+    this.pollCtrl?.abort();
+    // 2) Pause (durable) or cancel (in-memory) running sessions at their next safe boundary.
     if (this.store) {
       for (const s of this.sessions.values()) if (s.state === 'running') { s.stopRequest = 'pause'; s.pauseReason = 'recovery'; }
       for (let i = 0; i < 100 && [...this.sessions.values()].some((s) => s.state === 'running'); i++) await sleep(50);
@@ -225,7 +231,7 @@ export class NodeAgent {
   }
 
   private async pollLoop(): Promise<void> {
-    while (this.running) {
+    while (this.running && !this.stopping) {
       try {
         if (!this.helloDone) {
           await this.hello();
@@ -253,7 +259,7 @@ export class NodeAgent {
           this.lastHubError = reason;
           console.warn(`[agent] ${this.opts.name}: hub request failed (${reason}); retrying every ${this.opts.retryMs} ms`);
         }
-        if (this.running) await sleep(this.opts.retryMs);
+        if (this.running && !this.stopping) await sleep(this.opts.retryMs);
         continue;
       }
       this.lastHubError = null;

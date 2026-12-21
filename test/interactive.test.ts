@@ -149,6 +149,33 @@ describe('interactive sessions, instructions and artifacts (R2) — real python3
 });
 
 describe('agent configuration edge cases', () => {
+  it('a short heartbeat timeout does not make a long-polling node flap offline', async () => {
+    const { Hub } = await import('../src/hub/hub.ts');
+    const { NodeAgent } = await import('../src/agent/agent.ts');
+    const { ScriptedDriver } = await import('../src/agent/drivers/scripted.ts');
+    const { mkdtempSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { randomBytes } = await import('node:crypto');
+    const hub = new Hub({ dbPath: path.join(mkdtempSync(path.join(tmpdir(), 'fleet-hb-')), 'hub.db'), masterKey: randomBytes(32), nodeTimeoutMs: 600, tickMs: 50, maxPollWaitMs: 25_000 });
+    const url = await hub.start();
+    const owner = new McpClient(`${url}/mcp`, hub.bootstrapTenant('t', 'o@example.com').token);
+    const { token } = await NodeAgent.enroll(url, (await owner.call('fleet_enrollment_code_create')).code, 'hb');
+    const agent = new NodeAgent({ hubUrl: url, token, name: 'hb', drivers: { scripted: new ScriptedDriver() }, pollWaitMs: 20_000, retryMs: 100, flushMs: 50,
+      policy: { allowedModes: ['node_subscription'], agents: ['scripted'], workspaceRoots: ['/tmp'], maxConcurrency: 1 } });
+    await agent.start();
+    try {
+      await sleep(400);
+      for (let i = 0; i < 12; i++) {
+        await sleep(150);
+        const n = (await owner.call<any[]>('fleet_nodes_list'))[0];
+        assert.equal(n.online, true, `flapped offline after ${400 + i * 150} ms`);
+      }
+    } finally {
+      await agent.stop();
+      await hub.stop();
+    }
+  });
+
   it('a node without any local login (typical mode B node) still connects', async () => {
     const f = await Fleet.create({ mode: 'hub_api', nodes: [] });
     try {

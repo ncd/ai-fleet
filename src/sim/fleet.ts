@@ -109,6 +109,14 @@ export class Fleet {
     return agent;
   }
 
+  /** Start a new agent process for a node whose previous agent is already stopped. */
+  async startAgent(name: string): Promise<NodeAgent> {
+    const agent = new NodeAgent(this.agentOptions.get(name)!);
+    await agent.start();
+    this.agents.set(name, agent);
+    return agent;
+  }
+
   async addNode(n: NodeSetup, { start = true } = {}): Promise<NodeAgent | null> {
     const { code } = await this.owner.call<{ code: string }>('fleet_enrollment_code_create');
     const { nodeId, token } = await NodeAgent.enroll(this.hubUrl, code, n.name);

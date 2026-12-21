@@ -99,6 +99,8 @@ export class Hub {
       maxPollWaitMs: 25_000,
       ...opts,
     };
+    // A long-poll must return well before the heartbeat timeout, or a waiting node looks offline.
+    this.opts.maxPollWaitMs = Math.max(100, Math.min(this.opts.maxPollWaitMs, Math.floor(this.opts.nodeTimeoutMs / 2)));
     this.store = new Store(opts.dbPath);
     this.bus.setMaxListeners(0);
     this.tools = buildHubTools(this);

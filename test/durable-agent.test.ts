@@ -143,6 +143,32 @@ for (const mode of EXECUTION_MODES) {
       }
     });
 
+    it('graceful stop really stops: no work runs after stop() even though the Hub asks to resume', { skip: mode === 'hub_api' ? 'uses the script-runner with the local (mode A) account' : false }, async () => {
+      // Real python3 steps of 0.5 s: stop() lands mid-step and has to wait for the step to end —
+      // exactly the window in which the Hub sees the recovery pause and sends a resume.
+      const f = await Fleet.create({ mode, nodes: [{ name: 'node-1', durable: true }] });
+      try {
+        const local = await f.addLocalRunnerAccount();
+        const script = Array.from({ length: 8 }, (_, i) => `run python3 -c "import time; time.sleep(0.5); print('step ${i + 1}')"`).join('\n') + '\n';
+        const s = await f.owner.call('session_create', { accountId: local, spec: { agent: 'script-runner', workspace: 'graceful', prompt: script } });
+        const printed = async () => (await f.events(s.id)).filter((e) => /^step \d$/.test(e.data?.text ?? '')).map((e) => e.data.text as string);
+        await f.waitFor(async () => (await printed()).length >= 2, 'two steps done');
+        await sleep(150); // inside step 3
+        await f.agent('node-1').stop();
+        const atStop = (await printed()).length;
+        await sleep(1200); // the Hub has seen the recovery pause and asked to resume by now
+        assert.equal((await printed()).length, atStop, 'a stopped agent must not keep working');
+        assert.ok(['paused', 'resuming'].includes((await f.session(s.id)).state), (await f.session(s.id)).state);
+        await f.startAgent('node-1');
+        await f.waitState(s.id, 'completed', 15_000);
+        const all = await printed();
+        assert.equal(new Set(all).size, 8, 'every step ran exactly once overall');
+        await assertExactlyOnce(f, s.id);
+      } finally {
+        await f.teardown();
+      }
+    });
+
     it('graceful stop pauses running work (recovery) and resumes it after the restart', async () => {
       const f = await Fleet.create({ mode, nodes: [{ name: 'node-1', durable: true }] });
       try {
