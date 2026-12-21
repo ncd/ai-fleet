@@ -4,11 +4,13 @@ import type { AddressInfo } from 'node:net';
 import { randomBytes } from 'node:crypto';
 import { checkAssignment, type LocalPolicy } from './policy.ts';
 import { AgentStore } from './state.ts';
+import { defaultToolProbe, localResources, probeTools, type ToolProbe } from './capabilities.ts';
 import type { DriverContext, DriverOutcome, SessionDriver } from './driver.ts';
 import { handleMcpRequest, ToolError, type McpTool } from '../shared/mcp.ts';
 import { requestToken, readJson, sendJson, sleep } from '../shared/http.ts';
 import type {
   LoginInfo,
+  NodeTool,
   AgentEvent,
   AgentEventType,
   ModelAccess,
@@ -56,6 +58,12 @@ export interface AgentOptions {
    */
   loginProbe?: (localRef: string, account: LocalAccount) => Promise<LoginInfo>;
   loginProbeIntervalMs?: number;
+  /** O1: owner-defined labels advertised to the Hub (e.g. { docker: "true" }). */
+  labels?: Record<string, string>;
+  /** O1: what the owner declares about this node's network access (not enforced by the agent). */
+  network?: 'unrestricted' | 'none' | 'unknown';
+  /** O1: version probe for allowed commands (default: `<cmd> --version`, argv only). */
+  toolProbe?: ToolProbe;
 }
 
 interface LocalSession {
@@ -78,7 +86,10 @@ interface LocalSession {
  * sequence-numbered events that survive disconnects and Hub restarts.
  */
 export class NodeAgent {
-  readonly opts: Required<Omit<AgentOptions, 'localAccounts' | 'stateDir' | 'loginProbe'>> & { localAccounts: Record<string, LocalAccount>; stateDir?: string; loginProbe?: AgentOptions['loginProbe'] };
+  readonly opts: Required<Omit<AgentOptions, 'localAccounts' | 'stateDir' | 'loginProbe' | 'labels' | 'network' | 'toolProbe'>> & {
+    localAccounts: Record<string, LocalAccount>; stateDir?: string; loginProbe?: AgentOptions['loginProbe'];
+    labels: Record<string, string>; network: 'unrestricted' | 'none' | 'unknown'; toolProbe: ToolProbe;
+  };
   mcpUrl = '';
   private sessions = new Map<string, LocalSession>();
   private outbox: AgentEvent[] = [];
@@ -96,6 +107,7 @@ export class NodeAgent {
   private stopping = false;
   private lastHubError: string | null = null;
   private logins = new Map<string, LoginInfo>();
+  private tools: NodeTool[] = [];
   private probeTimer: NodeJS.Timeout | null = null;
   /** Random per process start; the Hub records a 'restarted' node event when it changes. */
   private readonly bootId = randomBytes(9).toString('base64url');
@@ -103,7 +115,10 @@ export class NodeAgent {
   constructor(opts: AgentOptions) {
     // `?? {}` after the spread: an explicit `localAccounts: undefined` must not erase the default
     // (a mode B node has no local logins and still has to connect).
-    this.opts = { pollWaitMs: 20_000, retryMs: 1000, flushMs: 250, mcp: true, loginProbeIntervalMs: 10 * 60_000, ...opts, localAccounts: opts.localAccounts ?? {} };
+    this.opts = {
+      pollWaitMs: 20_000, retryMs: 1000, flushMs: 250, mcp: true, loginProbeIntervalMs: 10 * 60_000, ...opts,
+      localAccounts: opts.localAccounts ?? {}, labels: opts.labels ?? {}, network: opts.network ?? 'unknown', toolProbe: opts.toolProbe ?? defaultToolProbe,
+    };
     this.redactors = (opts.policy.redactPatterns ?? []).map((p) => new RegExp(p, 'g'));
   }
 
@@ -124,7 +139,8 @@ export class NodeAgent {
     }
     if (this.opts.mcp) await this.startMcp();
     await this.probeLogins();
-    if (this.opts.loginProbe) this.probeTimer = setInterval(() => { void this.probeLogins(); }, this.opts.loginProbeIntervalMs);
+    await this.probeTools();
+    this.probeTimer = setInterval(() => { void this.probeLogins(); void this.probeTools(); }, this.opts.loginProbeIntervalMs);
     this.running = true;
     this.loops = [this.pollLoop(), this.flushLoop()];
   }
@@ -141,6 +157,15 @@ export class NodeAgent {
       this.logins.set(ref, next);
     }
     if (changed) this.helloDone = false;
+  }
+
+  /** O1: versions of the commands the local policy allows (re-hello when they change). */
+  async probeTools(): Promise<void> {
+    const next = await probeTools(this.opts.policy.commands ?? [], this.opts.toolProbe);
+    if (JSON.stringify(next) !== JSON.stringify(this.tools)) {
+      this.tools = next;
+      this.helloDone = false;
+    }
   }
 
   /**
@@ -193,6 +218,7 @@ export class NodeAgent {
   async crash(): Promise<void> {
     this.crashed = true;
     this.running = false;
+    if (this.probeTimer) clearInterval(this.probeTimer);
     this.pollCtrl?.abort();
     for (const s of this.sessions.values()) if (s.state === 'running') s.stopRequest = 'cancel';
     this.store?.close();
@@ -247,6 +273,9 @@ export class NodeAgent {
         modes: [...this.opts.policy.allowedModes],
         localAccounts: Object.entries(this.opts.localAccounts).map(([localRef, a]) => ({ localRef, provider: a.provider, ...(this.logins.has(localRef) ? { login: this.logins.get(localRef) } : {}) })),
         maxConcurrency: this.opts.policy.maxConcurrency,
+        tools: this.tools,
+        resources: localResources(this.opts.labels),
+        permissions: { commands: (this.opts.policy.commands ?? []).map((c) => path.basename(c)), workspaceRoots: this.opts.policy.workspaceRoots.length, network: this.opts.network },
       },
       sessions: [...this.sessions.values()]
         .filter((s) => s.state !== 'done')

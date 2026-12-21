@@ -170,4 +170,37 @@ export interface NodeCapabilities {
   modes: ExecutionMode[];
   localAccounts: { localRef: string; provider: string; login?: LoginInfo }[];
   maxConcurrency: number;
+  /** O1: tools probed on the node (`<cmd> --version`), only for commands its local policy allows. */
+  tools?: NodeTool[];
+  resources?: NodeResources;
+  permissions?: NodePermissions;
+}
+
+/**
+ * Drivers that run real processes without any AI model or provider quota. Only these may run on
+ * a tenant's built-in `local` account; every other driver counts as AI (safe default).
+ */
+export const EXECUTION_DRIVERS: readonly string[] = ['script-runner'];
+export const isExecutionDriver = (agent: string): boolean => EXECUTION_DRIVERS.includes(agent);
+
+export interface NodeTool {
+  name: string;
+  version: string | null;
+}
+
+export interface NodeResources {
+  os: string;
+  arch: string;
+  cpus: number;
+  memMb: number;
+  /** Owner-defined labels from the node config, e.g. { docker: "true", env: "lab" }. */
+  labels: Record<string, string>;
+}
+
+export interface NodePermissions {
+  /** Executables the node lets execution drivers run. */
+  commands: string[];
+  /** Number of workspace roots (paths never leave the node). */
+  workspaceRoots: number;
+  network: 'unrestricted' | 'none' | 'unknown';
 }

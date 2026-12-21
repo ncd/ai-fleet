@@ -27,6 +27,8 @@ export interface NodeSetup {
   extraLogins?: Record<string, string>;
   /** V3: give the agent a durable state directory (survives restartAgent). */
   durable?: boolean;
+  /** O1: labels advertised for capability-based placement. */
+  labels?: Record<string, string>;
 }
 
 export interface FleetOptions {
@@ -153,6 +155,7 @@ export class Fleet {
         ...n.policy,
       },
       ...(n.durable ? { stateDir: this.stateDir(n.name) } : {}),
+      ...(n.labels ? { labels: n.labels } : {}),
       ...TEST_TIMINGS.agent,
     };
     this.agentOptions.set(n.name, opts);

@@ -8,7 +8,8 @@
  *   "enrollCode": "<one-time code, first run only>",
  *   "policy": { "allowedModes": ["node_subscription"], "agents": ["claude-code"],
  *               "workspaceRoots": ["/Users/me/Workspace"], "maxConcurrency": 2 },
- *   "localAccounts": { "claude-main": { "provider": "anthropic" } }
+ *   "localAccounts": { "claude-main": { "provider": "anthropic" } },
+ *   "labels": { "docker": "true" }, "network": "unknown"
  * }
  * `stateDir` (optional) holds durable agent state; it never contains tokens or credentials.
  * `localAccounts` only names logins that already exist on this machine (e.g. `claude login`);
@@ -36,6 +37,9 @@ interface AgentConfig {
   stateDir?: string;
   /** Optional driver settings, e.g. { "claude-code": { "bin": "...", "binArgs": [...] } }. */
   drivers?: { 'claude-code'?: { bin?: string; binArgs?: string[] } };
+  /** Advertised to the Hub for capability-based placement (O1). */
+  labels?: Record<string, string>;
+  network?: 'unrestricted' | 'none' | 'unknown';
 }
 
 const expand = (p: string) => (p.startsWith('~/') ? path.join(homedir(), p.slice(2)) : p);
@@ -96,6 +100,8 @@ const agent = new NodeAgent({
   name: cfg.name,
   policy: cfg.policy,
   localAccounts: cfg.localAccounts,
+  labels: cfg.labels,
+  network: cfg.network,
   stateDir: expand(cfg.stateDir ?? `~/.local/state/ai-fleet/${cfg.name}`),
   // Mode A: verify each CLI subscription login on this node (no quota) and report it in hello.
   loginProbe: (_ref, acc) => acc.provider === 'anthropic'

@@ -10,5 +10,7 @@
     "workspaceRoots": ["/work"],
     "maxConcurrency": 2
   },
-  "localAccounts": { "local-runner": { "provider": "local" } }
+  "localAccounts": { "local-runner": { "provider": "local" } },
+  "labels": { "docker": "true" },
+  "network": "unknown"
 }

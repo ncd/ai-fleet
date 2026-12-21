@@ -69,8 +69,8 @@ function loginScreen(error = '') {
 // ───────── data + routing ─────────
 async function poll() {
   try {
-    const [nodes, sessions, accounts] = await Promise.all([call('fleet_nodes_list'), call('session_list'), call('accounts_list')]);
-    Object.assign(state, { nodes, sessions, accounts, lastOk: Date.now(), error: null });
+    const [nodes, sessions, accounts, caps] = await Promise.all([call('fleet_nodes_list'), call('session_list'), call('accounts_list'), call('fleet_capabilities')]);
+    Object.assign(state, { nodes, sessions, accounts, caps, lastOk: Date.now(), error: null });
   } catch (err) {
     if (err instanceof AuthError) return loginScreen('Your session ended. Connect again.');
     state.error = err.message;

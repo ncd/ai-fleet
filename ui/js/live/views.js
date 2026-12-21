@@ -20,6 +20,23 @@ function sessionRow(state, s) {
 }
 
 /** Login state reported by the node itself (metadata only — the Hub never sees the credential). */
+/** O1 capability registry for one node: tools, labels, resources, permissions, AI availability. */
+function capabilityCard(c) {
+  if (!c) return '';
+  const tools = c.tools.map((t) => `<span class="pill outline">${icon('terminal')}${esc(t.name)}${t.version ? ` ${esc(t.version)}` : ''}</span>`).join('') || '<span class="muted">none reported</span>';
+  const labels = Object.entries(c.resources?.labels ?? {}).map(([k, v]) => `<span class="pill neutral">${esc(k)}=${esc(v)}</span>`).join('') || '<span class="muted">none</span>';
+  const ai = c.ai.map((a) => `<div class="row wrap" style="gap:6px"><span class="pill ${a.available ? 'good' : 'warn'}">${icon(a.available ? 'check' : 'alert')}${esc(a.label)} · ${esc(a.drivers.join(', '))}</span>${a.available ? '' : `<span class="small muted">${esc(a.reason ?? '')}</span>`}</div>`).join('')
+    || '<span class="muted">no AI account here — execution tasks only</span>';
+  const r = c.resources;
+  return `<section class="card mt"><div class="card-head"><h2>Capabilities</h2></div><div class="card-body small stack tight">
+    <div><span class="muted">Drivers</span> ${c.drivers.map((d) => `<span class="pill outline">${esc(d.name)} · ${d.kind === 'ai' ? 'AI' : 'no AI'}</span>`).join('')}</div>
+    <div><span class="muted">Tools</span> ${tools}</div>
+    <div><span class="muted">Labels</span> ${labels}</div>
+    ${r ? `<div class="muted">${esc(r.os)}/${esc(r.arch)} · ${r.cpus} CPUs · ${Math.round(r.memMb / 1024)} GB · network ${esc(c.permissions?.network ?? 'unknown')}</div>` : ''}
+    <div><span class="muted">AI availability</span><div class="stack tight mt-s">${ai}</div></div>
+  </div></section>`;
+}
+
 function loginLine(l) {
   const lg = l.login;
   const pill = !lg ? '<span class="pill outline">not checked</span>'
@@ -88,7 +105,8 @@ export const views = [
         const n = state.nodes.find((x) => x.id === params[0]);
         if (!n) return empty('Node not found.');
         return `<div class="page-head" style="margin-bottom:0"><div class="grow"><div class="row wrap" style="gap:10px"><h1>${esc(n.name)}</h1>${n.online ? '<span class="pill good">online</span>' : '<span class="pill neutral">offline</span>'}</div>
-          <p>id <code>${esc(n.id)}</code> · ${n.online ? 'heartbeat' : 'last seen'} ${n.lastSeenAt ? rel(n.lastSeenAt) : 'never'} · drivers ${esc(n.capabilities.agents.join(', '))} · ${n.capabilities.maxConcurrency} slots</p></div></div>`;
+          <p>id <code>${esc(n.id)}</code> · ${n.online ? 'heartbeat' : 'last seen'} ${n.lastSeenAt ? rel(n.lastSeenAt) : 'never'} · drivers ${esc(n.capabilities.agents.join(', '))} · ${n.capabilities.maxConcurrency} slots</p></div></div>
+          ${capabilityCard((state.caps ?? []).find((c) => c.nodeId === n.id))}`;
       },
       sessions: ({ state, params }) => state.sessions.filter((s) => s.nodeId === params[0]).reverse().map((s) => sessionRow(state, s)).join('') || empty('No sessions on this node yet.'),
     },

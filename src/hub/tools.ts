@@ -22,6 +22,12 @@ export function buildHubTools(hub: Hub): McpTool<HubCtx>[] {
       handler: (_a, ctx) => hub.listNodes(ctx),
     },
     {
+      name: 'fleet_capabilities',
+      description: 'Capability registry: per node its drivers (ai | execution), probed tools with versions, resources and labels, declared permissions, and which AI accounts are available there now. Use it to decide where work can run.',
+      inputSchema: obj({ nodeId: id }),
+      handler: (a: { nodeId?: string }, ctx) => hub.capabilities(ctx, a),
+    },
+    {
       name: 'fleet_enrollment_code_create',
       description: 'Owner only. Create a single-use, 15-minute code to enroll a new node.',
       inputSchema: obj({}),

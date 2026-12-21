@@ -12,6 +12,7 @@ import { HttpError, readJson, readRaw, requestToken, sendJson } from '../shared/
 import { handleMcpRequest, ToolError, type McpTool } from '../shared/mcp.ts';
 import {
   EXECUTION_MODES,
+  isExecutionDriver,
   isTerminal,
   type AgentEvent,
   type ExecutionMode,
@@ -807,6 +808,56 @@ export class Hub {
     }));
   }
 
+  /**
+   * O1 capability registry: what each node can run — drivers, probed tools, resources, declared
+   * permissions — and which AI accounts are usable there right now (computed, never stored).
+   * No local refs, profile paths, emails or credentials leave the Hub.
+   */
+  capabilities(ctx: HubCtx, args: { nodeId?: string }) {
+    const nodes = args.nodeId
+      ? this.store.all<NodeRow>('SELECT * FROM nodes WHERE id = ? AND tenant_id = ?', String(args.nodeId), ctx.tenantId)
+      : this.store.all<NodeRow>('SELECT * FROM nodes WHERE tenant_id = ? ORDER BY name', ctx.tenantId);
+    if (args.nodeId && !nodes.length) throw new ToolError('not_found', 'node not found');
+    const accounts = this.store.all<AccountRow>(`SELECT * FROM accounts WHERE tenant_id = ? AND provider != 'local' ORDER BY created_at`, ctx.tenantId)
+      .filter((a) => this.modes.includes(a.mode));
+    const now = Date.now();
+    return nodes.map((n) => {
+      const caps = parseCaps(n.capabilities);
+      return {
+        nodeId: n.id, name: n.name, online: n.online === 1, lastSeenAt: n.last_seen_at,
+        load: this.nodeLoad(n.id), maxConcurrency: caps.maxConcurrency,
+        drivers: caps.agents.map((d) => ({ name: d, kind: isExecutionDriver(d) ? 'execution' : 'ai' })),
+        tools: caps.tools ?? [],
+        resources: caps.resources ?? null,
+        permissions: caps.permissions ?? null,
+        ai: accounts.flatMap((a) => {
+          const v = this.aiAvailability(n, a, now);
+          return v ? [{ accountId: a.id, provider: a.provider, label: a.label, drivers: v.drivers, available: v.reason === null, reason: v.reason,
+            quota: Object.fromEntries(liveWindows(a, now).map((w) => [w.name, w.utilization])) }] : [];
+        }),
+      };
+    });
+  }
+
+  /**
+   * Can `a` run AI work on node `n`? null = the account is not set up there at all; otherwise the
+   * AI drivers it would use and why it is unavailable right now (reason null = available).
+   */
+  private aiAvailability(n: NodeRow, a: AccountRow, now = Date.now()): { drivers: string[]; reason: string | null } | null {
+    if (a.provider === 'local' || a.mode !== 'node_subscription') return null;
+    const caps = parseCaps(n.capabilities);
+    const b = this.store.get<{ local_ref: string }>('SELECT local_ref FROM account_bindings WHERE account_id = ? AND node_id = ?', a.id, n.id);
+    const login = b && caps.localAccounts.find((l) => l.localRef === b.local_ref && l.provider === a.provider);
+    if (!login) return null;
+    const drivers = caps.agents.filter((d) => !isExecutionDriver(d));
+    let reason: string | null = null;
+    if (n.online !== 1) reason = 'node offline';
+    else if (!drivers.length) reason = 'no AI driver on this node';
+    else if (login.login && !login.login.eligible) reason = login.login.loggedIn ? 'not a subscription login' : 'not logged in';
+    else reason = this.accountBlocked(a, now);
+    return { drivers, reason };
+  }
+
   createEnrollmentCode(ctx: HubCtx) {
     requireOwner(ctx);
     const code = randomBytes(12).toString('base64url');
@@ -1152,7 +1203,41 @@ function sanitizeCapabilities(c: Partial<NodeCapabilities> | undefined, served: 
           .map((l) => ({ localRef: l.localRef, provider: l.provider, ...(l.login && typeof l.login === 'object' ? { login: sanitizeLogin(l.login) } : {}) }))
       : [],
     maxConcurrency: Math.min(Math.max(toInt(c?.maxConcurrency), 0), 64),
+    ...sanitizeRegistry(c),
   };
+}
+
+const TOOL_NAME = /^[A-Za-z0-9._+-]{1,64}$/;
+const LABEL_KEY = /^[a-z0-9_.-]{1,32}$/;
+const LABEL_VALUE = /^[A-Za-z0-9_.:-]{1,32}$/;
+
+/** O1 capability registry fields: bounded and typed; free text never passes (no paths, no emails). */
+function sanitizeRegistry(c: Partial<NodeCapabilities> | undefined): Pick<NodeCapabilities, 'tools' | 'resources' | 'permissions'> {
+  const out: Pick<NodeCapabilities, 'tools' | 'resources' | 'permissions'> = {};
+  if (Array.isArray(c?.tools)) {
+    out.tools = c!.tools.filter((t) => typeof t?.name === 'string' && TOOL_NAME.test(t.name)).slice(0, 50).map((t) => ({
+      name: t.name,
+      version: typeof t.version === 'string' && /^[0-9A-Za-z.+-]{1,64}$/.test(t.version) ? t.version : null,
+    }));
+  }
+  const r = c?.resources;
+  if (r && typeof r === 'object') {
+    const word = (v: unknown) => (typeof v === 'string' && /^[a-z0-9_]{1,24}$/.test(v) ? v : 'unknown');
+    const labels: Record<string, string> = {};
+    for (const [k, v] of Object.entries(r.labels && typeof r.labels === 'object' ? r.labels : {}).slice(0, 20)) {
+      if (LABEL_KEY.test(k) && typeof v === 'string' && LABEL_VALUE.test(v)) labels[k] = v;
+    }
+    out.resources = { os: word(r.os), arch: word(r.arch), cpus: Math.min(Math.max(toInt(r.cpus), 0), 4096), memMb: Math.min(Math.max(toInt(r.memMb), 0), 64 * 1024 * 1024), labels };
+  }
+  const p = c?.permissions;
+  if (p && typeof p === 'object') {
+    out.permissions = {
+      commands: (Array.isArray(p.commands) ? p.commands : []).filter((x): x is string => typeof x === 'string' && TOOL_NAME.test(x)).slice(0, 50),
+      workspaceRoots: Math.min(Math.max(toInt(p.workspaceRoots), 0), 100),
+      network: p.network === 'unrestricted' || p.network === 'none' ? p.network : 'unknown',
+    };
+  }
+  return out;
 }
 
 const NODE_SIGNAL_SOURCES: QuotaSource[] = ['reset_header', 'retry_after', 'body_text', 'policy_fallback'];
