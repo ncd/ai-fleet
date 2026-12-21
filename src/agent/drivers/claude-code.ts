@@ -23,18 +23,37 @@ export const NODE_MCP_ALLOWED_TOOLS = [`mcp__${NODE_MCP_SERVER}__session_report_
 export const FLEET_MCP_SERVER = 'fleet';
 
 /**
- * G1 owner condition: an orchestrator gets ONLY the configured AI Fleet MCP tools. Every built-in
- * tool is removed from its context (`--tools ""` — even `dontAsk` would still allow file reads and
- * read-only Bash), anything not pre-approved is denied, other MCP servers are skipped
- * (`--strict-mcp-config`), skills/commands are off, and hooks from the CLI profile do not run.
- * Flags per https://code.claude.com/docs/en/cli-reference (verified against the docs, not the CLI).
+ * G1 owner conditions: an orchestrator gets ONLY the configured AI Fleet MCP tools and ONLY
+ * instructions AI Fleet controls (its brief). Flags and keys per the Claude Code docs
+ * (cli-reference, settings, memory) — verified against the docs, not by running the CLI.
+ *  - `--tools ""`: every built-in tool removed (even `dontAsk` would allow reads / read-only Bash)
+ *  - `--permission-mode dontAsk`: anything not pre-approved is denied
+ *  - `--disable-slash-commands`: no skills or commands
+ *  - `--setting-sources project,local`: the profile's user settings.json is not loaded (its
+ *    hooks, plugins, output style, env, apiKeyHelper…); the empty workspace has no project files
+ *  - `--settings <0600 file>` (ORCHESTRATOR_SETTINGS): no hooks, no auto memory, no skill shell,
+ *    and no CLAUDE.md / AGENTS.md / rules from user, project, local or parent directories
  */
 export const ORCHESTRATOR_LOCKDOWN_ARGS: readonly string[] = [
   '--tools', '',
   '--permission-mode', 'dontAsk',
   '--disable-slash-commands',
-  '--settings', JSON.stringify({ disableAllHooks: true, autoMemoryEnabled: false, disableSkillShellExecution: true }),
+  '--setting-sources', 'project,local',
 ];
+
+export const ORCHESTRATOR_SETTINGS = {
+  disableAllHooks: true,
+  autoMemoryEnabled: false,
+  disableSkillShellExecution: true,
+  // Instruction files: only the (absent) managed CLAUDE.md — never the user's ~/.claude[-*]/CLAUDE.md,
+  // project/parent CLAUDE.md, CLAUDE.local.md, .claude/rules or AGENTS.md.
+  pluginConfigs: { 'cc-plugin-agents-md@builtin': { options: { instructionFiles: 'managed-only' } } },
+  // Second layer: exclude every non-managed instruction file by pattern as well.
+  claudeMdExcludes: ['**/CLAUDE.md', '**/CLAUDE.local.md', '**/.claude/CLAUDE.md', '**/.claude/rules/**', '**/AGENTS.md'],
+} as const;
+
+/** Env for orchestrator turns only (documented variable; auto memory neither loads nor writes). */
+export const ORCHESTRATOR_ENV: Readonly<Record<string, string>> = { CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' };
 
 export interface ClaudeCodeDriverOptions {
   bin?: string;
@@ -83,7 +102,11 @@ export class ClaudeCodeDriver implements SessionDriver {
       }
       await writeFile(file, JSON.stringify({ mcpServers: servers }), { mode: 0o600 });
       // Orchestrator: no local tools at all, only the AI Fleet MCP tools below (G1 condition).
-      if (ctx.fleet) args.push(...ORCHESTRATOR_LOCKDOWN_ARGS);
+      if (ctx.fleet) {
+        const settingsFile = path.join(tmp, 'settings.json');
+        await writeFile(settingsFile, JSON.stringify(ORCHESTRATOR_SETTINGS), { mode: 0o600 });
+        args.push(...ORCHESTRATOR_LOCKDOWN_ARGS, '--settings', settingsFile);
+      }
       // Only our servers (not the user's other MCP servers), and only the listed tools.
       // `--allowedTools` takes a variadic list, so it stays last.
       args.push('--mcp-config', file, '--strict-mcp-config', '--allowedTools', ...allowed);
@@ -91,7 +114,7 @@ export class ClaudeCodeDriver implements SessionDriver {
 
     // The workspace may not exist yet (relative workspaces are created on first use).
     await mkdir(ctx.spec.workspace, { recursive: true, mode: 0o700 });
-    const env = scrubbedEnv(ctx.access.env);
+    const env = scrubbedEnv(ctx.fleet ? { ...ctx.access.env, ...ORCHESTRATOR_ENV } : ctx.access.env);
     if (ctx.mode === 'hub_api' && !env.CLAUDE_CONFIG_DIR) {
       // Mode B: an empty, per-session config dir — no host login, settings, hooks or plugins.
       env.CLAUDE_CONFIG_DIR = path.join(ctx.spec.workspace, '.fleet-claude-config');

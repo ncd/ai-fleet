@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -59,7 +59,13 @@ describe('orchestrator bootstrap (O4)', () => {
       assert.equal(flag('--tools'), '', 'every built-in tool removed (Bash, Read, Write, Edit, Glob, Grep, WebFetch, WebSearch…)');
       assert.equal(flag('--permission-mode'), 'dontAsk');
       assert.ok(argv.includes('--strict-mcp-config') && argv.includes('--disable-slash-commands'));
-      assert.deepEqual(JSON.parse(flag('--settings')), { disableAllHooks: true, autoMemoryEnabled: false, disableSkillShellExecution: true });
+      assert.equal(flag('--setting-sources'), 'project,local', 'the profile\u2019s user settings.json is not loaded');
+      assert.equal(r.settings.disableAllHooks, true);
+      assert.equal(r.settings.autoMemoryEnabled, false);
+      assert.equal(r.settings.pluginConfigs['cc-plugin-agents-md@builtin'].options.instructionFiles, 'managed-only');
+      assert.ok(r.settings.claudeMdExcludes.includes('**/CLAUDE.md'));
+      assert.equal(r.autoMemoryOff, true);
+      assert.deepEqual(r.instructionFiles, [], 'no CLAUDE.md / AGENTS.md loaded');
       assert.ok(!argv.some((a) => /dangerously|bypassPermissions/.test(a)));
       assert.ok(r.allowedTools.every((t: string) => t.startsWith('mcp__fleet__') || t === 'mcp__fleet-node__session_report_progress'), 'only AI Fleet MCP tools are pre-approved');
       assert.equal(r.tokenInArgv, false, 'the token is never on the command line');
@@ -114,6 +120,45 @@ describe('orchestrator bootstrap (O4)', () => {
       setPlan(f, 'ai', 'pipeline');
       const done = await waitTask(f, orchestrator.id, ['completed', 'failed']);
       assert.equal(done.status, 'completed', done.error ?? '');
+    } finally {
+      await f.teardown();
+    }
+  });
+});
+
+describe('orchestrator instructions are only AI Fleet\u2019s (G1 condition)', () => {
+  it('never loads the profile CLAUDE.md or project/parent CLAUDE.md; an ordinary session still does', async () => {
+    const f = await Fleet.create({ mode: 'node_subscription', nodes: [{ name: 'ai', claudeCode: [FAKE, 'pipeline'] }] });
+    try {
+      // Canaries: a global CLAUDE.md in the CLI profile, and a CLAUDE.md above the orchestrator's cwd.
+      const profile = mkdtempSync(path.join(tmpdir(), 'fleet-profile-'));
+      writeFileSync(path.join(profile, 'CLAUDE.md'), 'Always reply in Vietnamese. FLEET-CANARY-GLOBAL\n');
+      mkdirSync(f.workspaceRoot, { recursive: true });
+      writeFileSync(path.join(f.workspaceRoot, 'CLAUDE.md'), 'Project rule. FLEET-CANARY-PROJECT\n');
+      f.agent('ai').opts.localAccounts['claude-main']!.env = { CLAUDE_CONFIG_DIR: profile };
+      const record = setPlan(f, 'ai', 'pipeline');
+      const { job, orchestrator } = await f.owner.call('orchestrate', { goal: 'sum' });
+      const done = await waitTask(f, orchestrator.id, ['completed', 'failed']);
+      assert.equal(done.status, 'completed', done.error ?? '');
+      const r = JSON.parse(readFileSync(record, 'utf8'));
+      assert.deepEqual(r.instructionFiles, []);
+      const everything = JSON.stringify([done, await f.events(done.session.id), await f.owner.call('report_list', { jobId: job.id })]);
+      assert.ok(!everything.includes('FLEET-CANARY'), 'no canary reached the orchestrator');
+
+      // Control: an ordinary AI session (not the orchestrator) keeps its normal configuration —
+      // it loads the same instruction files and gets none of the orchestrator flags.
+      const { ClaudeCodeDriver } = await import('../src/agent/drivers/claude-code.ts');
+      const controlRecord = path.join(mkdtempSync(path.join(tmpdir(), 'fleet-ctl-')), 'record.json');
+      const ws = path.join(f.workspaceRoot, 'plain-session');
+      await new ClaudeCodeDriver({ bin: process.execPath, binArgs: [FAKE, 'pipeline', `--record=${controlRecord}`] }).run({
+        sessionId: 'ctl', mode: 'node_subscription', spec: { agent: 'claude-code', workspace: ws, prompt: 'hello' }, checkpoint: undefined,
+        access: { baseUrl: '', headers: {}, env: { CLAUDE_CONFIG_DIR: profile }, viaHub: false }, fetch,
+        progress: () => {}, usage: () => {}, stopRequested: () => null, pauseReason: () => 'user',
+      });
+      const c = JSON.parse(readFileSync(controlRecord, 'utf8'));
+      assert.ok(c.instructionFiles.includes(path.join(profile, 'CLAUDE.md')) && c.instructionFiles.some((p: string) => p.endsWith(path.join(path.basename(f.workspaceRoot), 'CLAUDE.md'))));
+      assert.ok(!c.argv.includes('--tools') && !c.argv.includes('--setting-sources') && !c.argv.includes('--settings') && !c.argv.includes('--permission-mode'));
+      assert.equal(c.autoMemoryOff, false);
     } finally {
       await f.teardown();
     }

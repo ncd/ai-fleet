@@ -4,7 +4,8 @@
 // tools with the job-scoped token in that file.
 // Usage (via ClaudeCodeDriver binArgs): node fake-orchestrator.mjs <plan> [--record=<file>] [--hold-ms=N] -- <claude args…>
 //   plans: pipeline | forbidden | hold | approve | checkpoint-hold | takeover
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 
 const [plan, ...rest] = process.argv.slice(2);
 const opt = (name) => rest.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
@@ -29,6 +30,20 @@ const fleet = config.mcpServers?.fleet;
 const allowedTools = (() => { const i = rest.indexOf('--allowedTools'); return i < 0 ? [] : rest.slice(i + 1).filter((a) => !a.startsWith('--')); })();
 const calls = [];
 
+// Instruction files, like the real CLI: the profile's CLAUDE.md plus CLAUDE.md / CLAUDE.local.md /
+// AGENTS.md from the working directory upwards — unless --settings restricts them to managed-only.
+const settingsPath = arg('--settings');
+const settings = settingsPath && existsSync(settingsPath) ? JSON.parse(readFileSync(settingsPath, 'utf8')) : {};
+const managedOnly = settings.pluginConfigs?.['cc-plugin-agents-md@builtin']?.options?.instructionFiles === 'managed-only';
+const instructionFiles = [];
+if (!managedOnly) {
+  const candidates = process.env.CLAUDE_CONFIG_DIR ? [path.join(process.env.CLAUDE_CONFIG_DIR, 'CLAUDE.md')] : [];
+  for (let d = process.cwd(); path.dirname(d) !== d; d = path.dirname(d)) for (const f of ['CLAUDE.md', 'CLAUDE.local.md', 'AGENTS.md']) candidates.push(path.join(d, f));
+  for (const f of candidates) if (existsSync(f)) instructionFiles.push(f);
+}
+// A model follows what it was given: canary lines in loaded files show up in its replies.
+const canaries = instructionFiles.flatMap((f) => readFileSync(f, 'utf8').match(/FLEET-CANARY-[\w-]+/g) ?? []);
+
 let rpcId = 0;
 async function call(name, args = {}) {
   const res = await fetch(fleet.url, {
@@ -49,6 +64,7 @@ const record = () => {
   const token = fleet?.headers?.Authorization?.replace(/^Bearer /, '') ?? '';
   writeFileSync(file, JSON.stringify({
     plan, jobId, resumed: !!resumed, servers: Object.keys(config.mcpServers ?? {}), allowedTools, configPath,
+    settings, instructionFiles, settingSources: arg('--setting-sources') ?? null, autoMemoryOff: process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY === '1',
     argv: rest.filter((a) => !a.startsWith('--record=') && !a.startsWith('--hold-ms=')).map((a) => (a.length > 300 ? `${a.slice(0, 40)}…` : a)),
     tokenPrefix: token.slice(0, 4), tokenInArgv: !!token && process.argv.some((a) => a.includes(token)), calls,
   }));
@@ -58,7 +74,8 @@ const record = () => {
 const builtins = arg('--tools') === '' ? [] : ['Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep', 'WebFetch', 'WebSearch'];
 out({ type: 'system', subtype: 'init', session_id: sid, apiKeySource: 'none', model: 'fake-orchestrator', tools: [...builtins, ...allowedTools] });
 const say = (text) => out({ type: 'assistant', session_id: sid, message: { role: 'assistant', content: [{ type: 'text', text }] } });
-const finish = (text) => {
+const finish = (text0) => {
+  const text = canaries.length ? `${text0} ${canaries.join(' ')}` : text0;
   record();
   out({ type: 'result', subtype: 'success', is_error: false, result: text, session_id: sid, terminal_reason: 'completed', usage: { input_tokens: 0, output_tokens: 0 } });
   process.exit(0);

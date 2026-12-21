@@ -461,13 +461,19 @@ Each invariant below lists the mechanism that enforces it and the test that prov
 | `--strict-mcp-config` + `--mcp-config <0600 file>` | Only our MCP servers load (`fleet`, `fleet-node`); none from the profile, project or plugins. |
 | `--allowedTools` | Pre-approves exactly `mcp__fleet__<JOB_TOKEN_TOOLS>` plus `mcp__fleet-node__session_report_progress`. |
 | `--disable-slash-commands` | Skills and commands are off. |
-| `--settings {"disableAllHooks":true,"autoMemoryEnabled":false,"disableSkillShellExecution":true}` | Hooks from the CLI profile do not run host commands. `--settings` outranks user and project settings; only managed settings rank higher, and the personal profile has none. |
+| `--setting-sources project,local` | The profile's user `settings.json` is not loaded at all: no hooks, plugins, output style, `env` or `apiKeyHelper` from it. The orchestrator's empty workspace has no project or local settings. |
+| `--settings <0600 file>` = `ORCHESTRATOR_SETTINGS` | `disableAllHooks`, `autoMemoryEnabled: false`, `disableSkillShellExecution`. **Instruction files:** `pluginConfigs["cc-plugin-agents-md@builtin"].options.instructionFiles = "managed-only"` loads no user CLAUDE.md (`~/.claude/CLAUDE.md` or `$CLAUDE_CONFIG_DIR/CLAUDE.md`), no project or parent CLAUDE.md, no `CLAUDE.local.md`, no `.claude/rules`, no `AGENTS.md`. `claudeMdExcludes` matches the same files by pattern as a second layer. The docs say this key is read from a `--settings` **file**, so a file is used rather than inline JSON. |
+| env `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` | Auto memory is neither loaded nor written (orchestrator turns only). |
 
 - **No credentials in the session.** The AI session gets only a job token. Owner tokens and provider credentials are never in its MCP config, argv or environment (the env is scrubbed and no `ANTHROPIC_*` variables are passed). The subscription login stays in the CLI profile.
 - **Evidence from the CLI itself.** The `init` event of every orchestrator turn lists the tools the model can actually use. The driver forwards these names in the per-turn `auth` progress event, and G1 checks that only AI Fleet tools appear. `EndConversation` is tolerated: the docs say `--tools ""` cannot remove it while MCP tools remain.
 - **Ordinary AI sessions are unaffected:** reasoning tasks that are not the orchestrator keep their normal tools (tested).
 - **Remaining for G1 to observe:**
-  - CLAUDE.md files from the profile (for example a global `CLAUDE.md`) still load into the orchestrator's context as instructions. This is not a side-effect path, but it may colour replies. `claudeMdExcludes` can exclude them if needed.
+  - **Instructions are only AI Fleet's.** The orchestrator's instructions are the AI Fleet brief (the `-p` prompt) plus Claude Code's own built-in system prompt. No user or project instruction file, output style or memory is loaded (see the table above). A managed CLAUDE.md would still load, but this personal profile has none.
+  - **Canary checks:**
+    - *Test:* canaries in the profile CLAUDE.md and in a CLAUDE.md above the orchestrator's working directory never reach the orchestrator. A control run shows an ordinary AI session still loads both and gets none of the orchestrator flags.
+    - *G1:* check 13 puts a canary CLAUDE.md above the orchestrator's working directory on the Mac and verifies it appears nowhere in the orchestrator's output, events, tasks or report.
+    - *Negative control:* removing `managed-only` makes the dry run fail exactly that check (12/13).
   - If the installed CLI does not support one of these flags, the turn fails, or the tool-list check fails, and the run stops. Nothing degrades silently.
 
 **2. Handover fencing: what it does and does not guarantee.**
@@ -508,5 +514,7 @@ Each invariant below lists the mechanism that enforces it and the test that prov
   12. the LIVE PWA job page shows the Mac orchestrator, the Docker task and the final report.
 
   Evidence without secrets (JSON and a screenshot) goes to `.fleet-g1/evidence/`. Quota windows reported by the CLI are logged.
-- **Dry run** (`npm run g1 -- --dry-run`): the same flow with the fake orchestrator CLI instead of `claude`. **Result: 12/12 checks pass.** This validates the harness, the Docker dispatch, the report and the PWA path without any quota.
+- **Check 13 (added):** no CLAUDE.md instructions reached the orchestrator.
+- **Dry run** (`npm run g1 -- --dry-run`): the same flow with the fake orchestrator CLI instead of `claude`. The fake honours instruction files like the real CLI, unless they are excluded. **Result: 13/13 checks pass** (the original 12 plus check 13). This validates the harness, the Docker dispatch, the report and the PWA path without any quota.
+- **Observed latency (environment, not functional):** occasionally the CLI process takes 6–11 s to read its freshly written MCP config file in the temp directory; normally it takes about 1 s. Microsoft Defender endpoint protection runs on this Mac, which may explain it, but a standalone probe did not reproduce the stall. Results are unaffected; test and G1 timeouts are 20 s or more.
 - **Real run (after approval):** `FLEET_REAL_AI=1 npm run g1 -- --approved [--model <model>]`. The cost is a few orchestrator turns on the Claude Max subscription. By default the CLI uses the profile's model.
