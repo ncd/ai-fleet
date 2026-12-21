@@ -498,6 +498,10 @@ window.addEventListener('error', (e) => {
 });
 
 // ───────── boot ─────────
+const badge = document.getElementById('mode-badge');
+badge.className = 'mode-badge mock';
+badge.textContent = 'MOCK · demo data';
+badge.title = 'Simulated fleet for UI evaluation. Nothing here is real.';
 const qs = new URLSearchParams(location.search);
 if (qs.get('theme')) state.ui.theme = qs.get('theme'); // ?theme=dark|light for quick evaluation
 if (state.ui.theme !== 'system') document.documentElement.setAttribute('data-theme', state.ui.theme);

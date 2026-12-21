@@ -22,6 +22,8 @@ const hub = new Hub({
   host: process.env.FLEET_HUB_HOST ?? '127.0.0.1',
   port: Number(process.env.FLEET_HUB_PORT ?? 7700),
   upstreams: { anthropic: process.env.FLEET_UPSTREAM_ANTHROPIC ?? 'https://api.anthropic.com' },
+  // LIVE PWA at /app/ (set FLEET_UI_DIR= to disable).
+  uiDir: process.env.FLEET_UI_DIR === '' ? undefined : path.resolve(process.env.FLEET_UI_DIR ?? path.join(path.dirname(new URL(import.meta.url).pathname), '..', '..', 'ui')),
 });
 
 const email = process.env.FLEET_BOOTSTRAP_EMAIL;

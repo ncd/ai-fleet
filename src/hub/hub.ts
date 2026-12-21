@@ -1,4 +1,6 @@
 import http from 'node:http';
+import { readFile, realpath } from 'node:fs/promises';
+import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { EventEmitter } from 'node:events';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -37,6 +39,8 @@ export interface HubOptions {
   /** A `disconnected` session becomes `lost` after this grace period. */
   lostAfterMs?: number;
   maxPollWaitMs?: number;
+  /** Serve the PWA from this directory at /app/ in LIVE mode (same origin as the MCP API). */
+  uiDir?: string;
 }
 
 export interface HubCtx {
@@ -75,7 +79,7 @@ const newToken = (prefix: string) => `${prefix}_${randomBytes(24).toString('base
 export class Hub {
   readonly store: Store;
   url = '';
-  private opts: Required<Omit<HubOptions, 'upstreams'>> & { upstreams: Record<string, string> };
+  private opts: Required<Omit<HubOptions, 'upstreams' | 'uiDir'>> & { upstreams: Record<string, string>; uiDir?: string };
   private server: http.Server | null = null;
   private timer: NodeJS.Timeout | null = null;
   private bus = new EventEmitter();
@@ -144,6 +148,11 @@ export class Hub {
     const url = new URL(req.url ?? '/', 'http://hub');
     const p = url.pathname;
     if (p === '/healthz') return sendJson(res, 200, { ok: true });
+    if (this.opts.uiDir && req.method === 'GET' && (p === '/' || p === '/app')) {
+      res.writeHead(302, { location: '/app/' }).end();
+      return;
+    }
+    if (this.opts.uiDir && req.method === 'GET' && p.startsWith('/app/')) return this.serveApp(p.slice('/app/'.length), res);
     if (p.startsWith('/gateway/')) return this.gateway(req, res, url);
     if (p === '/mcp') return this.mcp(req, res);
     if (p === '/node/v1/enroll' && req.method === 'POST') return sendJson(res, 200, this.enroll(await readJson(req)));
@@ -155,6 +164,34 @@ export class Hub {
       if (p === '/node/v1/events' && req.method === 'POST') return sendJson(res, 200, this.ingestEvents(node, await readJson(req)));
     }
     throw new HttpError(404, 'not_found');
+  }
+
+  /**
+   * PWA static files (public assets; all data goes through the token-protected MCP endpoint).
+   * `config.json` tells the PWA it runs in LIVE mode against this Hub.
+   */
+  private async serveApp(rel: string, res: http.ServerResponse): Promise<void> {
+    const security = {
+      'cache-control': 'no-cache',
+      'x-content-type-options': 'nosniff',
+      'referrer-policy': 'no-referrer',
+      'x-frame-options': 'DENY',
+      'content-security-policy': "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; manifest-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+    };
+    if (rel === 'config.json') return sendJson(res, 200, { mode: 'live', hub: { version: '0.2.0' } }, security);
+    const root = await realpath(this.opts.uiDir!);
+    let decoded: string;
+    try { decoded = decodeURIComponent(rel || 'index.html'); } catch { throw new HttpError(400, 'bad_path'); }
+    const file = path.resolve(root, decoded);
+    if (file !== root && !file.startsWith(root + path.sep)) throw new HttpError(404, 'not_found');
+    const real = await realpath(file).catch(() => null);
+    if (!real || (real !== root && !real.startsWith(root + path.sep))) throw new HttpError(404, 'not_found');
+    const body = await readFile(real).catch(() => null);
+    if (!body) throw new HttpError(404, 'not_found');
+    const types: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+      '.svg': 'image/svg+xml', '.webmanifest': 'application/manifest+json', '.json': 'application/json', '.png': 'image/png' };
+    res.writeHead(200, { 'content-type': types[path.extname(real)] ?? 'application/octet-stream', ...security });
+    res.end(body);
   }
 
   private fail(res: http.ServerResponse, err: unknown): void {

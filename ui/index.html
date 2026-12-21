@@ -26,6 +26,7 @@
     <div class="main">
       <header class="topbar">
         <nav class="crumbs" id="crumbs" aria-label="Breadcrumb"></nav>
+        <span id="mode-badge" class="mode-badge"></span>
         <button class="search-btn hide-m" data-action="palette" aria-label="Search and commands">
           <svg class="icon sm" viewBox="0 0 24 24"><path d="M11 4a7 7 0 1 1 0 14 7 7 0 0 1 0-14zM20 20l-4-4"/></svg><span>Search, jump, run…</span><kbd>⌘K</kbd></button>
         <button class="btn ghost icon-only" id="theme-btn" data-action="theme" aria-label="Toggle theme" title="Theme: system / light / dark"></button>
@@ -40,6 +41,6 @@
   <div class="tooltip" id="tooltip" role="tooltip"></div>
   <div class="demo" id="demo" aria-label="Demo controls"></div>
   <noscript>AI Fleet needs JavaScript.</noscript>
-  <script type="module" src="js/main.js"></script>
+  <script type="module" src="js/boot.js"></script>
 </body>
 </html>
