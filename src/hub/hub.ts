@@ -2017,6 +2017,21 @@ export class Hub {
       createdBy: s.created_by, createdAt: s.created_at, updatedAt: s.updated_at, pinnedNodeId: s.pin_node_id,
       instructions: this.store.all<InstructionRow>('SELECT * FROM instructions WHERE session_id = ? ORDER BY created_at', s.id).map((i) => this.instructionView(i)),
       artifactCount: this.store.get<{ c: number }>('SELECT COUNT(*) AS c FROM artifacts WHERE session_id = ?', s.id)!.c,
+      task: this.sessionTaskView(s),
+    };
+  }
+
+  /** What this attempt is for: its task and job (the session prompt alone can be a long brief). */
+  private sessionTaskView(s: SessionRow) {
+    if (!s.task_id) return null;
+    const t = this.task(s.task_id);
+    if (!t) return null;
+    const j = this.job(t.job_id);
+    const attempt = this.store.get<{ c: number }>('SELECT COUNT(*) AS c FROM sessions WHERE task_id = ? AND created_at <= ?', t.id, s.created_at)!.c;
+    return {
+      id: t.id, key: t.key, title: t.title, kind: t.kind, status: t.status, attempt,
+      role: (JSON.parse(s.spec) as SessionSpec).role ?? null,
+      job: { id: j.id, title: j.title, goal: j.goal },
     };
   }
 }

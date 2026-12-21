@@ -14,10 +14,18 @@ function nodeRow(n) {
     ${n.online ? '<span class="pill good">online</span>' : '<span class="pill neutral">offline</span>'}</a>`;
 }
 
+/** A human title: the task/job it belongs to — never the raw prompt of an orchestrator brief. */
+export function sessionTitle(s) {
+  if (s.task?.role === 'orchestrator') return `Orchestrator · ${s.task.job.title}`;
+  if (s.task) return s.task.title;
+  return s.spec.prompt.split('\n')[0].slice(0, 80) || 'Manual session';
+}
+
 function sessionRow(state, s) {
+  const job = s.task ? `<span class="chip-sep"></span><span class="truncate">job ${esc(s.task.job.title.slice(0, 40))}</span>` : '<span class="chip-sep"></span><span>manual</span>';
   return `<a class="list-row" href="#/sessions/${esc(s.id)}">
-    <div class="grow"><div class="title-line"><span class="truncate">${esc(s.spec.prompt.split('\n')[0].slice(0, 80))}</span></div>
-      <div class="meta"><span>${esc(nodeName(state, s.nodeId))}</span><span class="chip-sep"></span><span>${esc(s.spec.agent)}</span><span class="chip-sep"></span>${modeBadge(s.mode)}<span class="chip-sep"></span><span>${rel(s.createdAt)}</span></div></div>
+    <div class="grow"><div class="title-line"><span class="truncate">${esc(sessionTitle(s))}</span>${s.task?.role === 'orchestrator' ? `<span class="pill accent">${icon('branch')}orchestrator</span>` : ''}${s.task && s.task.attempt > 1 ? `<span class="pill outline">attempt ${s.task.attempt}</span>` : ''}</div>
+      <div class="meta"><span>${esc(nodeName(state, s.nodeId))}</span>${job}<span class="chip-sep"></span><span>${esc(s.spec.agent)}</span><span class="chip-sep"></span>${modeBadge(s.mode)}<span class="chip-sep"></span><span>${rel(s.createdAt)}</span></div></div>
     <div class="right">${statePill(s)}</div></a>`;
 }
 
@@ -205,12 +213,14 @@ const sessionView = {
   route: /^sessions\/([\w-]+)$/,
   title: ({ state, params }) => {
     const s = state.sessions.find((x) => x.id === params[0]);
-    return [{ label: 'Sessions', href: '#/tasks' }, { label: s ? s.spec.prompt.split('\n')[0].slice(0, 60) : 'Task' }];
+    if (s?.task) return [{ label: 'Jobs', href: '#/jobs' }, { label: s.task.job.title.slice(0, 40), href: `#/jobs/${s.task.job.id}` }, { label: sessionTitle(s).slice(0, 60) }];
+    return [{ label: 'Sessions', href: '#/tasks' }, { label: s ? sessionTitle(s).slice(0, 60) : 'Session' }];
   },
   render: () => `
     <div data-region="head"></div>
     <div class="split mt">
       <div class="stack">
+        <section class="card card-pad" data-region="request"></section>
         <section class="card card-pad" data-region="output"></section>
         <section class="card">
           <div class="card-head"><h2>Live events</h2><div class="seg" id="ev-tabs"><button class="on" data-live="tab" data-v="activity">Activity</button><button data-live="tab" data-v="log">Log</button></div></div>
@@ -244,9 +254,30 @@ const sessionView = {
       if (s.state === 'awaiting_input') acts.push(`<button class="btn" data-live="close">${icon('check', 'sm')}Close session</button>`);
       if (!DONE.includes(s.state)) acts.push(`<button class="btn danger" data-live="cancel">${icon('stop', 'sm')}Cancel</button>`);
       return `<div class="page-head" style="margin-bottom:0"><div class="grow">
-          <div class="row wrap" style="gap:10px"><h1 class="truncate">${esc(s.spec.prompt.split('\n')[0].slice(0, 70))}</h1>${statePill(s)}${s.spec.interactive ? '<span class="pill outline">interactive</span>' : ''}</div>
+          <div class="row wrap" style="gap:10px"><h1 class="truncate">${esc(sessionTitle(s).slice(0, 90))}</h1>${statePill(s)}${s.task?.role === 'orchestrator' ? `<span class="pill accent">${icon('branch')}orchestrator</span>` : ''}${s.spec.interactive ? '<span class="pill outline">interactive</span>' : ''}</div>
           <p>${n ? `<a href="#/nodes/${esc(n.id)}"><u>${esc(n.name)}</u></a>` : 'not placed yet'}<span class="chip-sep"></span>${esc(s.spec.agent)}<span class="chip-sep"></span>workspace <code>${esc(s.spec.workspace)}</code><span class="chip-sep"></span>phase ${esc(s.phase)}<span class="chip-sep"></span>created ${rel(s.createdAt)}</p>
         </div><div class="row wrap">${acts.join('')}</div></div>`;
+    },
+    request: ({ state, params }) => {
+      const s = state.sessions.find((x) => x.id === params[0]);
+      if (!s) return '';
+      const t = s.task;
+      const full = (label) => `<details class="mt-s"><summary class="small muted">${label}</summary><pre class="code-block mt-s" style="white-space:pre-wrap;max-height:320px;overflow:auto">${esc(s.spec.prompt)}</pre></details>`;
+      if (t?.role === 'orchestrator') {
+        return `<div class="row between"><h2>Request</h2><a class="small" href="#/jobs/${esc(t.job.id)}">open job</a></div>
+          <p class="small muted mt-s">Goal given to the orchestrator${t.attempt > 1 ? ` · attempt ${t.attempt} (handover)` : ''}</p>
+          <p style="white-space:pre-wrap;margin:6px 0 0">${esc(t.job.goal ?? t.job.title)}</p>
+          ${full('Full brief sent to the orchestrator (AI Fleet instructions + goal)')}`;
+      }
+      if (t) {
+        return `<div class="row between"><h2>Request</h2><a class="small" href="#/jobs/${esc(t.job.id)}">job ${esc(t.job.title.slice(0, 40))}</a></div>
+          <p style="margin:6px 0 0"><b>${esc(t.title)}</b>${t.key && t.key !== t.title ? ` <code class="small muted">${esc(t.key)}</code>` : ''}
+            <span class="pill outline">${t.kind === 'reasoning' ? 'AI' : 'no AI'}</span>${t.attempt > 1 ? ` <span class="pill outline">attempt ${t.attempt}</span>` : ''}</p>
+          <p class="small muted mt-s">Created by the job\u2019s orchestrator or the owner as part of <a href="#/jobs/${esc(t.job.id)}"><u>${esc(t.job.title.slice(0, 60))}</u></a>.</p>
+          ${full(t.kind === 'execution' ? 'Script run on the node' : 'Prompt sent to the AI')}`;
+      }
+      return `<h2>Request</h2><p class="small muted mt-s">Manual session (not part of a job)</p>
+        <pre class="code-block mt-s" style="white-space:pre-wrap;max-height:240px;overflow:auto">${esc(s.spec.prompt)}</pre>`;
     },
     output: ({ state, params }) => {
       const s = state.sessions.find((x) => x.id === params[0]);

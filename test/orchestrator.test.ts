@@ -44,6 +44,12 @@ describe('orchestrator bootstrap (O4)', () => {
 
       const tasks = await f.owner.call<any[]>('task_list', { jobId: job.id });
       assert.deepEqual(tasks.map((t) => [t.key, t.status]), [['orchestrator', 'completed'], ['gen', 'completed'], ['sum', 'completed']]);
+      // A session says what it is for: its task and job (the PWA titles it from this, not from the brief).
+      const os = await f.owner.call('session_get', { sessionId: done.session.id });
+      assert.deepEqual({ role: os.task.role, title: os.task.title, job: os.task.job.title, goal: os.task.job.goal, attempt: os.task.attempt },
+        { role: 'orchestrator', title: 'Orchestrator', job: 'Sum the numbers 1..4 using the fleet.', goal: 'Sum the numbers 1..4 using the fleet.', attempt: 1 });
+      const ts = await f.owner.call('session_get', { sessionId: tasks[2].session.id });
+      assert.deepEqual({ role: ts.task.role, title: ts.task.title, kind: ts.task.kind }, { role: null, title: 'sum numbers', kind: 'execution' });
       const actors = f.hub.store.all<{ actor: string }>(`SELECT actor FROM audit WHERE action = 'task.create' AND target IN (?, ?)`, tasks[1].id, tasks[2].id);
       assert.deepEqual(actors.map((a) => a.actor), [`job:${job.id}`, `job:${job.id}`]);
 
