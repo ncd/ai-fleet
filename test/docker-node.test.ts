@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { Fleet } from '../src/sim/fleet.ts';
 import { sleep } from '../src/shared/http.ts';
-import { IMAGE, buildImage, containerName, docker, dockerAvailable, dockerRunArgs, removeNode } from '../scripts/docker-node.ts';
+import { IMAGE, FAKE_CLAUDE_IMAGE, buildImage, containerName, docker, dockerAsync, dockerAvailable, dockerRunArgs, removeNode } from '../scripts/docker-node.ts';
 
 // REAL-PROCESS, REAL-DOCKER test (opt-in): FLEET_DOCKER_E2E=1 npm run test:docker
 // Real Hub (in this process, bound to 127.0.0.1) + a real Native Agent in a Docker container
@@ -85,12 +85,59 @@ describe('Docker node (R4) — real container', { skip: enabled ? false : 'set F
 
   it('docker stop → offline; docker start → reconnects with its stored identity (no re-enroll)', async () => {
     const id = (await nodeInfo()).id;
-    docker(['stop', '--time', '10', containerName(name)]);
+    const t0 = Date.now();
+    await dockerAsync(['stop', '--time', '10', containerName(name)]);
+    assert.ok(Date.now() - t0 < 5000, `graceful stop took ${Date.now() - t0} ms (should exit on SIGTERM, not be killed)`);
+    assert.equal(docker(['inspect', '-f', '{{.State.ExitCode}}', containerName(name)]), '0', 'clean exit on SIGTERM');
     await f.waitFor(async () => (await nodeInfo())?.online === false, 'offline after stop', 20_000);
-    docker(['start', containerName(name)]);
+    const lastOffline = (await f.owner.call<any[]>('node_history', { nodeId: id })).find((e) => e.type === 'offline');
+    assert.equal(lastOffline?.data.reason, 'agent stopped (graceful)', 'the agent said bye');
+    await dockerAsync(['start', containerName(name)]);
     const back = await f.waitFor(async () => { const x = await nodeInfo(); return x?.online ? x : null; }, 'online after start', 60_000);
     assert.equal(back.id, id, 'same node identity');
     assert.equal((await f.owner.call<any[]>('fleet_nodes_list')).filter((x) => x.name === name).length, 1, 'no duplicate enrollment');
     await sleep(200);
+  });
+});
+
+describe('Docker node, mode B (hub_api) — fake Claude CLI through the real gateway', { skip: enabled ? false : 'set FLEET_DOCKER_E2E=1 (and have Docker running) to run' }, () => {
+  // Real Hub + real gateway + real container; the CLI is a fake that makes ONE real HTTP call to
+  // ANTHROPIC_BASE_URL with ANTHROPIC_AUTH_TOKEN; the gateway forwards to the simulated provider.
+  const name = `tb-${randomBytes(3).toString('hex')}`;
+  let f: Fleet;
+  before(async () => {
+    if (!docker(['image', 'ls', '-q', FAKE_CLAUDE_IMAGE])) buildImage('fake-claude');
+    removeNode(name);
+    f = await Fleet.create({ mode: 'hub_api', nodes: [] });
+    const { code } = await f.owner.call<{ code: string }>('fleet_enrollment_code_create');
+    docker(dockerRunArgs({ name, hubUrl: `http://host.docker.internal:${new URL(f.hubUrl).port}`, enrollCode: code, image: FAKE_CLAUDE_IMAGE }));
+    await f.waitFor(async () => (await f.owner.call<any[]>('fleet_nodes_list')).find((n) => n.name === name && n.online), 'mode B node online', 60_000);
+  });
+  after(async () => {
+    removeNode(name);
+    await f?.teardown();
+  });
+
+  it('runs claude-code via the hub gateway; the API key never enters the container; token revoked after', async () => {
+    const s = await f.owner.call('session_create', { accountId: f.accountId, spec: { agent: 'claude-code', workspace: 'mode-b', prompt: 'hello' } });
+    const done = await f.waitState(s.id, ['completed', 'failed'], 60_000);
+    assert.equal(done.state, 'completed', done.error ?? '');
+    assert.match(done.summary, /^api ok: ok/);
+    assert.equal(f.provider.callsFor(f.providerAccount, 200).length, 1, 'one call reached the provider, with the hub key');
+    const usage = f.hub.store.all<{ cost_usd: number }>('SELECT cost_usd FROM usage');
+    assert.ok(usage.length === 1 && usage[0]!.cost_usd > 0, 'metered by the gateway');
+
+    // The API key exists only in the Hub: not in the container env, files, or any volume.
+    const [info] = JSON.parse(docker(['inspect', containerName(name)]));
+    assert.ok(!JSON.stringify(info.Config.Env).includes(f.apiKey));
+    const grep = docker(['exec', containerName(name), 'sh', '-c', `grep -rls "${f.apiKey}" /app /work /state /identity /tmp /etc 2>/dev/null | wc -l`]);
+    assert.equal(grep, '0', 'API key found inside the container');
+    assert.equal(docker(['exec', containerName(name), 'sh', '-c', 'test -d /work/mode-b/.fleet-claude-config && echo isolated-config']), 'isolated-config');
+
+    // The session-scoped gateway token was revoked when the session ended.
+    const events = await f.events(s.id);
+    assert.ok(events.some((e) => e.source.startsWith('node:') && e.type === 'state' && e.data.state === 'completed'));
+    const tokens = f.hub.store.all<{ revoked: number }>(`SELECT revoked FROM tokens WHERE kind = 'gateway' AND subject_id = ?`, s.id);
+    assert.ok(tokens.length >= 1 && tokens.every((t) => t.revoked === 1), 'gateway token revoked');
   });
 });

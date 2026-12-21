@@ -148,6 +148,28 @@ describe('interactive sessions, instructions and artifacts (R2) — real python3
   });
 });
 
+describe('agent configuration edge cases', () => {
+  it('a node without any local login (typical mode B node) still connects', async () => {
+    const f = await Fleet.create({ mode: 'hub_api', nodes: [] });
+    try {
+      const { code } = await f.owner.call('fleet_enrollment_code_create');
+      const { NodeAgent } = await import('../src/agent/agent.ts');
+      const { ScriptedDriver } = await import('../src/agent/drivers/scripted.ts');
+      const { token } = await NodeAgent.enroll(f.hubUrl, code, 'no-logins');
+      const agent = new NodeAgent({ hubUrl: f.hubUrl, token, name: 'no-logins', localAccounts: undefined, drivers: { scripted: new ScriptedDriver() },
+        policy: { allowedModes: ['hub_api'], agents: ['scripted'], workspaceRoots: [f.workspaceRoot], maxConcurrency: 1 }, pollWaitMs: 100, retryMs: 50, flushMs: 20 });
+      await agent.start();
+      try {
+        await f.waitFor(async () => (await f.owner.call<any[]>('fleet_nodes_list')).find((n) => n.name === 'no-logins' && n.online), 'node online');
+      } finally {
+        await agent.stop();
+      }
+    } finally {
+      await f.teardown();
+    }
+  });
+});
+
 describe('interactive sessions — mode B (hub_api) gateway tokens', () => {
   it('each new turn gets a fresh gateway token; the previous one is revoked', async () => {
     const f = await Fleet.create({ mode: 'hub_api' });

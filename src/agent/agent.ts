@@ -85,11 +85,14 @@ export class NodeAgent {
   private redactors: RegExp[];
   private store: AgentStore | null = null;
   private crashed = false;
+  private lastHubError: string | null = null;
   /** Random per process start; the Hub records a 'restarted' node event when it changes. */
   private readonly bootId = randomBytes(9).toString('base64url');
 
   constructor(opts: AgentOptions) {
-    this.opts = { pollWaitMs: 20_000, retryMs: 1000, flushMs: 250, mcp: true, localAccounts: {}, ...opts };
+    // `?? {}` after the spread: an explicit `localAccounts: undefined` must not erase the default
+    // (a mode B node has no local logins and still has to connect).
+    this.opts = { pollWaitMs: 20_000, retryMs: 1000, flushMs: 250, mcp: true, ...opts, localAccounts: opts.localAccounts ?? {} };
     this.redactors = (opts.policy.redactPatterns ?? []).map((p) => new RegExp(p, 'g'));
   }
 
@@ -147,8 +150,9 @@ export class NodeAgent {
     this.running = false;
     this.pollCtrl?.abort();
     await Promise.allSettled(this.loops);
-    // Tell the Hub we are going away on purpose (best effort; offline is detected anyway).
-    await this.hubFetch('/node/v1/bye', { method: 'POST', body: '{}' }).catch(() => {});
+    // Tell the Hub we are going away on purpose — best effort and bounded: a hung Hub must not keep
+    // the agent from exiting (offline is detected by heartbeat anyway; state is already persisted).
+    await this.hubFetch('/node/v1/bye', { method: 'POST', body: '{}', signal: AbortSignal.timeout(1500) }).catch(() => {});
     await this.closeMcp();
     this.store?.close();
   }
@@ -241,10 +245,18 @@ export class NodeAgent {
           ids.push(c.id);
         }
         if (ids.length) await this.hubFetch('/node/v1/commands/ack', { method: 'POST', body: JSON.stringify({ ids }) });
-      } catch {
+      } catch (err) {
         this.helloDone = false;
+        // Never fail silently: report why the Hub is unreachable, once per distinct reason (no secrets).
+        const reason = (err as Error).message;
+        if (this.running && reason !== this.lastHubError && !this.partitioned && reason !== 'This operation was aborted') {
+          this.lastHubError = reason;
+          console.warn(`[agent] ${this.opts.name}: hub request failed (${reason}); retrying every ${this.opts.retryMs} ms`);
+        }
         if (this.running) await sleep(this.opts.retryMs);
+        continue;
       }
+      this.lastHubError = null;
     }
   }
 

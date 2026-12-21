@@ -63,7 +63,13 @@ export class ClaudeCodeDriver implements SessionDriver {
 
     // The workspace may not exist yet (relative workspaces are created on first use).
     await mkdir(ctx.spec.workspace, { recursive: true, mode: 0o700 });
-    const child = spawn(this.bin, [...this.binArgs, ...args], { cwd: ctx.spec.workspace, env: scrubbedEnv(ctx.access.env), stdio: ['ignore', 'pipe', 'pipe'] });
+    const env = scrubbedEnv(ctx.access.env);
+    if (ctx.mode === 'hub_api' && !env.CLAUDE_CONFIG_DIR) {
+      // Mode B: an empty, per-session config dir — no host login, settings, hooks or plugins.
+      env.CLAUDE_CONFIG_DIR = path.join(ctx.spec.workspace, '.fleet-claude-config');
+      await mkdir(env.CLAUDE_CONFIG_DIR, { recursive: true, mode: 0o700 });
+    }
+    const child = spawn(this.bin, [...this.binArgs, ...args], { cwd: ctx.spec.workspace, env, stdio: ['ignore', 'pipe', 'pipe'] });
     // A failed spawn (missing CLI, bad cwd…) must fail this session, never crash the agent.
     let spawnError: Error | null = null;
     child.on('error', (err) => { spawnError = err; });

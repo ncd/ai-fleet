@@ -113,6 +113,27 @@ describe('ClaudeCodeDriver end-to-end (fake CLI, no quota)', () => {
     assert.ok(existsSync(workspace), 'workspace created before spawning');
   });
 
+  it('mode B runs the CLI with an empty per-session config dir and only the gateway token; mode A gets neither', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'fleet-env-'));
+    const envB = path.join(dir, 'b.json');
+    const b = await runDriver(fixture('complete'), 'hub_api', [`--record-env=${envB}`],
+      { access: { baseUrl: 'http://hub/gateway/anthropic', headers: {}, env: { ANTHROPIC_BASE_URL: 'http://hub/gateway/anthropic', ANTHROPIC_AUTH_TOKEN: 'fgw_x' }, viaHub: true } });
+    assert.equal(b.outcome.kind, 'completed');
+    const rb = JSON.parse(readFileSync(envB, 'utf8'));
+    assert.match(rb.CLAUDE_CONFIG_DIR, /\.fleet-claude-config$/);
+    assert.equal(rb.hasAuthToken, true);
+    assert.equal(rb.hasApiKey, false);
+    const envA = path.join(dir, 'a.json');
+    process.env.ANTHROPIC_API_KEY = 'sk-must-not-reach-the-cli';
+    try {
+      await runDriver(fixture('complete'), 'node_subscription', [`--record-env=${envA}`]);
+    } finally {
+      delete process.env.ANTHROPIC_API_KEY;
+    }
+    const ra = JSON.parse(readFileSync(envA, 'utf8'));
+    assert.deepEqual(ra, { CLAUDE_CONFIG_DIR: null, ANTHROPIC_BASE_URL: null, hasAuthToken: false, hasApiKey: false });
+  });
+
   it('a rejected rate_limit_event pauses the session for quota with the window reset time', async () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'fleet-fix-'));
     const file = path.join(dir, 'rejected.jsonl');

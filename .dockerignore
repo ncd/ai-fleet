@@ -4,3 +4,7 @@
 !src/agent/**
 !src/shared/**
 !docker/node-agent/agent.json
+# test-only image variant (target fake-claude)
+!docker/node-agent/agent-fake-claude.json
+!test/fixtures/fake-claude.mjs
+!test/fixtures/claude-stream/complete.jsonl

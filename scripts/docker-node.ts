@@ -12,7 +12,7 @@
  * Networking: the container only dials out to the Hub (host.docker.internal → the Mac's loopback);
  * it publishes no ports.
  */
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -54,12 +54,28 @@ export function docker(args: string[], opts: { allowFail?: boolean; timeoutMs?: 
   return (r.stdout ?? '').trim();
 }
 
+/** Non-blocking variant: tests that host the Hub in-process must not block its event loop. */
+export function dockerAsync(args: string[], timeoutMs = 120_000): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const p = spawn('docker', args, { timeout: timeoutMs });
+    let out = '';
+    let err = '';
+    p.stdout.on('data', (d) => (out += d));
+    p.stderr.on('data', (d) => (err += d));
+    p.on('close', (code) => (code === 0 ? resolve(out.trim()) : reject(new Error(`docker ${args[0]} failed: ${err.trim() || out.trim()}`))));
+    p.on('error', reject);
+  });
+}
+
 export function dockerAvailable(): boolean {
   return spawnSync('docker', ['version', '--format', '{{.Server.Version}}'], { encoding: 'utf8', timeout: 15_000 }).status === 0;
 }
 
-export function buildImage(): void {
-  execFileSync('docker', ['build', '-q', '-f', 'docker/node-agent/Dockerfile', '-t', IMAGE, '.'], { cwd: repoRoot, stdio: 'inherit', timeout: 900_000 });
+export const FAKE_CLAUDE_IMAGE = 'ai-fleet/node-agent:fake-claude';
+
+export function buildImage(target?: 'fake-claude'): void {
+  const tag = target ? FAKE_CLAUDE_IMAGE : IMAGE;
+  execFileSync('docker', ['build', '-q', '-f', 'docker/node-agent/Dockerfile', ...(target ? ['--target', target] : []), '-t', tag, '.'], { cwd: repoRoot, stdio: 'inherit', timeout: 900_000 });
 }
 
 export function removeNode(name: string): void {
@@ -74,7 +90,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const arg = (k: string) => { const i = rest.indexOf(`--${k}`); return i >= 0 ? rest[i + 1] : undefined; };
   const name = arg('name') ?? 'docker-1';
   switch (cmd) {
-    case 'build': buildImage(); break;
+    case 'build': buildImage(); if (rest.includes('--fake-claude')) buildImage('fake-claude'); break;
     case 'up': console.log(docker(dockerRunArgs({ name, hubUrl: arg('hub') ?? 'http://host.docker.internal:7700', enrollCode: arg('code') }))); break;
     case 'stop': case 'start': case 'kill': console.log(docker([cmd, containerName(name)])); break;
     case 'rm': removeNode(name); break;

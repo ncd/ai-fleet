@@ -1,0 +1,15 @@
+{
+  "hubUrl": "http://host.docker.internal:7700",
+  "name": "docker-fake-claude",
+  "tokenFile": "/identity/node.token",
+  "stateDir": "/state",
+  "policy": {
+    "allowedModes": ["hub_api"],
+    "agents": ["claude-code"],
+    "workspaceRoots": ["/work"],
+    "maxConcurrency": 1
+  },
+  "drivers": {
+    "claude-code": { "bin": "/usr/local/bin/node", "binArgs": ["/app/test/fake-claude.mjs", "/app/test/complete.jsonl", "--call-api"] }
+  }
+}

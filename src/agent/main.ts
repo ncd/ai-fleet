@@ -32,6 +32,8 @@ interface AgentConfig {
   localAccounts?: Record<string, LocalAccount>;
   /** Durable state (outbox, sessions, checkpoints). Default: ~/.local/state/ai-fleet/<name>. */
   stateDir?: string;
+  /** Optional driver settings, e.g. { "claude-code": { "bin": "...", "binArgs": [...] } }. */
+  drivers?: { 'claude-code'?: { bin?: string; binArgs?: string[] } };
 }
 
 const expand = (p: string) => (p.startsWith('~/') ? path.join(homedir(), p.slice(2)) : p);
@@ -64,7 +66,7 @@ const agent = new NodeAgent({
   localAccounts: cfg.localAccounts,
   stateDir: expand(cfg.stateDir ?? `~/.local/state/ai-fleet/${cfg.name}`),
   drivers: {
-    'claude-code': new ClaudeCodeDriver(),
+    'claude-code': new ClaudeCodeDriver(cfg.drivers?.['claude-code'] ?? {}),
     scripted: new ScriptedDriver(),
     'script-runner': new ScriptRunnerDriver({ allowedCommands: cfg.policy.commands ?? [] }),
   },
