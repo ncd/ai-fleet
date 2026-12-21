@@ -1,6 +1,7 @@
 // LIVE views. Only fields the Hub actually returns are shown — nothing is invented.
 import { esc, icon, rel, statePill, modeBadge } from '../ui.js';
 import { inboxView } from './inbox.js';
+import { jobsView, jobView } from './jobs.js';
 
 const isLive = (s) => ['running', 'assigned', 'resuming'].includes(s.state);
 const nodeName = (state, id) => state.nodes.find((n) => n.id === id)?.name ?? (id ? id.slice(0, 8) : 'unassigned');
@@ -75,8 +76,8 @@ export const views = [
   },
   {
     route: /^tasks$/,
-    title: () => [{ label: 'Tasks' }],
-    render: () => `<div class="page-head"><div class="grow"><h1>Tasks</h1><p>Every session on this Hub, newest first.</p></div></div>
+    title: () => [{ label: 'Sessions' }],
+    render: () => `<div class="page-head"><div class="grow"><h1>Sessions</h1><p>Every execution attempt on this Hub, newest first. Orchestrated work is grouped under Jobs.</p></div></div>
       <section class="card"><div class="card-list" data-region="list"></div></section>`,
     regions: { list: ({ state }) => [...state.sessions].reverse().map((s) => sessionRow(state, s)).join('') || empty('No tasks yet.') },
   },
@@ -204,7 +205,7 @@ const sessionView = {
   route: /^sessions\/([\w-]+)$/,
   title: ({ state, params }) => {
     const s = state.sessions.find((x) => x.id === params[0]);
-    return [{ label: 'Tasks', href: '#/tasks' }, { label: s ? s.spec.prompt.split('\n')[0].slice(0, 60) : 'Task' }];
+    return [{ label: 'Sessions', href: '#/tasks' }, { label: s ? s.spec.prompt.split('\n')[0].slice(0, 60) : 'Task' }];
   },
   render: () => `
     <div data-region="head"></div>
@@ -360,7 +361,7 @@ const sessionView = {
   },
 };
 views.push(sessionView);
-views.push(inboxView);
+views.push(inboxView, jobsView, jobView);
 
 // Node detail gets its lifecycle history.
 const nodeDetail = views.find((v) => String(v.route) === String(/^nodes\/([\w-]+)$/));

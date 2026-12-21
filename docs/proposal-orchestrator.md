@@ -1,6 +1,6 @@
 # 15. Proposal — CLI-based AI Orchestrator, capability-based execution, Mode B out of scope
 
-Date: 2026-12-21. Status: **revision 3 — approved; O0–O6 implemented on `feat/interaction-prototype` (see 15.8 and 15.11–15.13).**
+Date: 2026-12-21. Status: **revision 3 — approved; O0–O7 implemented on `feat/interaction-prototype` (see 15.8 and 15.11–15.14). Next: G1 (real CLI) needs owner approval.**
 Branch: `feat/interaction-prototype` (head `b8277a9`). Nothing is merged to `main`, and nothing will be.
 
 ## 15.00 Owner decisions on revision 2 (approved with changes)
@@ -261,7 +261,7 @@ The original design follows.
 | **O4** | Orchestrator bootstrap, validated with a fake orchestrator CLI | done |
 | **O5** | Approvals + reports | done |
 | **O6** | Handover + reasoning pause | done |
-| O7 | LIVE PWA task tree | later |
+| **O7** | LIVE PWA task tree | done (the real-AI demo is G1) |
 | G1 | Real Claude orchestration run | **owner approval** |
 
 Each milestone gets one commit (or a few small ones). For every milestone:
@@ -434,3 +434,18 @@ Each invariant below lists the mechanism that enforces it and the test that prov
 - **Fencing replaces I2 for orchestrators only.** A lost orchestrator may still be running on a partitioned node. Its job token is revoked when it becomes lost (it is kept while merely `disconnected`, because the same turn may continue). Its only side-effect channel is the Fleet MCP, so a stale orchestrator can no longer act once the handover starts. When its node returns, the zombie attempt is cancelled. The test checks that the stale CLI gets 401s after the handover.
 - **Not retried:** an orchestrator that fails by itself (the CLI exits with an error) is not retried blindly; the owner decides. Non-orchestrator tasks keep the I2 rule: no automatic retry after `lost`.
 - **No AI node left:** the handover attempt waits ("no AI-capable node"), while execution tasks keep running and complete. It starts automatically when an AI node joins.
+
+## 15.14 As built: O7 LIVE PWA for orchestrated jobs
+
+- **Navigation:** Dashboard · **Jobs** · Sessions (renamed from Tasks, because these are execution attempts) · **Inbox (n)** · Nodes.
+- **`#/jobs`** lists jobs with task counts and status. Its **Orchestrate** dialog asks for a goal and a task limit and calls `orchestrate`. It states that the orchestrator uses the node's subscription login and a job-scoped token, never the owner token.
+- **`#/jobs/<id>`** shows:
+  - the goal and the grant;
+  - a notice when the orchestrator is waiting for an answer in the inbox;
+  - **Participants:** tasks grouped by node, the orchestrator's node first, each with its kind (orchestrator, AI, no AI), status, wait reason, dependencies, attempts and a link to its session;
+  - **Plan:** tasks in dependency order, indented by depth;
+  - an **Orchestrator** card: node, attempt or handover count, wait reason ("execution tasks keep running meanwhile"), summary or error;
+  - reports;
+  - a **Cancel job** button.
+- **Checked in headless Chrome** against a live Hub with in-process agents and the fake orchestrator. The orchestrator asked a question (the job page showed the notice), the owner answered, an execution task ran on the allowed node, and the final report appeared. No JS errors.
+- **The demo where the Mac orchestrates Docker with a real AI is G1.** It uses the real Claude CLI and subscription quota, so it needs owner approval.

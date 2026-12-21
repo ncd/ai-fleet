@@ -1,0 +1,182 @@
+// LIVE jobs (O7): orchestrated work as the Hub sees it — the orchestrator, its tasks grouped by
+// node, dependencies, wait reasons, attempts, handovers and reports. Nothing here is invented.
+import { esc, icon, rel } from '../ui.js';
+
+const PILL = { completed: 'good', running: 'run', queued: 'neutral', blocked: 'neutral', failed: 'crit', cancelled: 'neutral', open: 'run', closed: 'neutral' };
+const pill = (st) => `<span class="pill ${PILL[st] ?? 'neutral'}">${esc(st)}</span>`;
+const nodeOf = (state, id) => state.nodes.find((n) => n.id === id);
+const detail = new Map(); // jobId → { tasks, reports }
+
+/** Depth in the dependency graph (0 = no dependencies), for an indented plan. */
+function depths(tasks) {
+  const byId = new Map(tasks.map((t) => [t.id, t]));
+  const memo = new Map();
+  const d = (t) => {
+    if (memo.has(t.id)) return memo.get(t.id);
+    memo.set(t.id, 0);
+    const v = t.dependsOn.length ? 1 + Math.max(...t.dependsOn.map((id) => (byId.has(id) ? d(byId.get(id)) : 0))) : 0;
+    memo.set(t.id, v);
+    return v;
+  };
+  return new Map(tasks.map((t) => [t.id, d(t)]));
+}
+
+function taskRow(state, t, byId, depth = 0) {
+  const isOrch = t.key === 'orchestrator';
+  const kind = isOrch ? 'orchestrator' : t.kind === 'reasoning' ? 'AI' : 'no AI';
+  const st = t.status === 'running' ? '<span class="spin" aria-label="running"></span>'
+    : `<span class="st ${PILL[t.status] === 'good' ? 'good' : PILL[t.status] === 'crit' ? 'crit' : 'neutral'}">${icon(t.status === 'completed' ? 'check' : t.status === 'failed' ? 'alert' : t.status === 'cancelled' ? 'x' : 'clock', 'sm')}</span>`;
+  const deps = t.dependsOn.map((id) => byId.get(id)?.key ?? id.slice(0, 8));
+  const sub = [
+    t.waitReason ? `<span class="warn-text">${esc(t.waitReason)}</span>` : '',
+    deps.length ? `after ${esc(deps.join(', '))}` : '',
+    t.attempts > 1 ? `attempt ${t.attempts}` : '',
+    t.session?.state && t.status === 'running' && t.session.state !== 'running' ? `session ${esc(t.session.state)}` : '',
+    t.error && t.status !== 'completed' ? esc(t.error.slice(0, 160)) : '',
+    t.status === 'completed' && t.summary ? esc(t.summary.replace(/^Output:\n/, '').split('\n')[0].slice(0, 140)) : '',
+  ].filter(Boolean).join(' · ');
+  return `<div class="agent-row kind-${isOrch ? 'orchestrator' : 'task'}" style="margin-left:${depth * 22}px">${st}
+    <div class="grow" style="min-width:0"><div class="ar-title"><span class="kind">${esc(kind)}</span><span class="truncate">${esc(t.title)}</span>${t.key && !isOrch && t.key !== t.title ? `<code class="small muted">${esc(t.key)}</code>` : ''}</div>
+      <div class="ar-sub">${sub || esc(t.status)}</div></div>
+    <div class="ar-time">${pill(t.status)}${t.session ? `<a class="small" href="#/sessions/${esc(t.session.id)}">session</a>` : ''}</div></div>`;
+}
+
+function participants(state, tasks) {
+  const byId = new Map(tasks.map((t) => [t.id, t]));
+  const orch = tasks.find((t) => t.key === 'orchestrator');
+  const groups = new Map();
+  for (const t of tasks) {
+    const k = t.session?.nodeId ?? 'unplaced';
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(t);
+  }
+  const orchNode = orch?.session?.nodeId;
+  const ordered = [...groups.entries()].sort(([a], [b]) => (b === orchNode) - (a === orchNode) || (a === 'unplaced') - (b === 'unplaced'));
+  return ordered.map(([nid, list]) => {
+    const n = nodeOf(state, nid);
+    const live = list.filter((t) => t.status === 'running').length;
+    return `<div class="node-group ${nid === orchNode ? 'orch' : ''}">
+      <div class="ng-head"><span class="dot ${n?.online ? '' : 'off'}"></span>${n ? `<a href="#/nodes/${esc(n.id)}"><b>${esc(n.name)}</b></a>` : '<b>Not placed yet</b>'}
+        ${nid === orchNode ? `<span class="pill accent">${icon('branch')}orchestrator</span>` : ''}
+        <span class="small muted">${live} running · ${list.length} task${list.length === 1 ? '' : 's'}</span></div>
+      ${list.map((t) => taskRow(state, t, byId)).join('')}</div>`;
+  }).join('') || '<p class="muted small">No tasks yet.</p>';
+}
+
+function plan(state, tasks) {
+  const byId = new Map(tasks.map((t) => [t.id, t]));
+  const dep = depths(tasks);
+  return [...tasks].filter((t) => t.key !== 'orchestrator').sort((a, b) => dep.get(a.id) - dep.get(b.id) || a.createdAt - b.createdAt)
+    .map((t) => taskRow(state, t, byId, dep.get(t.id))).join('') || '<p class="muted small">The orchestrator has not created any task yet.</p>';
+}
+
+export const jobsView = {
+  route: /^jobs$/,
+  title: () => [{ label: 'Jobs' }],
+  render: () => `<div class="page-head"><div class="grow"><h1>Jobs</h1><p>Orchestrated work: an AI CLI plans and dispatches tasks across your nodes.</p></div>
+      <button class="btn primary" data-live="orchestrate">${icon('branch', 'sm')}Orchestrate</button></div>
+    <section class="card"><div class="card-list" data-region="list"></div></section>`,
+  regions: {
+    list: ({ state }) => [...(state.jobs ?? [])].reverse().map((j) => {
+      const counts = Object.entries(j.tasks).map(([k, v]) => `${v} ${k}`).join(' · ') || 'no tasks';
+      return `<a class="list-row" href="#/jobs/${esc(j.id)}"><div class="grow" style="min-width:0"><div class="title-line"><span class="truncate">${esc(j.title)}</span>${j.orchestratorTaskId ? `<span class="pill outline">${icon('branch')}orchestrated</span>` : ''}</div>
+        <div class="meta">${esc(counts)} · ${rel(j.createdAt)}</div></div><div class="right">${pill(j.status)}</div></a>`;
+    }).join('') || '<div class="card-pad muted">No jobs yet. Start one with Orchestrate.</div>',
+  },
+  onClick(el, ctx) {
+    if (el.dataset.live === 'orchestrate') orchestrateModal();
+    if (el.dataset.live === 'orch-submit') submitOrchestrate(ctx);
+  },
+};
+
+export const jobView = {
+  route: /^jobs\/([\w-]+)$/,
+  title: ({ state, params }) => [{ label: 'Jobs', href: '#/jobs' }, { label: (state.jobs ?? []).find((j) => j.id === params[0])?.title ?? 'Job' }],
+  render: () => `<div data-region="head"></div>
+    <div class="split mt">
+      <div class="stack">
+        <section class="card"><div class="card-head"><div class="grow"><h2>Participants</h2><div class="sub">Grouped by node; the orchestrator\u2019s node first</div></div></div><div class="card-body" style="padding-top:6px" data-region="participants"></div></section>
+        <section class="card"><div class="card-head"><div class="grow"><h2>Plan</h2><div class="sub">Tasks in dependency order</div></div></div><div class="card-body" style="padding-top:6px" data-region="plan"></div></section>
+      </div>
+      <div class="stack">
+        <section class="card"><div class="card-head"><h2>Orchestrator</h2></div><div class="card-body small" data-region="orch"></div></section>
+        <section class="card"><div class="card-head"><h2>Reports</h2></div><div class="card-list" data-region="reports"></div></section>
+      </div>
+    </div>`,
+  regions: {
+    head: ({ state, params }) => {
+      const j = (state.jobs ?? []).find((x) => x.id === params[0]);
+      if (!j) return '<p class="muted">Loading…</p>';
+      const waiting = (state.approvals ?? []).filter((a) => a.jobId === j.id && a.status === 'pending').length;
+      return `<div class="page-head" style="margin-bottom:0"><div class="grow"><div class="row wrap" style="gap:10px"><h1>${esc(j.title)}</h1>${pill(j.status)}</div>
+        ${j.goal && j.goal.trim() !== j.title ? `<p style="white-space:pre-wrap">${esc(j.goal)}</p>` : ''}
+        <p class="small muted">id <code>${esc(j.id)}</code> · ${rel(j.createdAt)}${j.grant ? ` · up to ${j.grant.maxTasks} tasks${j.grant.allowedNodeIds ? ` on ${j.grant.allowedNodeIds.length} allowed node(s)` : ''}` : ''}${j.checkpointAt ? ` · checkpoint ${rel(j.checkpointAt)}` : ''}</p></div>
+        ${j.status === 'open' ? `<button class="btn" data-live="job-cancel" data-id="${esc(j.id)}">${icon('stop', 'sm')}Cancel job</button>` : ''}</div>
+        ${waiting ? `<div class="notice warn mt-s">${icon('message', 'sm')}<span>The orchestrator is waiting for you: <a href="#/inbox"><u>${waiting} question${waiting === 1 ? '' : 's'} in your inbox</u></a>.</span></div>` : ''}`;
+    },
+    participants: ({ state, params }) => detail.has(params[0]) ? participants(state, detail.get(params[0]).tasks) : '<p class="muted small">Loading…</p>',
+    plan: ({ state, params }) => detail.has(params[0]) ? plan(state, detail.get(params[0]).tasks) : '',
+    orch: ({ state, params }) => {
+      const tasks = detail.get(params[0])?.tasks ?? [];
+      const o = tasks.find((t) => t.key === 'orchestrator');
+      if (!o) return '<p class="muted">Not orchestrated (tasks were created directly).</p>';
+      const n = nodeOf(state, o.session?.nodeId);
+      const handovers = (detail.get(params[0])?.reports ?? []).filter((r) => r.title === 'Orchestrator handover').length;
+      return `<div class="row wrap" style="gap:8px">${pill(o.status)}<span>${n ? `on <a href="#/nodes/${esc(n.id)}"><b>${esc(n.name)}</b></a>` : 'not placed'}</span>${o.attempts > 1 ? `<span class="pill accent">${icon('branch')}attempt ${o.attempts}</span>` : ''}</div>
+        ${o.waitReason ? `<p class="mt-s warn-text">${esc(o.waitReason)} — execution tasks keep running meanwhile.</p>` : ''}
+        ${handovers ? `<p class="mt-s muted">${handovers} handover${handovers === 1 ? '' : 's'}: a new orchestrator continued from the last checkpoint on another AI-capable node.</p>` : ''}
+        ${o.status === 'completed' && o.summary ? `<pre class="code-block mt-s" style="white-space:pre-wrap">${esc(o.summary)}</pre>` : ''}
+        ${o.status === 'failed' && o.error ? `<p class="mt-s crit-text">${esc(o.error)}</p>` : ''}`;
+    },
+    reports: ({ params }) => (detail.get(params[0])?.reports ?? []).map((r) => `<details class="list-row" style="display:block"><summary><b>${esc(r.title)}</b> <span class="pill ${r.kind === 'final' ? 'good' : 'neutral'}">${esc(r.kind)}</span> <span class="small muted">${rel(r.createdAt)}</span></summary>
+      <pre class="code-block" style="white-space:pre-wrap;max-height:40vh;overflow:auto">${esc(r.body)}</pre></details>`).join('') || '<div class="card-pad muted small">No reports yet.</div>',
+  },
+  mount(root, ctx) {
+    const id = ctx.params[0];
+    let stopped = false;
+    const load = async () => {
+      try {
+        const [tasks, reports] = await Promise.all([ctx.call('task_list', { jobId: id }), ctx.call('report_list', { jobId: id })]);
+        detail.set(id, { tasks, reports });
+        ctx.refresh();
+      } catch { /* retry next tick */ }
+      if (!stopped) setTimeout(load, 1500);
+    };
+    load();
+    jobView.unmount = () => { stopped = true; };
+  },
+  async onClick(el, ctx) {
+    if (el.dataset.live === 'job-cancel' && confirm('Cancel this job and every unfinished task?')) {
+      await ctx.call('job_cancel', { jobId: el.dataset.id });
+      ctx.refresh();
+    }
+  },
+};
+
+function orchestrateModal() {
+  document.getElementById('overlay').innerHTML = `<div class="overlay" data-live="modal-backdrop"><div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="or-title">
+    <div class="modal-head"><h2 id="or-title">Orchestrate <span class="mode-badge live" style="margin-left:6px">LIVE</span></h2><button class="btn ghost icon-only" data-live="modal-close" aria-label="Close">${icon('x')}</button></div>
+    <form id="or-form" class="modal-body" onsubmit="return false">
+      <div class="field"><label>Goal</label><textarea class="input" name="goal" rows="5" required placeholder="What should be done? The orchestrator decides how and where."></textarea></div>
+      <div class="field" style="max-width:220px"><label>Max tasks</label><input class="input" name="maxTasks" type="number" min="1" max="200" value="20"></div>
+      <div class="notice neutral">${icon('shield', 'sm')}<span>An AI CLI (Claude Code) on an AI-capable node becomes the orchestrator. It uses <b>your node's subscription login</b> and a job-scoped token — never your owner token. It waits if no AI node is available.</span></div>
+      <div class="notice crit" id="or-error" hidden></div>
+    </form>
+    <div class="modal-foot"><button class="btn" data-live="modal-close">Cancel</button><button class="btn primary" data-live="orch-submit">${icon('branch', 'sm')}Start</button></div></div></div>`;
+}
+
+async function submitOrchestrate(ctx) {
+  const form = document.getElementById('or-form');
+  if (!form.reportValidity()) return;
+  const fd = new FormData(form);
+  try {
+    const r = await ctx.call('orchestrate', { goal: String(fd.get('goal')), maxTasks: Number(fd.get('maxTasks')) || 20 });
+    document.getElementById('overlay').innerHTML = '';
+    await ctx.refresh();
+    location.hash = `#/jobs/${r.job.id}`;
+  } catch (err) {
+    const box = document.getElementById('or-error');
+    box.hidden = false;
+    box.textContent = `Could not start: ${err.message}`;
+  }
+}
