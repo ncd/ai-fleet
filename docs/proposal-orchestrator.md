@@ -262,7 +262,8 @@ The original design follows.
 | **O5** | Approvals + reports | done |
 | **O6** | Handover + reasoning pause | done |
 | **O7** | LIVE PWA task tree | done (the real-AI demo is G1) |
-| G1 | Real Claude orchestration run | **owner approval** |
+| G1 | Real Claude orchestration run | **done — attempt 2 PASS 13/13 (accepted)** |
+| O8 | Git workspaces + Orchestrate in the PWA — **plan only**, see `docs/plan-o8-git-workspaces.md` | after review |
 
 Each milestone gets one commit (or a few small ones). For every milestone:
 - typecheck and the full default suite stay green;
@@ -538,3 +539,10 @@ Each invariant below lists the mechanism that enforces it and the test that prov
 - **Harness fixes:**
   - with `--keep`, evidence is now written before the script starts waiting;
   - a non-default `FLEET_G1_PORT` uses its own data directory and Docker node, so a dry run cannot clobber a kept real instance.
+
+## 15.17 G1 accepted; next: O8 (plan)
+
+- **G1 attempt 2 (real Claude Max) passed 13/13 and was accepted by the owner.** The orchestrator on the Mac (`apiKeySource=none`, only AI Fleet tools, no CLAUDE.md) created one execution task on the Docker node (`print(sum(range(1, 5)))`), which printed 10, and published the final report "Sum of 1..4 = 10".
+  - Usage was about 1.6k output tokens (cache read about 48k).
+  - Quota afterwards: 5-hour window 70%, 7-day window 61%.
+- **Next:** O8 Git Workspaces and the PWA change from New task to Orchestrate. Plan, security model, threat model and test strategy are in `docs/plan-o8-git-workspaces.md`. Nothing is implemented, and no credential or GitHub App is created.

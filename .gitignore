@@ -5,3 +5,4 @@ node_modules/
 .fleet-demo/
 .fleet-g1/
 .fleet-g1-*/
+.fleet-g1-attempts/
