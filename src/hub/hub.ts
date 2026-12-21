@@ -7,7 +7,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Store } from './store.ts';
 import { assertMasterKey, decryptSecret, encryptSecret } from './secrets.ts';
 import { buildHubTools } from './tools.ts';
-import { ORCHESTRATOR_KEY, orchestratorBrief } from './orchestrator.ts';
+import { handoffBrief, ORCHESTRATOR_KEY, orchestratorBrief } from './orchestrator.ts';
 import { requirementText, safeRelPath, satisfies, statusFromSession, TASK_KEY, TASK_LIMITS, validateRequires } from './tasks.ts';
 import { applySignal, isAvailable, parseRateLimit, type QuotaState } from '../shared/quota.ts';
 import { HttpError, readJson, readRaw, requestToken, sendJson } from '../shared/http.ts';
@@ -73,6 +73,7 @@ export interface HubCtx {
 export const JOB_TOKEN_TOOLS: readonly string[] = [
   'fleet_capabilities', 'job_get', 'task_create', 'task_get', 'task_list', 'task_wait', 'task_result', 'task_artifact',
   'task_send', 'task_cancel', 'task_retry', 'approval_request', 'approval_wait', 'approval_list', 'report_publish', 'report_list',
+  'orchestrator_checkpoint',
 ];
 const JOB_TOKEN_LIMITS = { maxTasks: TASK_LIMITS.tasksPerJob, defaultTtlMs: 12 * 3_600_000, maxTtlMs: 7 * 24 * 3_600_000 };
 
@@ -95,7 +96,7 @@ interface SessionRow {
 }
 interface JobRow {
   id: string; tenant_id: string; title: string; status: 'open' | 'closed' | 'cancelled'; created_by: string; created_at: number; updated_at: number;
-  grant: string | null; orchestrator_task_id: string | null;
+  grant: string | null; orchestrator_task_id: string | null; goal: string | null; checkpoint: string | null; checkpoint_at: number | null;
 }
 interface TaskRow {
   id: string; tenant_id: string; job_id: string; key: string | null; title: string; kind: TaskKind;
@@ -1209,18 +1210,21 @@ export class Hub {
    */
   orchestrate(ctx: HubCtx, args: {
     goal?: string; title?: string; agent?: string; model?: string; accountId?: string; nodeId?: string;
-    maxTasks?: number; allowedNodeIds?: string[]; allowedAccountIds?: string[];
+    maxTasks?: number; allowedNodeIds?: string[]; allowedAccountIds?: string[]; maxHandovers?: number;
   }) {
     requireOwner(ctx);
+    const maxHandovers = args.maxHandovers === undefined ? 2 : Number(args.maxHandovers);
+    if (!Number.isInteger(maxHandovers) || maxHandovers < 0 || maxHandovers > TASK_LIMITS.maxAttempts - 1) throw new ToolError('invalid_spec', `maxHandovers must be 0–${TASK_LIMITS.maxAttempts - 1}`);
     const goal = typeof args.goal === 'string' ? args.goal.trim() : '';
     if (!goal || goal.length > 16_000) throw new ToolError('invalid_spec', 'goal must be 1–16000 characters');
     const agent = args.agent ?? 'claude-code';
     if (isExecutionDriver(agent)) throw new ToolError('invalid_spec', 'the orchestrator needs an AI driver');
     const grant = this.validateGrant(ctx.tenantId, args);
     const job = this.createJob(ctx, { title: args.title ?? goal.split('\n')[0]!.slice(0, 120) });
-    this.store.run('UPDATE jobs SET grant = ? WHERE id = ?', JSON.stringify(grant), job.id);
+    this.store.run('UPDATE jobs SET grant = ?, goal = ? WHERE id = ?', JSON.stringify(grant), goal, job.id);
     const task = this.createTask(ctx, {
       jobId: job.id, key: ORCHESTRATOR_KEY, title: 'Orchestrator', kind: 'reasoning', nodeId: args.nodeId, accountId: args.accountId,
+      maxAttempts: 1 + maxHandovers,
       spec: { agent, prompt: orchestratorBrief(goal, job.id, JOB_TOKEN_TOOLS), ...(args.model ? { model: args.model } : {}) },
     }, { role: 'orchestrator' });
     this.store.run('UPDATE jobs SET orchestrator_task_id = ? WHERE id = ?', task.id, job.id);
@@ -1402,6 +1406,7 @@ export class Hub {
    */
   private startAttempt(t: TaskRow): void {
     const spec = JSON.parse(t.spec) as SessionSpec;
+    const pin = t.node_id;
     let a: AccountRow | null;
     if (t.kind === 'execution') a = this.account(this.localAccountId(t.tenant_id));
     else a = this.pickAiAccount(t, spec);
@@ -1421,7 +1426,7 @@ export class Hub {
     const now = Date.now();
     this.store.run(
       `INSERT INTO sessions (id, tenant_id, created_by, account_id, mode, state, desired, spec, created_at, updated_at, pin_node_id, task_id) VALUES (?,?,?,?,?,'queued','running',?,?,?,?,?)`,
-      id, t.tenant_id, t.created_by, a.id, a.mode, JSON.stringify(spec), now, now, t.node_id, t.id);
+      id, t.tenant_id, t.created_by, a.id, a.mode, JSON.stringify(spec), now, now, pin, t.id);
     this.updateTask(t.id, { status: 'queued', current_session_id: id, attempts: t.attempts + 1, wait_reason: null });
     this.hubEvent(this.session(id), 'created', { accountId: a.id, taskId: t.id, attempt: t.attempts + 1 });
   }
@@ -1449,8 +1454,16 @@ export class Hub {
     const t = this.task(taskId);
     if (!t || isTaskTerminal(t.status) || !t.current_session_id) return;
     const s = this.session(t.current_session_id);
+    const orchestrator = (JSON.parse(t.spec) as SessionSpec).role === 'orchestrator';
+    // O6: a lost orchestrator is handed over to another AI-capable node. Safe despite I2 because
+    // an orchestrator acts only through the Fleet MCP and its token is revoked once it is lost.
+    if (orchestrator && s.state === 'lost' && t.attempts < t.max_attempts && this.job(t.job_id).status === 'open') {
+      this.handOver(t, s);
+      return;
+    }
     // Automatic retry only after a reported failure, never after `lost` (it may still be running).
-    if (s.state === 'failed' && t.attempts < t.max_attempts && this.job(t.job_id).status === 'open') {
+    // An orchestrator that failed by itself is not retried blindly (the owner decides).
+    if (!orchestrator && s.state === 'failed' && t.attempts < t.max_attempts && this.job(t.job_id).status === 'open') {
       this.hubEvent(s, 'task_retry_scheduled', { taskId: t.id, attempt: t.attempts + 1 });
       this.startAttempt(t);
       return;
@@ -1607,6 +1620,47 @@ export class Hub {
     res.end(bytes);
   }
 
+  /** O6: start the next orchestrator attempt from a handoff brief (it waits if no AI node exists). */
+  private handOver(t: TaskRow, lost: SessionRow): void {
+    const job = this.job(t.job_id);
+    const fromNode = lost.node_id ? this.store.get<NodeRow>('SELECT * FROM nodes WHERE id = ?', lost.node_id)?.name ?? null : null;
+    const tasks = this.store.all<TaskRow>('SELECT * FROM tasks WHERE job_id = ? AND id != ? ORDER BY created_at', job.id, t.id)
+      .map((x) => ({ key: x.key, id: x.id, title: x.title, status: x.status, summary: x.summary, error: x.error }));
+    const approvals = this.store.all<ApprovalRow>('SELECT * FROM approvals WHERE job_id = ? ORDER BY created_at', job.id)
+      .map((a) => ({ id: a.id, question: a.question, status: a.status, answer: a.answer ? JSON.parse(a.answer) : null }));
+    const base = JSON.parse(t.spec) as SessionSpec;
+    const spec: SessionSpec = {
+      ...base,
+      prompt: handoffBrief(job.goal ?? base.prompt, job.id, JOB_TOKEN_TOOLS, {
+        attempt: t.attempts + 1, fromNode, reason: lost.error ?? 'node unreachable',
+        checkpoint: job.checkpoint ? { text: job.checkpoint, at: job.checkpoint_at ?? Date.now() } : null, tasks, approvals,
+      }),
+    };
+    this.hubEvent(lost, 'orchestrator_handover', { taskId: t.id, attempt: t.attempts + 1, fromNode });
+    this.audit(t.tenant_id, 'hub', 'orchestrator.handover', job.id, { fromSessionId: lost.id, fromNode, attempt: t.attempts + 1 });
+    this.store.run('INSERT INTO reports (id, tenant_id, job_id, task_id, kind, title, body, created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?)',
+      randomUUID(), t.tenant_id, job.id, t.id, 'interim', 'Orchestrator handover',
+      `The orchestrator${fromNode ? ` on **${fromNode}**` : ''} stopped (${lost.error ?? 'node unreachable'}). A new orchestrator (attempt ${t.attempts + 1}) continues from the last checkpoint on another AI-capable node; execution tasks keep running.`,
+      'hub', Date.now());
+    // The handoff brief becomes the task's spec (so a handover that has to wait for an AI node
+    // still starts from it), and a node pin does not survive: the pinned node is the one that failed.
+    this.updateTask(t.id, { spec: JSON.stringify(spec), node_id: null });
+    this.startAttempt(this.task(t.id)!);
+  }
+
+  /** O6: the orchestrator saves its plan state; a later handover starts from it. */
+  saveCheckpoint(ctx: HubCtx, args: { jobId?: string; state?: string }) {
+    requireTaskWriter(ctx);
+    const job = this.jobFor(ctx, String(args.jobId));
+    if (job.status !== 'open') throw new ToolError('invalid_state', `job is ${job.status}`);
+    const state = typeof args.state === 'string' ? args.state : '';
+    if (!state.trim() || state.length > 16_000) throw new ToolError('invalid_spec', 'state must be 1–16000 characters');
+    const now = Date.now();
+    this.store.run('UPDATE jobs SET checkpoint = ?, checkpoint_at = ?, updated_at = ? WHERE id = ?', state, now, now, job.id);
+    this.audit(ctx.tenantId, actorOf(ctx), 'orchestrator.checkpoint', job.id, { length: state.length });
+    return { jobId: job.id, savedAt: now };
+  }
+
   /** Why a task's queued attempt has no node yet (shown as the task's wait_reason). */
   private explainTaskWait(s: SessionRow, a: AccountRow, spec: SessionSpec): void {
     const t = this.task(s.task_id!)!;
@@ -1730,6 +1784,7 @@ export class Hub {
   private jobView(j: JobRow) {
     const counts = Object.fromEntries(this.store.all<{ status: string; c: number }>('SELECT status, COUNT(*) AS c FROM tasks WHERE job_id = ? GROUP BY status', j.id).map((r) => [r.status, r.c]));
     return { id: j.id, title: j.title, status: j.status, tasks: counts, orchestratorTaskId: j.orchestrator_task_id, grant: j.grant ? JSON.parse(j.grant) : null,
+      goal: j.goal, checkpointAt: j.checkpoint_at,
       createdBy: j.created_by, createdAt: j.created_at, updatedAt: j.updated_at };
   }
 
@@ -1908,7 +1963,9 @@ export class Hub {
       const t = this.store.get<{ task_id: string | null }>('SELECT task_id FROM sessions WHERE id = ?', id);
       if (t?.task_id) this.syncTask(t.task_id);
       // O4: an orchestrator's job token lives only while its CLI runs (a new turn gets a new one).
-      if (!['assigned', 'running', 'resuming'].includes(String(fields.state))) this.revokeSessionJobTokens(id);
+      // While merely disconnected the same turn may continue; once lost, the token is revoked —
+      // that fences a stale orchestrator on a partitioned node out of the fleet (O6).
+      if (!['assigned', 'running', 'resuming', 'disconnected'].includes(String(fields.state))) this.revokeSessionJobTokens(id);
     }
   }
 

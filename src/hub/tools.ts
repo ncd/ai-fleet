@@ -159,6 +159,7 @@ export function buildHubTools(hub: Hub): McpTool<HubCtx>[] {
       inputSchema: obj({
         goal: { type: 'string' }, title: { type: 'string' }, agent: { type: 'string' }, model: { type: 'string' }, accountId: id, nodeId: id,
         maxTasks: { type: 'integer' }, allowedNodeIds: { type: 'array', items: id }, allowedAccountIds: { type: 'array', items: id },
+        maxHandovers: { type: 'integer' },
       }, ['goal']),
       handler: (a, ctx) => hub.orchestrate(ctx, a),
     },
@@ -249,6 +250,12 @@ export function buildHubTools(hub: Hub): McpTool<HubCtx>[] {
       description: 'Owner only. Start a new attempt of a failed task. Refused while a lost attempt may still run on its node, unless force is true (audited).',
       inputSchema: obj({ taskId: id, force: { type: 'boolean' } }, ['taskId']),
       handler: (a, ctx) => hub.retryTask(ctx, a),
+    },
+    {
+      name: 'orchestrator_checkpoint',
+      description: 'Save your plan state (what is done, what is next; ≤16000 chars). If your node fails, the next orchestrator starts from it.',
+      inputSchema: obj({ jobId: id, state: { type: 'string' } }, ['jobId', 'state']),
+      handler: (a, ctx) => hub.saveCheckpoint(ctx, a),
     },
     // ── O5: human decisions and reports ──
     {

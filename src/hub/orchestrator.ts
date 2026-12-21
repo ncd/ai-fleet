@@ -21,9 +21,46 @@ export function orchestratorBrief(goal: string, jobId: string, tools: readonly s
     '4. If a task fails, decide: create a corrected task, task_retry, or stop and explain.',
     '5. When a decision belongs to the owner (ambiguous, risky, destructive, or costly), call approval_request with clear options, then approval_wait until it is answered. Do not guess.',
     '6. Publish progress with report_publish (kind "interim") and finish with a final report (kind "final") plus a concise summary of what was done, where it ran, and the results.',
+    '7. After each meaningful step, save your plan state with orchestrator_checkpoint (what is done, what is next): if your node fails, another orchestrator continues from it.',
     '',
     'Rules: never ask for or handle credentials or API keys; stay within this job; do not run anything outside the Fleet tools.',
     '',
     `Goal:\n${goal}`,
+  ].join('\n');
+}
+
+export interface HandoffState {
+  attempt: number;
+  fromNode: string | null;
+  reason: string;
+  checkpoint: { text: string; at: number } | null;
+  tasks: { key: string | null; id: string; title: string; status: string; summary: string | null; error: string | null }[];
+  approvals: { id: string; question: string; status: string; answer: unknown }[];
+}
+
+/** O6: brief for an orchestrator taking over a job whose previous orchestrator stopped. */
+export function handoffBrief(goal: string, jobId: string, tools: readonly string[], h: HandoffState): string {
+  const tasks = h.tasks.length
+    ? h.tasks.map((t) => `- ${t.key ?? t.id} (${t.id}) "${t.title}": ${t.status}${t.summary ? ` — ${t.summary.replace(/\s+/g, ' ').slice(0, 300)}` : ''}${t.error ? ` — error: ${t.error.slice(0, 200)}` : ''}`).join('\n')
+    : '- (none yet)';
+  const approvals = h.approvals.length
+    ? h.approvals.map((a) => `- ${a.id} "${a.question.slice(0, 200)}": ${a.status}${a.answer ? ` — answer ${JSON.stringify(a.answer)}` : ''}`).join('\n')
+    : '- (none)';
+  return [
+    `HANDOVER: you are taking over as orchestrator of this job (attempt ${h.attempt}). The previous orchestrator${h.fromNode ? ` on node ${h.fromNode}` : ''} stopped (${h.reason}).`,
+    'Do not redo work that already completed. Tasks that are still running keep running; wait for them instead of creating duplicates.',
+    '',
+    'Last checkpoint from the previous orchestrator (may be slightly stale):',
+    h.checkpoint ? `${h.checkpoint.text}\n(saved ${new Date(h.checkpoint.at).toISOString()})` : '(none)',
+    '',
+    'Current tasks:',
+    tasks,
+    '',
+    'Approvals:',
+    approvals,
+    '',
+    'Save your own progress regularly with orchestrator_checkpoint so a later handover can continue from it.',
+    '',
+    orchestratorBrief(goal, jobId, tools),
   ].join('\n');
 }

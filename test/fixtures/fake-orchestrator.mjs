@@ -3,14 +3,15 @@
 // orchestrating AI towards the Hub: it reads the --mcp-config it was given and calls the Fleet MCP
 // tools with the job-scoped token in that file.
 // Usage (via ClaudeCodeDriver binArgs): node fake-orchestrator.mjs <plan> [--record=<file>] [--hold-ms=N] -- <claude args…>
-//   plans: pipeline | forbidden | hold
+//   plans: pipeline | forbidden | hold | approve | checkpoint-hold | takeover
 import { readFileSync, writeFileSync } from 'node:fs';
 
 const [plan, ...rest] = process.argv.slice(2);
 const opt = (name) => rest.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
 const arg = (name) => { const i = rest.indexOf(name); return i >= 0 ? rest[i + 1] : undefined; };
 const out = (o) => process.stdout.write(JSON.stringify(o) + '\n');
-process.on('SIGINT', () => process.exit(130));
+// Stopped by the agent (cancel/pause): still write the record, so tests can see what was refused.
+process.on('SIGINT', () => { try { record(); } catch { /* not ready yet */ } process.exit(130); });
 
 const prompt = arg('-p') ?? '';
 const resumed = arg('--resume');
@@ -54,6 +55,7 @@ const finish = (text) => {
   process.exit(0);
 };
 
+if (plan === 'crash') { process.stderr.write('fake orchestrator crashed\n'); process.exit(3); }
 if (!fleet || !jobId) {
   record();
   out({ type: 'result', subtype: 'error', is_error: true, result: 'no fleet MCP server or job id', session_id: sid });
@@ -100,6 +102,28 @@ if (plan === 'pipeline') {
   }
   await call('report_publish', { jobId, kind: 'final', title: 'Check result', body: `Owner chose **${choice}**. Outcome: ${outcome}` });
   finish(`choice=${choice}; ${outcome}`);
+} else if (plan === 'checkpoint-hold') {
+  // Start the work, checkpoint, then keep polling the fleet (to show fencing after a handover).
+  const gen = await call('task_create', { jobId, key: 'gen', title: 'generate numbers', kind: 'execution',
+    spec: { prompt: `run python3 -c "import json, time; time.sleep(1.5); json.dump([1, 2, 3, 4], open('nums.json', 'w'))"\n` } });
+  await call('orchestrator_checkpoint', { jobId, state: `gen created (${gen.id}); next: sum the numbers from gen once it completes` });
+  const until = Date.now() + Number(opt('hold-ms') ?? 60000);
+  while (Date.now() < until) { await call('fleet_capabilities'); await new Promise((r) => setTimeout(r, 150)); }
+  finish('held');
+} else if (plan === 'takeover') {
+  const checkpoint = prompt.match(/may be slightly stale\):\n([\s\S]*?)\n\(saved/)?.[1] ?? null;
+  const attempt = prompt.match(/\(attempt (\d+)\)/)?.[1] ?? '?';
+  const tasks = await call('task_list', { jobId });
+  const gen = tasks.find((t) => t.key === 'gen');
+  if (!gen) finish(`took over (attempt ${attempt}) but found no gen task`);
+  await call('task_wait', { taskIds: [gen.id], timeoutMs: 30000 });
+  const sum = tasks.find((t) => t.key === 'sum') ?? await call('task_create', { jobId, key: 'sum', title: 'sum numbers', kind: 'execution', dependsOn: ['gen'],
+    inputs: [{ fromTask: 'gen', paths: ['nums.json'] }], spec: { prompt: `run python3 -c "import json; print('sum =', sum(json.load(open('inputs/gen/nums.json'))))"\n` } });
+  await call('task_wait', { taskIds: [sum.id], timeoutMs: 30000 });
+  const r = await call('task_result', { taskId: sum.id });
+  const out = r.summary?.replace(/^Output:\n/, '') ?? r.error;
+  await call('report_publish', { jobId, kind: 'final', title: 'Done after handover', body: `Attempt ${attempt} continued from: ${checkpoint}. Result: ${out}` });
+  finish(`took over (attempt ${attempt}); checkpoint: ${checkpoint}; ${out}`);
 } else if (plan === 'hold') {
   const until = Date.now() + Number(opt('hold-ms') ?? 60000);
   await call('fleet_capabilities');

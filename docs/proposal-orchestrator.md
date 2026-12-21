@@ -1,6 +1,6 @@
 # 15. Proposal — CLI-based AI Orchestrator, capability-based execution, Mode B out of scope
 
-Date: 2026-12-21. Status: **revision 3 — approved; O0–O5 implemented on `feat/interaction-prototype` (see 15.8, 15.11 and 15.12).**
+Date: 2026-12-21. Status: **revision 3 — approved; O0–O6 implemented on `feat/interaction-prototype` (see 15.8 and 15.11–15.13).**
 Branch: `feat/interaction-prototype` (head `b8277a9`). Nothing is merged to `main`, and nothing will be.
 
 ## 15.00 Owner decisions on revision 2 (approved with changes)
@@ -260,7 +260,7 @@ The original design follows.
 | **O3** | Job tokens (migration) + Fleet MCP for the orchestrator | done |
 | **O4** | Orchestrator bootstrap, validated with a fake orchestrator CLI | done |
 | **O5** | Approvals + reports | done |
-| O6 | Handover + reasoning pause | later |
+| **O6** | Handover + reasoning pause | done |
 | O7 | LIVE PWA task tree | later |
 | G1 | Real Claude orchestration run | **owner approval** |
 
@@ -422,3 +422,15 @@ Each invariant below lists the mechanism that enforces it and the test that prov
 - **The orchestrator brief** tells the CLI to ask instead of guessing on owner decisions, and to publish interim and final reports.
 - **LIVE PWA `#/inbox`.** The nav shows the number of pending questions. Each question has single- or multi-choice inputs plus an optional note; reports are expandable; answered questions are listed as history. Checked in headless Chrome against a live Hub: the answer submitted through the form reached `approval_wait`.
 - **Tables:** `approvals` and `reports`, both additive.
+
+## 15.13 As built: O6 handover and the no-AI rule
+
+- **Checkpoints.** `orchestrator_checkpoint { jobId, state ≤16000 }` stores the orchestrator's plan state on the job, together with `goal`, in the `jobs.checkpoint` and `jobs.checkpoint_at` columns (additive). The brief asks the CLI to checkpoint after each meaningful step.
+- **Handover.** When an orchestrator attempt becomes **lost** (its node is unreachable past the grace period) and handovers remain (`orchestrate { maxHandovers }`, default 2), the Hub:
+  1. builds a handoff brief from the goal, the last checkpoint, every task's status and summary, and the approvals;
+  2. writes the brief into the orchestrator task's spec and clears its node pin, because the pinned node is the one that failed;
+  3. starts the next attempt on another AI-capable node;
+  4. publishes a Hub interim report and audits `orchestrator.handover`.
+- **Fencing replaces I2 for orchestrators only.** A lost orchestrator may still be running on a partitioned node. Its job token is revoked when it becomes lost (it is kept while merely `disconnected`, because the same turn may continue). Its only side-effect channel is the Fleet MCP, so a stale orchestrator can no longer act once the handover starts. When its node returns, the zombie attempt is cancelled. The test checks that the stale CLI gets 401s after the handover.
+- **Not retried:** an orchestrator that fails by itself (the CLI exits with an error) is not retried blindly; the owner decides. Non-orchestrator tasks keep the I2 rule: no automatic retry after `lost`.
+- **No AI node left:** the handover attempt waits ("no AI-capable node"), while execution tasks keep running and complete. It starts automatically when an AI node joins.
