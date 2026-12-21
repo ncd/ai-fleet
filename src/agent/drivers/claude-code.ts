@@ -81,6 +81,7 @@ export class ClaudeCodeDriver implements SessionDriver {
       if (!ev) return;
       if (ev.kind === 'init') {
         nativeSessionId = ev.sessionId;
+        ctx.saveCheckpoint?.({ nativeSessionId });
         // Mode A must run on the owner's subscription login. Any API key source means the CLI
         // would bill an API key instead — stop before the first model call completes.
         if (ctx.mode === 'node_subscription' && ev.apiKeySource && ev.apiKeySource !== 'none' && !apiKeyViolation) {

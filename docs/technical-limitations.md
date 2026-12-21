@@ -20,7 +20,7 @@ possible or reliable, not what is permitted.
 | # | Limitation | Planned fix |
 |---|-----------|-------------|
 | L1 | The provider is simulated; the real Claude Code driver is unit-tested only; there is no Codex driver | Real-CLI spike (needs owner approval: it uses subscription quota) |
-| L2 | Agent outbox and sessions are in memory: a node *process* restart drops unsent events, and the Hub marks that node's sessions `lost` | Persist outbox + native session ids locally |
+| L2 | ~~Agent state in memory~~ **Resolved in V3**: outbox, sessions and checkpoints persist in `stateDir` (SQLite, 0700/0600); restart → `paused (recovery)` → auto-resume from the checkpoint. Recovery must happen within the Hub's lost grace period | — |
 | L3 | Transport is HTTP long-poll with no TLS of its own | Bind to the Tailscale IP (WireGuard encryption) or use `tailscale serve` for HTTPS; WSS later if needed |
 | L4 | Auth: bootstrap user tokens; nodes use bearer tokens (hashed at rest); no Google OIDC; no Ed25519 device keys | Per the v0.1 security design |
 | L5 | SQLite single writer; one Hub process; no HA | Enough for tens of nodes. Postgres + standby only if Mode B must be highly available |

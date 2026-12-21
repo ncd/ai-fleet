@@ -2,6 +2,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { randomBytes } from 'node:crypto';
 import { checkAssignment, type LocalPolicy } from './policy.ts';
+import { AgentStore } from './state.ts';
 import type { DriverContext, DriverOutcome, SessionDriver } from './driver.ts';
 import { handleMcpRequest, ToolError, type McpTool } from '../shared/mcp.ts';
 import { requestToken, readJson, sendJson, sleep } from '../shared/http.ts';
@@ -45,6 +46,8 @@ export interface AgentOptions {
   flushMs?: number;
   /** Start the node-level MCP server on 127.0.0.1 (default true). */
   mcp?: boolean;
+  /** Durable state directory (V3). Without it the agent keeps everything in memory. */
+  stateDir?: string;
 }
 
 interface LocalSession {
@@ -65,7 +68,7 @@ interface LocalSession {
  * sequence-numbered events that survive disconnects and Hub restarts.
  */
 export class NodeAgent {
-  readonly opts: Required<Omit<AgentOptions, 'localAccounts'>> & { localAccounts: Record<string, LocalAccount> };
+  readonly opts: Required<Omit<AgentOptions, 'localAccounts' | 'stateDir'>> & { localAccounts: Record<string, LocalAccount>; stateDir?: string };
   mcpUrl = '';
   private sessions = new Map<string, LocalSession>();
   private outbox: AgentEvent[] = [];
@@ -77,6 +80,8 @@ export class NodeAgent {
   private pollCtrl: AbortController | null = null;
   private mcpServer: http.Server | null = null;
   private redactors: RegExp[];
+  private store: AgentStore | null = null;
+  private crashed = false;
 
   constructor(opts: AgentOptions) {
     this.opts = { pollWaitMs: 20_000, retryMs: 1000, flushMs: 250, mcp: true, localAccounts: {}, ...opts };
@@ -94,22 +99,74 @@ export class NodeAgent {
   }
 
   async start(): Promise<void> {
+    if (this.opts.stateDir) {
+      this.store = new AgentStore(this.opts.stateDir);
+      this.recover();
+    }
     if (this.opts.mcp) await this.startMcp();
     this.running = true;
     this.loops = [this.pollLoop(), this.flushLoop()];
   }
 
-  /** Graceful stop: flush what we can. Running drivers are asked to cancel. */
+  /**
+   * Restart recovery: reload held sessions and unacknowledged events. A session that was running
+   * when the process died is reported as paused(recovery) with its last checkpoint; the Hub resumes
+   * it (with a fresh gateway token in mode B). User pauses stay user pauses.
+   */
+  private recover(): void {
+    const store = this.store!;
+    this.outbox = store.pendingEvents();
+    for (const p of store.loadSessions()) {
+      const s: LocalSession = { ...p, stopRequest: null, localToken: randomBytes(18).toString('base64url') };
+      this.sessions.set(s.id, s);
+      if (s.state === 'running') {
+        s.state = 'paused';
+        s.pauseReason = 'recovery';
+        this.persist(s);
+        this.emit(s, 'state', { state: 'paused', reason: 'recovery', checkpoint: s.checkpoint });
+      }
+    }
+  }
+
+  /**
+   * Graceful stop. With durable state, running sessions pause at their next safe boundary
+   * (reason: recovery) so they resume after the restart; without it they are cancelled.
+   */
   async stop(): Promise<void> {
+    if (this.store) {
+      for (const s of this.sessions.values()) if (s.state === 'running') { s.stopRequest = 'pause'; s.pauseReason = 'recovery'; }
+      for (let i = 0; i < 100 && [...this.sessions.values()].some((s) => s.state === 'running'); i++) await sleep(50);
+    } else {
+      for (const s of this.sessions.values()) if (s.state === 'running') s.stopRequest = 'cancel';
+    }
+    this.running = false;
+    this.pollCtrl?.abort();
+    await Promise.allSettled(this.loops);
+    await this.closeMcp();
+    this.store?.close();
+  }
+
+  /** Test hook: die like `kill -9` — no flush, no final events, state file left as it is. */
+  async crash(): Promise<void> {
+    this.crashed = true;
     this.running = false;
     this.pollCtrl?.abort();
     for (const s of this.sessions.values()) if (s.state === 'running') s.stopRequest = 'cancel';
-    await Promise.allSettled(this.loops);
-    if (this.mcpServer) {
-      const closed = new Promise<void>((r) => this.mcpServer!.close(() => r()));
-      this.mcpServer.closeAllConnections();
-      await closed;
-    }
+    this.store?.close();
+    await this.closeMcp();
+  }
+
+  private async closeMcp(): Promise<void> {
+    if (!this.mcpServer) return;
+    const closed = new Promise<void>((r) => this.mcpServer!.close(() => r()));
+    this.mcpServer.closeAllConnections();
+    await closed;
+    this.mcpServer = null;
+  }
+
+  private persist(s: LocalSession): void {
+    if (this.crashed || !this.store) return;
+    this.store.saveSession({ id: s.id, assignment: s.assignment, state: s.state, seq: s.seq, checkpoint: s.checkpoint, pauseReason: s.pauseReason });
   }
 
   /** Simulates losing the network path to the Hub (Tailscale down, Wi-Fi off…). */
@@ -150,7 +207,7 @@ export class NodeAgent {
       },
       sessions: [...this.sessions.values()]
         .filter((s) => s.state !== 'done')
-        .map((s) => ({ sessionId: s.id, state: s.state as 'running' | 'paused' })),
+        .map((s) => ({ sessionId: s.id, state: s.state as 'running' | 'paused', pauseReason: s.state === 'paused' ? s.pauseReason : undefined })),
     };
     await this.hubFetch('/node/v1/hello', { method: 'POST', body: JSON.stringify(body) });
   }
@@ -168,9 +225,10 @@ export class NodeAgent {
         })) as { commands: NodeCommand[] };
         const ids: number[] = [];
         for (const c of commands) {
-          if (!this.handled.has(c.id)) {
+          if (!this.handled.has(c.id) && !this.store?.isHandled(c.id)) {
             this.handled.add(c.id);
             this.handle(c);
+            this.store?.markHandled(c.id);
           }
           ids.push(c.id);
         }
@@ -195,7 +253,10 @@ export class NodeAgent {
     const batch = this.outbox.slice(0, 200);
     try {
       await this.hubFetch('/node/v1/events', { method: 'POST', body: JSON.stringify({ events: batch }) });
-      this.outbox.splice(0, batch.length); // only drop after the Hub acknowledged them
+      // Only drop after the Hub acknowledged them; a crash before this line replays them and the
+      // Hub deduplicates by (sessionId, seq).
+      this.outbox.splice(0, batch.length);
+      this.store?.deleteEvents(batch);
     } catch {
       this.helloDone = false;
     }
@@ -212,9 +273,11 @@ export class NodeAgent {
         stopRequest: null, pauseReason: 'user', localToken: randomBytes(18).toString('base64url'),
       };
       this.sessions.set(s.id, s);
+      this.persist(s);
       const reason = checkAssignment(this.opts.policy, a, this.activeCount() - 1);
       if (reason) {
         s.state = 'done';
+        this.persist(s);
         this.emit(s, 'state', { state: 'rejected', reason });
         return;
       }
@@ -241,6 +304,7 @@ export class NodeAgent {
       if (s.state === 'running') s.stopRequest = 'cancel';
       else if (s.state === 'paused') {
         s.state = 'done';
+        this.persist(s);
         this.emit(s, 'state', { state: 'cancelled' });
       }
     }
@@ -253,9 +317,11 @@ export class NodeAgent {
   }
 
   private launch(s: LocalSession): void {
+    if (this.crashed) return;
     const driver = this.opts.drivers[s.assignment.spec.agent];
     s.state = 'running';
     s.stopRequest = null;
+    this.persist(s);
     this.emit(s, 'state', { state: 'running' });
     if (!driver) return this.finish(s, { kind: 'failed', error: 'driver_missing' });
     let access: ModelAccess;
@@ -274,6 +340,10 @@ export class NodeAgent {
       progress: (text, data) => this.emit(s, 'progress', { text, ...data }),
       usage: (u) => this.emit(s, 'usage', { ...u }),
       quotaStatus: (q) => this.emit(s, 'quota', { kind: 'status', status: q.status, windows: q.windows, source: q.source }),
+      saveCheckpoint: (cp) => {
+        s.checkpoint = cp;
+        this.persist(s);
+      },
       stopRequested: () => s.stopRequest,
       pauseReason: () => s.pauseReason,
       mcp: this.mcpUrl ? { url: this.mcpUrl, token: s.localToken } : undefined,
@@ -316,6 +386,12 @@ export class NodeAgent {
   }
 
   private finish(s: LocalSession, o: DriverOutcome): void {
+    if (this.crashed) return; // a killed process reports nothing
+    this.finishState(s, o);
+    this.persist(s);
+  }
+
+  private finishState(s: LocalSession, o: DriverOutcome): void {
     switch (o.kind) {
       case 'completed':
         s.state = 'done';
@@ -340,8 +416,12 @@ export class NodeAgent {
     }
   }
 
+  /** Persist first, then queue for sending (persist-before-send). */
   private emit(s: LocalSession, type: AgentEventType, data: Record<string, unknown>): void {
-    this.outbox.push({ sessionId: s.id, seq: ++s.seq, type, data: this.redact(data, s) as Record<string, unknown>, ts: Date.now() });
+    if (this.crashed) return;
+    const e: AgentEvent = { sessionId: s.id, seq: ++s.seq, type, data: this.redact(data, s) as Record<string, unknown>, ts: Date.now() };
+    this.store?.appendEvent(e);
+    this.outbox.push(e);
   }
 
   /** Never ship credentials in events: known tokens plus policy regexes. */

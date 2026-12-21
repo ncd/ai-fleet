@@ -27,7 +27,8 @@ export const isTerminal = (s: SessionState): boolean => TERMINAL_STATES.includes
 
 /** What the user (or orchestrator) wants; the Hub reconciles actual state towards it. */
 export type DesiredState = 'running' | 'paused' | 'cancelled';
-export type PauseReason = 'user' | 'quota';
+/** recovery = the node process restarted mid-run; resumes automatically like quota. */
+export type PauseReason = 'user' | 'quota' | 'recovery';
 
 export interface SessionSpec {
   /** Driver id on the node, e.g. "scripted" or "claude-code". */
@@ -143,7 +144,7 @@ export interface NodeHello {
   name: string;
   capabilities: NodeCapabilities;
   /** Sessions the node still holds; the Hub reconciles against these after reconnects/restarts. */
-  sessions: { sessionId: string; state: 'running' | 'paused' }[];
+  sessions: { sessionId: string; state: 'running' | 'paused'; pauseReason?: PauseReason }[];
 }
 
 export interface NodeCapabilities {

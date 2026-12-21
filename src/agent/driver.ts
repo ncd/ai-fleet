@@ -21,6 +21,8 @@ export interface DriverContext {
   usage(u: UsageReport): void;
   /** Proactive quota status from the CLI (e.g. Claude Code rate_limit_event). */
   quotaStatus?(q: QuotaStatus): void;
+  /** Persist a resumable checkpoint as soon as it changes (durable agents survive a crash). */
+  saveCheckpoint?(cp: unknown): void;
   stopRequested(): 'pause' | 'cancel' | null;
   pauseReason(): PauseReason;
   /** Node-level MCP endpoint scoped to this session (report_progress etc.), for AI CLIs. */

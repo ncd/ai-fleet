@@ -64,7 +64,7 @@ implementation.
 | # | Gap | Why it matters | Suggested fix |
 |---|-----|----------------|---------------|
 | G1 | The real Claude Code driver has not been run end to end; there is no Codex driver | All A/B evidence uses a simulated provider | Spike on one node with a real login (needs owner OK: it consumes subscription quota) |
-| G2 | Agent outbox and session table live in memory | A node *process* restart loses unsent events and marks its sessions `lost` | Persist outbox + native session ids to a local SQLite/JSONL file; resume with `--resume` |
+| G2 | ~~Agent outbox and session table live in memory~~ (resolved in V3) | A node *process* restart loses unsent events and marks its sessions `lost` | Persist outbox + native session ids to a local SQLite/JSONL file; resume with `--resume` |
 | G3 | No scoped orchestrator tokens | An orchestrator would hold full user power over the fleet | Token scopes: allowed nodes/accounts/workspaces, max sessions, expiry |
 | G4 | No approvals yet | Required by the vision (approval inbox) | `approval_request` / `approval_wait` MCP tools; driver-side permission prompts |
 | G5 | Auth is bootstrap tokens; no Google OIDC; node identity is a bearer token | Fine on a tailnet, not beyond it | Keep the v0.1 plan: OIDC for users, Ed25519 challenge for nodes |

@@ -10,6 +10,7 @@
  *               "workspaceRoots": ["/Users/me/Workspace"], "maxConcurrency": 2 },
  *   "localAccounts": { "claude-main": { "provider": "anthropic" } }
  * }
+ * `stateDir` (optional) holds durable agent state; it never contains tokens or credentials.
  * `localAccounts` only names logins that already exist on this machine (e.g. `claude login`);
  * it never contains their credentials. The policy file is local and cannot be changed by the Hub.
  */
@@ -28,6 +29,8 @@ interface AgentConfig {
   enrollCode?: string;
   policy: LocalPolicy;
   localAccounts?: Record<string, LocalAccount>;
+  /** Durable state (outbox, sessions, checkpoints). Default: ~/.local/state/ai-fleet/<name>. */
+  stateDir?: string;
 }
 
 const expand = (p: string) => (p.startsWith('~/') ? path.join(homedir(), p.slice(2)) : p);
@@ -53,6 +56,7 @@ const agent = new NodeAgent({
   name: cfg.name,
   policy: cfg.policy,
   localAccounts: cfg.localAccounts,
+  stateDir: expand(cfg.stateDir ?? `~/.local/state/ai-fleet/${cfg.name}`),
   drivers: { 'claude-code': new ClaudeCodeDriver(), scripted: new ScriptedDriver() },
 });
 await agent.start();

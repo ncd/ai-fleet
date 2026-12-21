@@ -54,6 +54,7 @@ export class ScriptedDriver implements SessionDriver {
       const json = (await res.json()) as { usage?: { input_tokens?: number; output_tokens?: number } };
       ctx.usage({ inputTokens: json.usage?.input_tokens ?? 0, outputTokens: json.usage?.output_tokens ?? 0 });
       step++;
+      ctx.saveCheckpoint?.({ step });
       ctx.progress(`step ${step}/${total} done`, { step, total });
       if (ctx.spec.stepDelayMs) await sleep(ctx.spec.stepDelayMs);
     }

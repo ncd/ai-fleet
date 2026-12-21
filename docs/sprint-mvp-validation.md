@@ -76,7 +76,7 @@ Commit the existing prototype unchanged (docs, `src/`, `test/`, scripts).
   a window with `utilization: null` was read as 0% (would have unblocked an account).
   Also observed: `--resume` keeps the same native session id (fixture `pause-resume`).
 
-### V3 — Durable Native Agent state (task 2) · L
+### V3 — Durable Native Agent state (task 2) · L — **done**
 - `stateDir` (0700) with a local SQLite file (0600): `sessions` (assignment **without** gateway
   token, state, seq, checkpoint incl. native session id, pause reason), `outbox` (deleted only
   after Hub ack), `handled_commands`.
@@ -95,6 +95,13 @@ Commit the existing prototype unchanged (docs, `src/`, `test/`, scripts).
   5. Session state is restored exactly, including user pauses (a user-paused session stays paused).
   6. No credentials or tokens are persisted (gateway tokens, node token, provider credentials);
      verified by scanning the state directory.
+- **Result:** all 6 AC met in both modes, plus a real `SIGKILL` of the agent process; 63/63 tests,
+  4 consecutive runs, typecheck clean. Crash → at most the in-flight step is redone; graceful
+  stop → nothing redone. The node token stays in its own file (`tokenFile`), outside the state dir.
+  V3 exposed two real Hub races in resume handling, both fixed: a replayed (stale) pause event
+  revoked the gateway token just issued for the resume, and a reconnect during a pending resume
+  issued a second resume that revoked the first one's token. Limit: recovery works within the Hub's
+  lost-session grace period; after that the Hub has declared the session lost and cancels it.
 
 ### V4 — Single-node vertical slice (task 4) · L
 Register machine → dispatch task → live progress → send instruction → receive report.

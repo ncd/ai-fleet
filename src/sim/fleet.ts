@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { Hub, type HubOptions } from '../hub/hub.ts';
-import { NodeAgent, type LocalAccount } from '../agent/agent.ts';
+import { NodeAgent, type AgentOptions, type LocalAccount } from '../agent/agent.ts';
 import { ScriptedDriver } from '../agent/drivers/scripted.ts';
 import type { LocalPolicy } from '../agent/policy.ts';
 import { McpClient } from '../shared/mcp.ts';
@@ -24,6 +24,8 @@ export interface NodeSetup {
   loggedIn?: boolean;
   /** mode A: additional personal logins on this node (localRef → provider-side account key). */
   extraLogins?: Record<string, string>;
+  /** V3: give the agent a durable state directory (survives restartAgent). */
+  durable?: boolean;
 }
 
 export interface FleetOptions {
@@ -31,6 +33,8 @@ export interface FleetOptions {
   nodes?: NodeSetup[];
   quota?: Partial<QuotaPolicy>;
   provider?: { windowMs?: number; maxRequests?: number; resetSignal?: ResetSignal };
+  /** Enroll these nodes but don't start their agent (e.g. to run it in a child process). */
+  deferStart?: string[];
 }
 
 export class Fleet {
@@ -47,6 +51,8 @@ export class Fleet {
   providerAccount = 'acct-main';
   apiKey = '';
   agents = new Map<string, NodeAgent>();
+  /** Constructor options per node, so a node can be restarted (or run in another process). */
+  agentOptions = new Map<string, AgentOptions>();
   nodeIds = new Map<string, string>();
   /** Human steps needed to get this fleet working (for the A/B setup-complexity comparison). */
   setupSteps: string[] = [];
@@ -86,7 +92,23 @@ export class Fleet {
     await this.startHub();
   }
 
-  async addNode(n: NodeSetup): Promise<NodeAgent> {
+  stateDir(name: string): string {
+    return path.join(this.dir, `state-${name}`);
+  }
+
+  /** Restart a node's agent with the same token and state directory (crash = like kill -9). */
+  async restartAgent(name: string, { crash = false, downMs = 0 } = {}): Promise<NodeAgent> {
+    const old = this.agents.get(name)!;
+    if (crash) await old.crash();
+    else await old.stop();
+    if (downMs) await sleep(downMs);
+    const agent = new NodeAgent(this.agentOptions.get(name)!);
+    await agent.start();
+    this.agents.set(name, agent);
+    return agent;
+  }
+
+  async addNode(n: NodeSetup, { start = true } = {}): Promise<NodeAgent | null> {
     const { code } = await this.owner.call<{ code: string }>('fleet_enrollment_code_create');
     const { nodeId, token } = await NodeAgent.enroll(this.hubUrl, code, n.name);
     this.setupSteps.push(`${n.name}: install + enroll agent`);
@@ -103,7 +125,7 @@ export class Fleet {
       this.provider.addCredential(credential, providerAccount);
       localAccounts[localRef] = { provider: 'anthropic', baseUrl: this.provider.url, token: credential };
     }
-    const agent = new NodeAgent({
+    const opts: AgentOptions = {
       hubUrl: this.hubUrl,
       token,
       name: n.name,
@@ -116,11 +138,17 @@ export class Fleet {
         maxConcurrency: 2,
         ...n.policy,
       },
+      ...(n.durable ? { stateDir: this.stateDir(n.name) } : {}),
       ...TEST_TIMINGS.agent,
-    });
-    await agent.start();
-    this.agents.set(n.name, agent);
+    };
+    this.agentOptions.set(n.name, opts);
     this.nodeIds.set(n.name, nodeId);
+    let agent: NodeAgent | null = null;
+    if (start) {
+      agent = new NodeAgent(opts);
+      await agent.start();
+      this.agents.set(n.name, agent);
+    }
     if (this.mode === 'node_subscription' && n.loggedIn !== false && this.accountId) {
       await this.owner.call('account_bind_node', { accountId: this.accountId, nodeId, localRef: 'claude-main' });
       this.setupSteps.push(`${n.name}: bind account to node`);
@@ -208,9 +236,9 @@ export class Fleet {
       f.accountId = acc.id;
       f.setupSteps.push('hub: store API key once (encrypted)');
     }
-    for (const n of o.nodes ?? [{ name: 'node-1' }]) await f.addNode(n);
+    for (const n of o.nodes ?? [{ name: 'node-1' }]) await f.addNode(n, { start: !o.deferStart?.includes(n.name) });
     await f.waitFor(async () => {
-      const nodes = await f.owner.call<any[]>('fleet_nodes_list');
+      const nodes = (await f.owner.call<any[]>('fleet_nodes_list')).filter((n) => [...f.agents.keys()].includes(n.name));
       return nodes.length === f.agents.size && nodes.every((n) => n.online && n.capabilities.modes.length > 0);
     }, 'all nodes online');
     return f;

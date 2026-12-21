@@ -61,6 +61,9 @@ interface SessionRow {
   summary: string | null; error: string | null; created_at: number; updated_at: number; disconnected_at: number | null;
 }
 
+/** quota and recovery pauses resume automatically (desired stays running); user pauses never do. */
+const PAUSE_REASONS: string[] = ['user', 'quota', 'recovery'];
+
 /** ToS guardrail: consumer subscriptions are single-person; keep their usage shaped like one person's. */
 export const SUBSCRIPTION_MAX_CONCURRENCY = 3;
 const ACTIVE = `('assigned','running','resuming')`;
@@ -215,7 +218,10 @@ export class Hub {
 
   private hello(node: NodeRow, body: NodeHello): { nodeId: string } {
     const caps = sanitizeCapabilities(body.capabilities);
-    const reported = new Map((Array.isArray(body.sessions) ? body.sessions : []).map((s) => [String(s.sessionId), s.state]));
+    const reported = new Map((Array.isArray(body.sessions) ? body.sessions : []).map((s) => [String(s.sessionId), {
+      state: s.state === 'paused' ? 'paused' as const : 'running' as const,
+      pauseReason: PAUSE_REASONS.includes(s.pauseReason as string) ? (s.pauseReason as string) : 'user',
+    }]));
     const now = Date.now();
     this.store.tx(() => {
       this.store.run('UPDATE nodes SET capabilities = ?, online = 1, last_seen_at = ? WHERE id = ?', JSON.stringify(caps), now, node.id);
@@ -226,9 +232,16 @@ export class Hub {
         const r = reported.get(s.id);
         reported.delete(s.id);
         if (r) {
-          if (s.state === 'disconnected' || s.state === 'resuming') {
-            this.updateSession(s.id, { state: r === 'paused' ? 'paused' : 'running', disconnected_at: null });
-            this.hubEvent(s, 'reconnected', { nodeId: node.id, state: r });
+          // A resume we issued is still waiting to be delivered: let it arrive instead of resetting
+          // to paused and issuing a second resume (which would revoke the first one's token).
+          if (s.state === 'resuming' && this.store.get(
+            `SELECT id FROM commands WHERE node_id = ? AND session_id = ? AND acked = 0 AND json_extract(payload,'$.type') = 'resume'`, node.id, s.id)) continue;
+          // The node is authoritative for what it actually holds (e.g. paused after a restart).
+          if (s.state === 'disconnected' || s.state === 'resuming' || (s.state === 'running' && r.state === 'paused')) {
+            this.updateSession(s.id, r.state === 'paused'
+              ? { state: 'paused', pause_reason: r.pauseReason, disconnected_at: null }
+              : { state: 'running', disconnected_at: null });
+            this.hubEvent(s, 'reconnected', { nodeId: node.id, state: r.state, pauseReason: r.state === 'paused' ? r.pauseReason : undefined });
           }
           continue;
         }
@@ -347,9 +360,16 @@ export class Hub {
         else if (s.desired === 'paused') this.enqueue(s.node_id!, { type: 'pause', sessionId: s.id, reason: 'user' });
         break;
       case 'paused':
+        if (s.state === 'resuming') {
+          // Stale: the node emitted this pause before it received our resume (e.g. the recovery
+          // pause replayed after a restart). Node events arrive in seq order, so a NEW pause always
+          // follows a 'running' event. Keep the fresh gateway token and the resuming state.
+          if (d.checkpoint !== undefined) this.updateSession(s.id, { checkpoint: JSON.stringify(d.checkpoint) });
+          break;
+        }
         this.updateSession(s.id, {
           state: 'paused',
-          pause_reason: d.reason === 'quota' ? 'quota' : 'user',
+          pause_reason: PAUSE_REASONS.includes(String(d.reason)) ? String(d.reason) : 'user',
           checkpoint: d.checkpoint === undefined ? s.checkpoint : JSON.stringify(d.checkpoint),
         });
         this.revokeGatewayTokens(s.id);
