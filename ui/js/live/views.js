@@ -1,5 +1,6 @@
 // LIVE views. Only fields the Hub actually returns are shown — nothing is invented.
 import { esc, icon, rel, statePill, modeBadge } from '../ui.js';
+import { inboxView } from './inbox.js';
 
 const isLive = (s) => ['running', 'assigned', 'resuming'].includes(s.state);
 const nodeName = (state, id) => state.nodes.find((n) => n.id === id)?.name ?? (id ? id.slice(0, 8) : 'unassigned');
@@ -359,6 +360,7 @@ const sessionView = {
   },
 };
 views.push(sessionView);
+views.push(inboxView);
 
 // Node detail gets its lifecycle history.
 const nodeDetail = views.find((v) => String(v.route) === String(/^nodes\/([\w-]+)$/));

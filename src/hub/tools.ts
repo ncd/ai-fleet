@@ -250,5 +250,45 @@ export function buildHubTools(hub: Hub): McpTool<HubCtx>[] {
       inputSchema: obj({ taskId: id, force: { type: 'boolean' } }, ['taskId']),
       handler: (a, ctx) => hub.retryTask(ctx, a),
     },
+    // ── O5: human decisions and reports ──
+    {
+      name: 'approval_request',
+      description: 'Ask the owner a question (they answer in the PWA inbox). Offer up to 10 options ({id, label, description?}); multiSelect allows several; allowText (default true) allows a free-text reply. Then call approval_wait.',
+      inputSchema: obj({
+        jobId: id, taskId: id, question: { type: 'string' }, options: { type: 'array', items: { type: 'object' } },
+        multiSelect: { type: 'boolean' }, allowText: { type: 'boolean' }, expiresInMs: { type: 'integer' },
+      }, ['jobId', 'question']),
+      handler: (a, ctx) => hub.requestApproval(ctx, a),
+    },
+    {
+      name: 'approval_wait',
+      description: 'Long-poll (timeoutMs ≤ 30000) until an approval is answered, cancelled or expired. Returns the answer: { choices: [ids], text }.',
+      inputSchema: obj({ approvalId: id, timeoutMs: { type: 'integer' } }, ['approvalId']),
+      handler: (a, ctx) => hub.waitApproval(ctx, a),
+    },
+    {
+      name: 'approval_list',
+      description: 'Approvals, optionally for one job and/or by status (pending | answered | cancelled | expired).',
+      inputSchema: obj({ jobId: id, status: { type: 'string' } }),
+      handler: (a, ctx) => hub.listApprovals(ctx, a),
+    },
+    {
+      name: 'approval_answer',
+      description: 'Owner only. Answer a pending approval with option ids (choices) and/or free text.',
+      inputSchema: obj({ approvalId: id, choices: { type: 'array', items: { type: 'string' } }, text: { type: 'string' } }, ['approvalId']),
+      handler: (a, ctx) => hub.answerApproval(ctx, a),
+    },
+    {
+      name: 'report_publish',
+      description: 'Publish an interim or final report (markdown, ≤64 KB) for the owner.',
+      inputSchema: obj({ jobId: id, taskId: id, kind: { type: 'string', enum: ['interim', 'final'] }, title: { type: 'string' }, body: { type: 'string' } }, ['jobId', 'title', 'body']),
+      handler: (a, ctx) => hub.publishReport(ctx, a),
+    },
+    {
+      name: 'report_list',
+      description: 'Reports, newest first, for one job (or all jobs for the owner).',
+      inputSchema: obj({ jobId: id, limit: { type: 'integer' } }),
+      handler: (a, ctx) => hub.listReports(ctx, a),
+    },
   ];
 }

@@ -81,6 +81,25 @@ if (plan === 'pipeline') {
     ['fleet_enrollment_code_create', {}], ['job_create', { title: 'x' }], ['job_list', {}]]) await call(name, args);
   await call('task_create', { jobId: 'not-my-job', title: 'x', kind: 'execution', spec: { prompt: 'run python3 -V\n' } });
   finish(`escalation attempts: ${calls.filter((c) => !c.ok).length}/${calls.length} refused`);
+} else if (plan === 'approve') {
+  // Ask the owner which runtime to use, wait for the answer, act on it, report.
+  const ap = await call('approval_request', {
+    jobId, question: 'Which runtime should run the check?', multiSelect: false, allowText: true,
+    options: [{ id: 'python', label: 'Python 3', description: 'runs on any node with python3' }, { id: 'skip', label: 'Skip the check' }],
+  });
+  let answer = ap;
+  while (answer.status === 'pending') answer = await call('approval_wait', { approvalId: ap.id, timeoutMs: 5000 });
+  if (answer.status !== 'answered') finish(`approval ${answer.status}`);
+  const choice = answer.answer.choices[0] ?? 'skip';
+  say(`owner chose ${choice}${answer.answer.text ? ` (${answer.answer.text})` : ''}`);
+  let outcome = 'skipped';
+  if (choice === 'python') {
+    const t = await call('task_create', { jobId, key: 'check', title: 'check', kind: 'execution', requires: { tools: ['python3'] }, spec: { prompt: `run python3 -c "print('check ok')"\n` } });
+    await call('task_wait', { taskIds: [t.id], timeoutMs: 30000 });
+    outcome = (await call('task_result', { taskId: t.id })).summary.replace(/^Output:\n/, '');
+  }
+  await call('report_publish', { jobId, kind: 'final', title: 'Check result', body: `Owner chose **${choice}**. Outcome: ${outcome}` });
+  finish(`choice=${choice}; ${outcome}`);
 } else if (plan === 'hold') {
   const until = Date.now() + Number(opt('hold-ms') ?? 60000);
   await call('fleet_capabilities');

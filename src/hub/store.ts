@@ -87,6 +87,18 @@ CREATE TABLE IF NOT EXISTS tasks (
   UNIQUE (job_id, key));
 CREATE INDEX IF NOT EXISTS tasks_job ON tasks (job_id, status);
 CREATE INDEX IF NOT EXISTS tasks_status ON tasks (tenant_id, status);
+-- O5: human decisions requested by an orchestrator (answered by the owner only) and job reports.
+CREATE TABLE IF NOT EXISTS approvals (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, job_id TEXT NOT NULL, task_id TEXT, requested_by TEXT NOT NULL,
+  question TEXT NOT NULL, options TEXT NOT NULL DEFAULT '[]', multi INTEGER NOT NULL DEFAULT 0, allow_text INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL CHECK (status IN ('pending','answered','cancelled','expired')),
+  answer TEXT, answered_by TEXT, created_at INTEGER NOT NULL, answered_at INTEGER, expires_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS approvals_tenant ON approvals (tenant_id, status);
+CREATE TABLE IF NOT EXISTS reports (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, job_id TEXT NOT NULL, task_id TEXT,
+  kind TEXT NOT NULL CHECK (kind IN ('interim','final')), title TEXT NOT NULL, body TEXT NOT NULL,
+  created_by TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS reports_job ON reports (job_id, created_at);
 `;
 
 export class Store {

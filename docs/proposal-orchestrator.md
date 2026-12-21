@@ -1,6 +1,6 @@
 # 15. Proposal — CLI-based AI Orchestrator, capability-based execution, Mode B out of scope
 
-Date: 2026-12-21. Status: **revision 3 — approved; O0–O4 implemented on `feat/interaction-prototype` (see 15.8 and 15.11).**
+Date: 2026-12-21. Status: **revision 3 — approved; O0–O5 implemented on `feat/interaction-prototype` (see 15.8, 15.11 and 15.12).**
 Branch: `feat/interaction-prototype` (head `b8277a9`). Nothing is merged to `main`, and nothing will be.
 
 ## 15.00 Owner decisions on revision 2 (approved with changes)
@@ -259,7 +259,7 @@ The original design follows.
 | **O2b** | Dependencies, failure propagation, cross-node artifact transfer | done |
 | **O3** | Job tokens (migration) + Fleet MCP for the orchestrator | done |
 | **O4** | Orchestrator bootstrap, validated with a fake orchestrator CLI | done |
-| O5 | Approvals + reports | later |
+| **O5** | Approvals + reports | done |
 | O6 | Handover + reasoning pause | later |
 | O7 | LIVE PWA task tree | later |
 | G1 | Real Claude orchestration run | **owner approval** |
@@ -411,3 +411,14 @@ Each invariant below lists the mechanism that enforces it and the test that prov
   - `forbidden`: escalation attempts, all refused;
   - `hold`: keeps the session running for the token tests.
 - **Open for G1 (real CLI, needs approval).** Confirm which of Claude Code's own local tools (Bash, Edit…) the orchestrator should keep. Today only the MCP tools are pre-approved; the CLI's other tools follow its own permission defaults in `-p` mode.
+
+## 15.12 As built: O5 approvals and reports
+
+- **Approvals.** `approval_request { jobId, question, options[≤10]{id,label,description?}, multiSelect, allowText, taskId?, expiresInMs }` creates a pending approval (at most 20 pending per job). It can be called with a job token or by the owner.
+  - `approval_wait` long-polls the decision. `approval_list` lists approvals; a job token sees only its own job's.
+  - **`approval_answer` is owner-only.** Job tokens cannot see it, and members are refused. The Hub validates choice ids, the single/multi rule, and whether free text is allowed.
+  - Approvals expire (7 d by default) and are cancelled when their job is closed or cancelled. Waiters are woken in both cases.
+- **Reports.** `report_publish { jobId, kind: interim|final, title, body ≤64 KB, taskId? }` (at most 200 per job) and `report_list` (scoped to the job, or the whole tenant for the owner).
+- **The orchestrator brief** tells the CLI to ask instead of guessing on owner decisions, and to publish interim and final reports.
+- **LIVE PWA `#/inbox`.** The nav shows the number of pending questions. Each question has single- or multi-choice inputs plus an optional note; reports are expandable; answered questions are listed as history. Checked in headless Chrome against a live Hub: the answer submitted through the form reached `approval_wait`.
+- **Tables:** `approvals` and `reports`, both additive.

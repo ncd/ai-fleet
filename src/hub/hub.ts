@@ -72,7 +72,7 @@ export interface HubCtx {
 /** O3: the only tools a job-scoped orchestrator token can see or call. */
 export const JOB_TOKEN_TOOLS: readonly string[] = [
   'fleet_capabilities', 'job_get', 'task_create', 'task_get', 'task_list', 'task_wait', 'task_result', 'task_artifact',
-  'task_send', 'task_cancel', 'task_retry',
+  'task_send', 'task_cancel', 'task_retry', 'approval_request', 'approval_wait', 'approval_list', 'report_publish', 'report_list',
 ];
 const JOB_TOKEN_LIMITS = { maxTasks: TASK_LIMITS.tasksPerJob, defaultTtlMs: 12 * 3_600_000, maxTtlMs: 7 * 24 * 3_600_000 };
 
@@ -102,6 +102,11 @@ interface TaskRow {
   spec: string; requires: string; depends_on: string; inputs: string; node_id: string | null; account_id: string | null;
   status: TaskStatus; wait_reason: string | null; current_session_id: string | null; attempts: number; max_attempts: number;
   summary: string | null; error: string | null; created_by: string; created_at: number; updated_at: number; finished_at: number | null;
+}
+interface ApprovalRow {
+  id: string; tenant_id: string; job_id: string; task_id: string | null; requested_by: string; question: string; options: string;
+  multi: number; allow_text: number; status: 'pending' | 'answered' | 'cancelled' | 'expired'; answer: string | null;
+  answered_by: string | null; created_at: number; answered_at: number | null; expires_at: number;
 }
 interface InstructionRow { id: string; session_id: string; text: string; state: string; created_at: number; sent_at: number | null; delivered_at: number | null; acked_at: number | null; reason: string | null }
 
@@ -640,6 +645,7 @@ export class Hub {
       for (const s of this.store.all<SessionRow>(`SELECT * FROM sessions WHERE state = 'disconnected' AND disconnected_at < ?`, now - this.opts.lostAfterMs)) {
         this.markTerminal(s, 'lost', 'node_disconnected');
       }
+      this.closeApprovals(null, 'expired');
       for (const a of this.store.all<AccountRow>(`SELECT * FROM accounts WHERE quota_status = 'exhausted' AND quota_reset_at IS NOT NULL AND quota_reset_at <= ?`, now)) {
         this.store.run(`UPDATE accounts SET quota_status = 'available', quota_reset_at = NULL, quota_source = 'reset_elapsed', quota_updated_at = ? WHERE id = ?`, now, a.id);
         this.store.run('INSERT INTO quota_signals (account_id, kind, reset_at, source, reporter, raw, ts) VALUES (?,?,?,?,?,?,?)',
@@ -1189,6 +1195,7 @@ export class Hub {
       for (const t of this.store.all<TaskRow>('SELECT * FROM tasks WHERE job_id = ? ORDER BY created_at', j.id)) this.cancelTaskRow(t, 'job cancelled');
       this.store.run(`UPDATE jobs SET status = 'cancelled', updated_at = ? WHERE id = ? AND status = 'open'`, Date.now(), j.id);
       this.revokeJobTokens(j.id);
+      this.closeApprovals(j.id, 'cancelled');
     });
     this.audit(ctx.tenantId, `user:${ctx.userId}`, 'job.cancel', j.id, {});
     this.schedule();
@@ -1227,6 +1234,7 @@ export class Hub {
     const j = this.jobFor(ctx, String(args.jobId));
     this.store.run(`UPDATE jobs SET status = 'closed', updated_at = ? WHERE id = ? AND status = 'open'`, Date.now(), j.id);
     this.revokeJobTokens(j.id);
+    this.closeApprovals(j.id, 'cancelled');
     this.audit(ctx.tenantId, actorOf(ctx), 'job.close', j.id, {});
     return this.jobView(this.jobFor(ctx, j.id));
   }
@@ -1736,6 +1744,136 @@ export class Hub {
     };
   }
 
+  // ───────────────────────────── approvals & reports (O5) ─────────────────────────────
+  // The orchestrator asks; only a human owner decides. Reports are what the owner reads.
+
+  requestApproval(ctx: HubCtx, args: { jobId?: string; taskId?: string; question?: string; options?: unknown; multiSelect?: boolean; allowText?: boolean; expiresInMs?: number }) {
+    requireTaskWriter(ctx);
+    const job = this.jobFor(ctx, String(args.jobId));
+    if (job.status !== 'open') throw new ToolError('invalid_state', `job is ${job.status}`);
+    const question = typeof args.question === 'string' ? args.question.trim() : '';
+    if (!question || question.length > 4000) throw new ToolError('invalid_spec', 'question must be 1–4000 characters');
+    const options = validateOptions(args.options);
+    const allowText = args.allowText === undefined ? true : args.allowText === true;
+    if (!options.length && !allowText) throw new ToolError('invalid_spec', 'give options, allow a free-text answer, or both');
+    let taskId: string | null = null;
+    if (args.taskId) taskId = this.taskFor(ctx, String(args.taskId)).id;
+    if (taskId && this.task(taskId)!.job_id !== job.id) throw new ToolError('not_found', 'task not found');
+    const pending = this.store.get<{ c: number }>(`SELECT COUNT(*) AS c FROM approvals WHERE job_id = ? AND status = 'pending'`, job.id)!.c;
+    if (pending >= 20) throw new ToolError('limit_exceeded', 'at most 20 pending approvals per job');
+    const ttl = Math.min(Math.max(Number(args.expiresInMs ?? 7 * 86_400_000) || 0, 60_000), 30 * 86_400_000);
+    const id = randomUUID();
+    const now = Date.now();
+    this.store.run(`INSERT INTO approvals (id, tenant_id, job_id, task_id, requested_by, question, options, multi, allow_text, status, created_at, expires_at)
+      VALUES (?,?,?,?,?,?,?,?,?,'pending',?,?)`, id, ctx.tenantId, job.id, taskId, actorOf(ctx), question, JSON.stringify(options), args.multiSelect === true ? 1 : 0, allowText ? 1 : 0, now, now + ttl);
+    this.audit(ctx.tenantId, actorOf(ctx), 'approval.request', id, { jobId: job.id, options: options.length });
+    return this.approvalView(this.approval(id)!);
+  }
+
+  /** Long-poll until the approval is decided (answered, cancelled or expired). */
+  async waitApproval(ctx: HubCtx, args: { approvalId?: string; timeoutMs?: number }) {
+    const a = this.approvalFor(ctx, String(args.approvalId));
+    const deadline = Date.now() + Math.min(Math.max(Number(args.timeoutMs ?? 0) || 0, 0), 30_000);
+    for (;;) {
+      const cur = this.approval(a.id)!;
+      const left = deadline - Date.now();
+      if (cur.status !== 'pending' || left <= 0) return this.approvalView(cur);
+      await this.waitFor(`approval:${a.id}`, left);
+    }
+  }
+
+  listApprovals(ctx: HubCtx, args: { jobId?: string; status?: string }) {
+    const job = args.jobId ? this.jobFor(ctx, String(args.jobId)) : null;
+    if (ctx.job && !job) throw new ToolError('invalid_spec', 'jobId required');
+    const where = ['tenant_id = ?'];
+    const params: (string | number)[] = [ctx.tenantId];
+    if (job) { where.push('job_id = ?'); params.push(job.id); }
+    if (args.status) { where.push('status = ?'); params.push(String(args.status)); }
+    return this.store.all<ApprovalRow>(`SELECT * FROM approvals WHERE ${where.join(' AND ')} ORDER BY created_at DESC LIMIT 200`, ...params).map((a) => this.approvalView(a));
+  }
+
+  /** Owner only — a job token can never answer its own question. */
+  answerApproval(ctx: HubCtx, args: { approvalId?: string; choices?: unknown; text?: string }) {
+    requireOwner(ctx);
+    const a = this.approvalFor(ctx, String(args.approvalId));
+    if (a.status !== 'pending') throw new ToolError('invalid_state', `approval is ${a.status}`);
+    const options = JSON.parse(a.options) as { id: string }[];
+    const choices = args.choices === undefined ? [] : Array.isArray(args.choices) ? [...new Set(args.choices.map(String))] : null;
+    if (!choices || choices.some((c) => !options.some((o) => o.id === c))) throw new ToolError('invalid_spec', 'choices must be ids of the offered options');
+    if (!a.multi && choices.length > 1) throw new ToolError('invalid_spec', 'choose one option');
+    const text = typeof args.text === 'string' ? args.text.trim() : '';
+    if (text && !a.allow_text) throw new ToolError('invalid_spec', 'this question takes no free-text answer');
+    if (text.length > 4000) throw new ToolError('invalid_spec', 'text too long');
+    if (!choices.length && !text) throw new ToolError('invalid_spec', 'answer with a choice or text');
+    this.store.run(`UPDATE approvals SET status = 'answered', answer = ?, answered_by = ?, answered_at = ? WHERE id = ? AND status = 'pending'`,
+      JSON.stringify({ choices, text: text || null }), ctx.userId, Date.now(), a.id);
+    this.audit(ctx.tenantId, actorOf(ctx), 'approval.answer', a.id, { choices: choices.length, text: !!text });
+    this.bus.emit(`approval:${a.id}`);
+    return this.approvalView(this.approval(a.id)!);
+  }
+
+  publishReport(ctx: HubCtx, args: { jobId?: string; taskId?: string; kind?: string; title?: string; body?: string }) {
+    requireTaskWriter(ctx);
+    const job = this.jobFor(ctx, String(args.jobId));
+    const kind = args.kind === 'final' ? 'final' : args.kind === 'interim' || args.kind === undefined ? 'interim' : null;
+    if (!kind) throw new ToolError('invalid_spec', 'kind must be interim or final');
+    const title = typeof args.title === 'string' ? args.title.trim() : '';
+    const body = typeof args.body === 'string' ? args.body : '';
+    if (!title || title.length > 200) throw new ToolError('invalid_spec', 'title must be 1–200 characters');
+    if (!body || body.length > 64_000) throw new ToolError('invalid_spec', 'body must be 1–64000 characters');
+    let taskId: string | null = null;
+    if (args.taskId) {
+      const t = this.taskFor(ctx, String(args.taskId));
+      if (t.job_id !== job.id) throw new ToolError('not_found', 'task not found');
+      taskId = t.id;
+    }
+    if (this.store.get<{ c: number }>('SELECT COUNT(*) AS c FROM reports WHERE job_id = ?', job.id)!.c >= 200) throw new ToolError('limit_exceeded', 'at most 200 reports per job');
+    const id = randomUUID();
+    this.store.run('INSERT INTO reports (id, tenant_id, job_id, task_id, kind, title, body, created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?)',
+      id, ctx.tenantId, job.id, taskId, kind, title, body, actorOf(ctx), Date.now());
+    this.audit(ctx.tenantId, actorOf(ctx), 'report.publish', id, { jobId: job.id, kind, length: body.length });
+    return { id, jobId: job.id, kind, title };
+  }
+
+  listReports(ctx: HubCtx, args: { jobId?: string; limit?: number }) {
+    const job = args.jobId ? this.jobFor(ctx, String(args.jobId)) : null;
+    if (ctx.job && !job) throw new ToolError('invalid_spec', 'jobId required');
+    const limit = Math.min(Math.max(Number(args.limit ?? 50) || 50, 1), 200);
+    const rows = job
+      ? this.store.all<any>('SELECT * FROM reports WHERE tenant_id = ? AND job_id = ? ORDER BY created_at DESC LIMIT ?', ctx.tenantId, job.id, limit)
+      : this.store.all<any>('SELECT * FROM reports WHERE tenant_id = ? ORDER BY created_at DESC LIMIT ?', ctx.tenantId, limit);
+    return rows.map((r) => ({ id: r.id, jobId: r.job_id, taskId: r.task_id, kind: r.kind, title: r.title, body: r.body, createdBy: r.created_by, createdAt: r.created_at }));
+  }
+
+  private approval(id: string): ApprovalRow | undefined {
+    return this.store.get<ApprovalRow>('SELECT * FROM approvals WHERE id = ?', id);
+  }
+
+  private approvalFor(ctx: HubCtx, id: string): ApprovalRow {
+    const a = this.store.get<ApprovalRow>('SELECT * FROM approvals WHERE id = ? AND tenant_id = ?', id, ctx.tenantId);
+    if (!a || (ctx.job && a.job_id !== ctx.job.id)) throw new ToolError('not_found', 'approval not found');
+    return a;
+  }
+
+  private approvalView(a: ApprovalRow) {
+    return {
+      id: a.id, jobId: a.job_id, taskId: a.task_id, requestedBy: a.requested_by, question: a.question, options: JSON.parse(a.options),
+      multiSelect: a.multi === 1, allowText: a.allow_text === 1, status: a.status, answer: a.answer ? JSON.parse(a.answer) : null,
+      answeredAt: a.answered_at, createdAt: a.created_at, expiresAt: a.expires_at,
+    };
+  }
+
+  /** Pending approvals of a finished job, or past their expiry, are closed (and waiters woken). */
+  private closeApprovals(jobId: string | null, status: 'cancelled' | 'expired'): void {
+    const rows = jobId
+      ? this.store.all<{ id: string }>(`SELECT id FROM approvals WHERE job_id = ? AND status = 'pending'`, jobId)
+      : this.store.all<{ id: string }>(`SELECT id FROM approvals WHERE status = 'pending' AND expires_at < ?`, Date.now());
+    for (const r of rows) {
+      this.store.run(`UPDATE approvals SET status = ? WHERE id = ? AND status = 'pending'`, status, r.id);
+      queueMicrotask(() => this.bus.emit(`approval:${r.id}`));
+    }
+  }
+
   // ───────────────────────────── helpers ─────────────────────────────
 
   private account(id: string): AccountRow {
@@ -2086,5 +2224,19 @@ function validateInputs(raw: unknown, deps: { id: string }[], find: (ref: string
       out.as = x.as;
     }
     return out;
+  });
+}
+
+/** O5: up to 10 options, each { id, label, description? }. */
+function validateOptions(raw: unknown): { id: string; label: string; description?: string }[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw) || raw.length > 10) throw new ToolError('invalid_spec', 'options must list at most 10 choices');
+  const seen = new Set<string>();
+  return raw.map((o: any) => {
+    if (typeof o?.id !== 'string' || !/^[a-z0-9_-]{1,32}$/.test(o.id) || seen.has(o.id)) throw new ToolError('invalid_spec', 'each option needs a unique id ([a-z0-9_-]{1,32})');
+    if (typeof o.label !== 'string' || !o.label.trim() || o.label.length > 200) throw new ToolError('invalid_spec', 'each option needs a label (≤200)');
+    if (o.description !== undefined && (typeof o.description !== 'string' || o.description.length > 500)) throw new ToolError('invalid_spec', 'option description ≤500');
+    seen.add(o.id);
+    return { id: o.id, label: o.label.trim(), ...(o.description ? { description: o.description } : {}) };
   });
 }

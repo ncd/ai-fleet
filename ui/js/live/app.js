@@ -3,9 +3,10 @@
 import { call, token, signIn, AuthError } from './client.js';
 import { esc, icon, rel, statePill, modeBadge } from '../ui.js';
 import { views, newTaskModal, submitNewTask } from './views.js';
+import { inboxCount } from './inbox.js';
 
 const $ = (id) => document.getElementById(id);
-const state = { nodes: [], sessions: [], accounts: [], lastOk: 0, error: null };
+const state = { nodes: [], sessions: [], accounts: [], caps: [], approvals: [], reports: [], lastOk: 0, error: null };
 let current = null;
 const lastHtml = new Map();
 
@@ -21,7 +22,8 @@ function chrome() {
   if (nb && !nb.dataset.live) { nb.dataset.live = 'new-task'; nb.removeAttribute('data-action'); }
   $('demo').hidden = true;
   const sec = location.hash.replace(/^#\/?/, '').split('/')[0];
-  const nav = [['', 'home', 'Dashboard'], ['tasks', 'sessions', 'Tasks'], ['nodes', 'nodes', 'Nodes']];
+  const waiting = inboxCount(state);
+  const nav = [['', 'home', 'Dashboard'], ['tasks', 'sessions', 'Tasks'], ['inbox', 'approvals', waiting ? `Inbox (${waiting})` : 'Inbox'], ['nodes', 'nodes', 'Nodes']];
   set('nav', nav.map(([h, ic, l]) => `<a class="nav-item ${sec === h || (h === 'tasks' && sec === 'sessions') ? 'active' : ''}" href="#/${h}" title="${l}">${icon(ic)}<span class="nav-label">${l}</span></a>`).join(''));
   set('tabbar', nav.map(([h, ic, l]) => `<a class="tab ${sec === h ? 'active' : ''}" href="#/${h}">${icon(ic)}${l}</a>`).join('')
     + `<button class="tab" data-live="signout" style="background:none;border:0">${icon('x')}Sign out</button>`);
@@ -69,8 +71,9 @@ function loginScreen(error = '') {
 // ───────── data + routing ─────────
 async function poll() {
   try {
-    const [nodes, sessions, accounts, caps] = await Promise.all([call('fleet_nodes_list'), call('session_list'), call('accounts_list'), call('fleet_capabilities')]);
-    Object.assign(state, { nodes, sessions, accounts, caps, lastOk: Date.now(), error: null });
+    const [nodes, sessions, accounts, caps, approvals, reports] = await Promise.all([call('fleet_nodes_list'), call('session_list'), call('accounts_list'),
+      call('fleet_capabilities'), call('approval_list', {}), call('report_list', { limit: 20 })]);
+    Object.assign(state, { nodes, sessions, accounts, caps, approvals, reports, lastOk: Date.now(), error: null });
   } catch (err) {
     if (err instanceof AuthError) return loginScreen('Your session ended. Connect again.');
     state.error = err.message;
