@@ -41,7 +41,10 @@ if (path.resolve(profile) === path.join(homedir(), '.claude')) {
 }
 const model = opt('model');
 const port = Number(process.env.FLEET_G1_PORT ?? 7710);
-const dir = path.join(root, '.fleet-g1');
+// Another port = a separate instance (own data dir and Docker node), so runs never clobber each other.
+const suffix = port === 7710 ? '' : `-${port}`;
+const DOCKER_NODE = `g1-docker${suffix}`;
+const dir = path.join(root, `.fleet-g1${suffix}`);
 const evidenceDir = path.join(dir, 'evidence');
 const NODE_ARGS = ['--disable-warning=ExperimentalWarning'];
 const procs: ChildProcess[] = [];
@@ -70,7 +73,7 @@ const GOAL = [
 async function main() {
   if (!dockerAvailable()) throw new Error('Docker is not running');
   if (!docker(['image', 'ls', '-q', IMAGE])) { log('building the node image…'); buildImage(); }
-  removeNode('g1-docker');
+  removeNode(DOCKER_NODE);
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(evidenceDir, { recursive: true, mode: 0o700 });
   mkdirSync(path.join(dir, 'hub'), { recursive: true, mode: 0o700 });
@@ -92,6 +95,19 @@ async function main() {
   // Evidence is written whatever happens (also when a guard stops the run), never with secrets.
   const evidence: Record<string, unknown> = { mode: dry ? 'dry-run' : 'real', model: model ?? 'default', at: new Date().toISOString() };
   let aborted: string | null = null;
+  let written = false;
+  const writeEvidence = async () => {
+    // Partial evidence on a stop: what was checked, and the orchestrator's error if it failed.
+    const jobs = await owner.call<any[]>('job_list', {}).catch(() => []);
+    if (!evidence.jobId && jobs[0]) {
+      const o = jobs[0].orchestratorTaskId ? await owner.call<any>('task_get', { taskId: jobs[0].orchestratorTaskId }).catch(() => null) : null;
+      Object.assign(evidence, { jobId: jobs[0].id, orchestrator: o ? { status: o.status, attempts: o.attempts, error: o.error, summary: o.summary } : null });
+    }
+    const text = JSON.stringify({ ...evidence, checks, ...(aborted ? { aborted } : {}) }, null, 2);
+    if (!text.includes(boot.token) && !text.includes('fjb_')) writeFileSync(path.join(evidenceDir, 'g1.json'), text, { mode: 0o600 });
+    else log('evidence withheld: it would have contained a token');
+    written = true;
+  };
 
   try {
     // ── Mac node: orchestrator only (claude-code driver, no execution commands) ──
@@ -112,13 +128,13 @@ async function main() {
       cwd: root, stdio: ['ignore', 'inherit', 'inherit'], env: { ...process.env, FLEET_ENROLL_CODE: (await owner.call('fleet_enrollment_code_create')).code },
     }));
     // ── Docker node: execution only (python3), no AI, least privilege ──
-    await dockerAsync(dockerRunArgs({ name: 'g1-docker', hubUrl: `http://host.docker.internal:${port}`, enrollCode: (await owner.call('fleet_enrollment_code_create')).code }));
+    await dockerAsync(dockerRunArgs({ name: DOCKER_NODE, hubUrl: `http://host.docker.internal:${port}`, enrollCode: (await owner.call('fleet_enrollment_code_create')).code }));
     const nodes = await waitFor(async () => {
       const l = await owner.call<any[]>('fleet_nodes_list');
       return l.filter((n) => n.online).length >= 2 ? l : null;
     }, 'both nodes online', 90_000);
     const mac = nodes.find((n) => n.name === 'mac-orchestrator')!;
-    const dock = nodes.find((n) => n.name === 'g1-docker')!;
+    const dock = nodes.find((n) => n.name === DOCKER_NODE)!;
     log(`nodes online: ${nodes.map((n) => n.name).join(', ')}`);
 
     // ── The one AI account: the Mac's Claude Max login (metadata only; no credential in the Hub) ──
@@ -178,26 +194,19 @@ async function main() {
     Object.assign(evidence, {
       jobId: job.id,
       orchestrator: { status: done.status, attempts: done.attempts, summary: done.summary, node: 'mac-orchestrator', authTurns: auth.map((e: any) => ({ apiKeySource: e.data.apiKeySource, model: e.data.model, tools: e.data.tools })) },
-      tasks: work.map((t) => ({ key: t.key, kind: t.kind, status: t.status, node: t.session?.nodeId === dock.id ? 'g1-docker' : t.session?.nodeId ?? null, summary: t.summary })),
+      tasks: work.map((t) => ({ key: t.key, kind: t.kind, status: t.status, node: t.session?.nodeId === dock.id ? DOCKER_NODE : t.session?.nodeId ?? null, summary: t.summary })),
       report: final ? { title: final.title, body: final.body } : null, quota: quota ?? null,
     });
     const failed = checks.filter((c) => !c.ok).length;
     log(`${checks.length - failed}/${checks.length} checks passed · evidence: ${path.relative(root, evidenceDir)}/`);
     process.exitCode = failed ? 1 : 0;
-    if (keep) { log(`--keep: running; PWA ${hubUrl}/app/ (token in .fleet-g1/hub/owner.token) · Ctrl+C to stop`); await new Promise(() => {}); }
+    await writeEvidence(); // before --keep waits, so the evidence exists while the PWA stays up
+    if (keep) { log(`--keep: running; PWA ${hubUrl}/app/ (token in ${path.relative(root, dir)}/hub/owner.token) · Ctrl+C to stop`); await new Promise(() => {}); }
   } catch (err) {
     aborted = (err as Error).message;
     throw err;
   } finally {
-    // Partial evidence on a stop: what was checked, and the orchestrator's error if it failed.
-    const jobs = await owner.call<any[]>('job_list', {}).catch(() => []);
-    if (!evidence.jobId && jobs[0]) {
-      const o = jobs[0].orchestratorTaskId ? await owner.call<any>('task_get', { taskId: jobs[0].orchestratorTaskId }).catch(() => null) : null;
-      Object.assign(evidence, { jobId: jobs[0].id, orchestrator: o ? { status: o.status, attempts: o.attempts, error: o.error, summary: o.summary } : null });
-    }
-    const text = JSON.stringify({ ...evidence, checks, ...(aborted ? { aborted } : {}) }, null, 2);
-    if (!text.includes(boot.token) && !text.includes('fjb_')) writeFileSync(path.join(evidenceDir, 'g1.json'), text, { mode: 0o600 });
-    else log('evidence withheld: it would have contained a token');
+    if (!written) await writeEvidence();
     await hub.stop().catch(() => {});
   }
 }
@@ -227,11 +236,11 @@ async function pwaCheck(url: string, token: string, shot: string, reportTitle: s
     await sleep(1500);
     await ev(`const i = document.querySelector('#login [name=token]'); if (i) { i.value = ${JSON.stringify(token)}; document.querySelector('#login').requestSubmit(); } return true;`);
     const want = JSON.stringify(reportTitle ?? '\u0000no report');
-    for (let i = 0; i < 30 && !(await ev(`return document.body.innerText.includes('g1-docker') && document.body.innerText.includes(${want})`)); i++) await sleep(400);
+    for (let i = 0; i < 30 && !(await ev(`return document.body.innerText.includes(${JSON.stringify(DOCKER_NODE)}) && document.body.innerText.includes(${want})`)); i++) await sleep(400);
     const text: string = await ev(`return document.getElementById('content').innerText`);
     writeFileSync(shot, Buffer.from((await send('Page.captureScreenshot', { format: 'png' })).result.data, 'base64'));
     ws.close();
-    const missing = [['mac-orchestrator', text.includes('mac-orchestrator')], ['the Docker node', text.includes('g1-docker')],
+    const missing = [['mac-orchestrator', text.includes('mac-orchestrator')], ['the Docker node', text.includes(DOCKER_NODE)],
       ['the final report', !!reportTitle && text.includes(reportTitle)]].filter(([, ok]) => !ok).map(([what]) => what);
     const ok = !missing.length && !errors.length;
     return { ok, detail: errors.length ? `JS errors: ${errors.join(' | ')}` : missing.length ? `missing: ${missing.join(', ')}` : `screenshot ${path.basename(shot)}` };
@@ -248,7 +257,7 @@ async function cleanup() {
     p.once('exit', () => { clearTimeout(killer); resolve(); });
     p.kill('SIGTERM');
   })));
-  removeNode('g1-docker');
+  removeNode(DOCKER_NODE);
   log('cleanup done (agent stopped, Docker node removed)');
 }
 process.on('SIGINT', () => { cleanup().finally(() => process.exit(130)); });

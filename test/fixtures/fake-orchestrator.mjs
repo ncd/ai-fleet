@@ -73,8 +73,17 @@ const record = () => {
 // Like the real CLI, report the tools the model can use: with `--tools ""` only MCP tools remain.
 // --leak-tools: a CLI that ignored `--tools ""`; --no-tools-field: a CLI that reports no tool list.
 const builtins = arg('--tools') === '' && !rest.includes('--leak-tools') ? [] : ['Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep', 'WebFetch', 'WebSearch'];
+// Like the real CLI (seen in G1): every tool the configured MCP servers offer is listed —
+// `--allowedTools` does not hide any — except bare names given to `--disallowedTools`.
+const disallowed = (() => { const i = rest.indexOf('--disallowedTools'); if (i < 0) return []; const out = []; for (const a of rest.slice(i + 1)) { if (a.startsWith('--')) break; out.push(a); } return out; })();
+const mcpTools = [];
+for (const [server, cfg] of Object.entries(config.mcpServers ?? {})) {
+  const res = await fetch(cfg.url, { method: 'POST', headers: { ...cfg.headers, 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'tools/list' }) }).catch(() => null);
+  const names = res?.ok ? ((await res.json()).result?.tools ?? []).map((t) => `mcp__${server}__${t.name}`) : [];
+  mcpTools.push(...names.filter((n) => !disallowed.includes(n)));
+}
 out({ type: 'system', subtype: 'init', session_id: sid, apiKeySource: 'none', model: 'fake-orchestrator',
-  ...(rest.includes('--no-tools-field') ? {} : { tools: [...builtins, ...allowedTools] }) });
+  ...(rest.includes('--no-tools-field') ? {} : { tools: [...builtins, ...mcpTools] }) });
 // Like a real model turn, the first tool call comes a moment after init.
 await new Promise((r) => setTimeout(r, Number(opt('delay-calls-ms') ?? 0)));
 const say = (text) => out({ type: 'assistant', session_id: sid, message: { role: 'assistant', content: [{ type: 'text', text }] } });

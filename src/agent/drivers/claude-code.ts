@@ -19,6 +19,11 @@ import type { DriverContext, DriverOutcome, SessionDriver, UsageReport } from '.
 export const NODE_MCP_SERVER = 'fleet-node';
 /** The only MCP tool an AI session gets from the node (least privilege). */
 export const NODE_MCP_ALLOWED_TOOLS = [`mcp__${NODE_MCP_SERVER}__session_report_progress`];
+/**
+ * Node MCP tools an orchestrator must not even see (`--allowedTools` only pre-approves; it does
+ * not hide). Found by G1: the real CLI listed node_info, and the fail-closed guard stopped the turn.
+ */
+export const ORCHESTRATOR_HIDDEN_NODE_TOOLS = [`mcp__${NODE_MCP_SERVER}__node_info`];
 /** O4: the Hub's Fleet MCP server, given only to orchestrator sessions (job-scoped token). */
 export const FLEET_MCP_SERVER = 'fleet';
 
@@ -113,7 +118,8 @@ export class ClaudeCodeDriver implements SessionDriver {
       if (ctx.fleet) {
         const settingsFile = path.join(tmp, 'settings.json');
         await writeFile(settingsFile, JSON.stringify(ORCHESTRATOR_SETTINGS), { mode: 0o600 });
-        args.push(...ORCHESTRATOR_LOCKDOWN_ARGS, '--settings', settingsFile);
+        // A bare tool name in --disallowedTools removes it from the model's context (docs).
+        args.push(...ORCHESTRATOR_LOCKDOWN_ARGS, '--settings', settingsFile, '--disallowedTools', ...ORCHESTRATOR_HIDDEN_NODE_TOOLS);
       }
       // Only our servers (not the user's other MCP servers), and only the listed tools.
       // `--allowedTools` takes a variadic list, so it stays last.

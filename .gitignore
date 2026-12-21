@@ -4,3 +4,4 @@ node_modules/
 .fleet/
 .fleet-demo/
 .fleet-g1/
+.fleet-g1-*/

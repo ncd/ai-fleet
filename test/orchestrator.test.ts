@@ -67,6 +67,7 @@ describe('orchestrator bootstrap (O4)', () => {
       assert.equal(r.autoMemoryOff, true);
       assert.deepEqual(r.instructionFiles, [], 'no CLAUDE.md / AGENTS.md loaded');
       assert.ok(!argv.some((a) => /dangerously|bypassPermissions/.test(a)));
+      assert.equal(flag('--disallowedTools'), 'mcp__fleet-node__node_info', 'node_info hidden (G1: --allowedTools does not hide tools)');
       assert.ok(r.allowedTools.every((t: string) => t.startsWith('mcp__fleet__') || t === 'mcp__fleet-node__session_report_progress'), 'only AI Fleet MCP tools are pre-approved');
       assert.equal(r.tokenInArgv, false, 'the token is never on the command line');
       assert.equal(existsSync(r.configPath), false, 'the MCP config file is deleted after the turn');

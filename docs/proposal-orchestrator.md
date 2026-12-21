@@ -520,3 +520,21 @@ Each invariant below lists the mechanism that enforces it and the test that prov
 - **Dry run** (`npm run g1 -- --dry-run`): the same flow with the fake orchestrator CLI instead of `claude`. The fake honours instruction files like the real CLI, unless they are excluded. **Result: 13/13 checks pass** (the original 12 plus check 13). This validates the harness, the Docker dispatch, the report and the PWA path without any quota.
 - **Observed latency (environment, not functional):** occasionally the CLI process takes 6–11 s to read its freshly written MCP config file in the temp directory; normally it takes about 1 s. Microsoft Defender endpoint protection runs on this Mac, which may explain it, but a standalone probe did not reproduce the stall. Results are unaffected; test and G1 timeouts are 20 s or more.
 - **Real run (after approval):** `FLEET_REAL_AI=1 npm run g1 -- --approved [--model <model>]`. The cost is a few orchestrator turns on the Claude Max subscription. By default the CLI uses the profile's model.
+
+## 15.16 G1 attempt 1 (real CLI) — stopped by the fail-closed tool guard; no model call
+
+- **Run:** `FLEET_REAL_AI=1 npm run g1 -- --approved --keep`, with the owner's approval.
+- **What the real CLI did:** it accepted every lockdown flag and setting.
+  - `--tools ""` worked: no built-in tools at all, not even `EndConversation`.
+  - `apiKeySource=none`; the login was a verified Claude Max subscription; the model was the profile default (`claude-opus-5-5`).
+- **What the guard did:** the tool list the CLI reported included **`mcp__fleet-node__node_info`**. The node MCP server offers `node_info` as well as `session_report_progress`, and `--allowedTools` only pre-approves tools; it does not hide them. The runtime guard stopped the turn at `init`.
+  - **Usage 0 tokens:** no model call, so no quota windows were reported.
+  - No task was created, the token was revoked, and the orchestrator was not retried.
+- **Why the dry run missed it:** the fake CLI reported only the allowed tools, but the recorded fixtures from the real CLI already listed `node_info`.
+- **Fix (tightening only):**
+  - orchestrator turns add `--disallowedTools mcp__fleet-node__node_info`; per the docs, a bare tool name removes it from the model's context;
+  - the fake CLI now lists every tool its MCP servers really offer (`tools/list`) minus disallowed names, like the real CLI;
+  - with the fix removed, the dry run reproduces the real failure exactly (`orchestrator_tools_violation: mcp__fleet-node__node_info`, 8/13); with it, 13/13.
+- **Harness fixes:**
+  - with `--keep`, evidence is now written before the script starts waiting;
+  - a non-default `FLEET_G1_PORT` uses its own data directory and Docker node, so a dry run cannot clobber a kept real instance.
