@@ -112,6 +112,16 @@ Register machine → dispatch task → live progress → send instruction → re
   functions; instruction sent mid-turn is applied after the turn, not lost; report contains
   final answer + ≥1 interim progress + usage; tenancy/least-privilege tests extended to the new tools.
 
+### V4b — Private networking with Tailscale (added 2026-12-21) · S
+- Docs: run the Hub bound to its Tailscale IP and behind `tailscale serve` for HTTPS on the
+  tailnet (`https://<machine>.<tailnet>.ts.net`). The PWA needs HTTPS for install, service
+  worker and Web Push; plain `http://100.x.y.z` won't do. Example ACL: users and `tag:node` →
+  `tag:hub:<port>` only; nodes can't reach each other.
+- `fleet-hub doctor`: warn when the Hub listens on a non-loopback, non-tailnet address; show
+  the tailnet URL if `tailscale` is available. No new dependencies; transport stays HTTP
+  long-poll (WSS only if scale requires it).
+- **AC:** doctor flags `0.0.0.0` / a public bind in a unit test; quickstart verified manually on the tailnet.
+
 ### V5 — Spike #2 preparation (task 1, part b) · S — **no execution**
 Harden `scripts/spike-claude.ts`:
 - Hard gate: refuses to run without `--approved` **and** `FLEET_SPIKE_APPROVED=1`; `--dry-run`
