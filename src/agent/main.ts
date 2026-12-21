@@ -11,6 +11,8 @@
  *   "localAccounts": { "claude-main": { "provider": "anthropic" } },
  *   "labels": { "docker": "true" }, "network": "unknown"
  * }
+ * O8a: `policy.git.repos` = [{ "repo": "github.com/<owner>/<name>", "access": "read" | "push-fleet" }] — the
+ * node's own repo allowlist. It names repos only: no URL, path, key or token is accepted anywhere.
  * `stateDir` (optional) holds durable agent state; it never contains tokens or credentials.
  * `localAccounts` only names logins that already exist on this machine (e.g. `claude login`);
  * it never contains their credentials. The policy file is local and cannot be changed by the Hub.

@@ -159,14 +159,14 @@ export function buildHubTools(hub: Hub): McpTool<HubCtx>[] {
       inputSchema: obj({
         goal: { type: 'string' }, title: { type: 'string' }, agent: { type: 'string' }, model: { type: 'string' }, accountId: id, nodeId: id,
         maxTasks: { type: 'integer' }, allowedNodeIds: { type: 'array', items: id }, allowedAccountIds: { type: 'array', items: id },
-        maxHandovers: { type: 'integer' },
+        maxHandovers: { type: 'integer' }, allowedRepos: { type: 'array', items: { type: 'string' } },
       }, ['goal']),
       handler: (a, ctx) => hub.orchestrate(ctx, a),
     },
     {
       name: 'job_create',
-      description: 'Owner only. Create a job: the container and authorization scope for the tasks of one orchestration.',
-      inputSchema: obj({ title: { type: 'string' } }, ['title']),
+      description: 'Owner only. Create a job: the container and authorization scope for the tasks of one orchestration. allowedRepos (github.com/<owner>/<name>) is the owner grant for Git tasks; without it the job has no Git.',
+      inputSchema: obj({ title: { type: 'string' }, allowedRepos: { type: 'array', items: { type: 'string' } } }, ['title']),
       handler: (a, ctx) => hub.createJob(ctx, a),
     },
     {
@@ -200,6 +200,7 @@ export function buildHubTools(hub: Hub): McpTool<HubCtx>[] {
         jobId: id, key: { type: 'string' }, title: { type: 'string' }, kind: { type: 'string', enum: ['execution', 'reasoning'] },
         spec: { type: 'object' }, requires: { type: 'object' }, dependsOn: { type: 'array', items: { type: 'string' } },
         inputs: { type: 'array', items: { type: 'object' } }, nodeId: id, accountId: id, maxAttempts: { type: 'integer' },
+        git: obj({ repo: { type: 'string' }, baseRef: { type: 'string' }, publish: { type: 'string', enum: ['none', 'branch'] } }, ['repo', 'baseRef']),
       }, ['jobId', 'title', 'kind', 'spec']),
       handler: (a, ctx) => hub.createTask(ctx, a),
     },

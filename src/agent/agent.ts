@@ -2,7 +2,7 @@ import http from 'node:http';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { randomBytes } from 'node:crypto';
-import { checkAssignment, type LocalPolicy } from './policy.ts';
+import { checkAssignment, gitRepos, type LocalPolicy } from './policy.ts';
 import { AgentStore } from './state.ts';
 import { defaultToolProbe, localResources, probeTools, type ToolProbe } from './capabilities.ts';
 import { stageInputs } from './inputs.ts';
@@ -112,6 +112,7 @@ export class NodeAgent {
   private lastHubError: string | null = null;
   private logins = new Map<string, LoginInfo>();
   private tools: NodeTool[] = [];
+  private gitVersion: string | null = null;
   private probeTimer: NodeJS.Timeout | null = null;
   /** Random per process start; the Hub records a 'restarted' node event when it changes. */
   private readonly bootId = randomBytes(9).toString('base64url');
@@ -124,6 +125,7 @@ export class NodeAgent {
       localAccounts: opts.localAccounts ?? {}, labels: opts.labels ?? {}, network: opts.network ?? 'unknown', toolProbe: opts.toolProbe ?? defaultToolProbe,
     };
     this.redactors = (opts.policy.redactPatterns ?? []).map((p) => new RegExp(p, 'g'));
+    gitRepos(opts.policy); // O8a: refuse to start with an invalid Git allowlist (fail closed)
   }
 
   static async enroll(hubUrl: string, code: string, name: string): Promise<{ nodeId: string; token: string }> {
@@ -165,6 +167,8 @@ export class NodeAgent {
 
   /** O1: versions of the commands the local policy allows (re-hello when they change). */
   async probeTools(): Promise<void> {
+    // O8a: `git --version` only when this node has Git repos configured (no other Git command).
+    if (gitRepos(this.opts.policy).length) this.gitVersion = await this.opts.toolProbe('git').catch(() => null);
     const next = await probeTools(this.opts.policy.commands ?? [], this.opts.toolProbe);
     if (JSON.stringify(next) !== JSON.stringify(this.tools)) {
       this.tools = next;
@@ -280,6 +284,7 @@ export class NodeAgent {
         tools: this.tools,
         resources: localResources(this.opts.labels),
         permissions: { commands: (this.opts.policy.commands ?? []).map((c) => path.basename(c)), workspaceRoots: this.opts.policy.workspaceRoots.length, network: this.opts.network },
+        ...(gitRepos(this.opts.policy).length ? { git: { version: this.gitVersion, repos: gitRepos(this.opts.policy) } } : {}),
       },
       sessions: [...this.sessions.values()]
         .filter((s) => s.state !== 'done')
@@ -378,6 +383,13 @@ export class NodeAgent {
         s.state = 'done';
         this.persist(s);
         this.emit(s, 'state', { state: 'rejected', reason });
+        return;
+      }
+      if (a.spec.git) {
+        // O8a has contracts only: no clone, fetch, worktree, commit or push on any node (O8b+).
+        s.state = 'done';
+        this.persist(s);
+        this.emit(s, 'state', { state: 'failed', error: 'git_engine_unavailable: Git workspaces arrive in O8b' });
         return;
       }
       this.launch(s);

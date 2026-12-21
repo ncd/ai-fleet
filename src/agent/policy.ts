@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { isSha, isValidFleetBranch, normalizeRepo, type RepoAccess } from '../shared/git.ts';
 import type { ExecutionMode, SessionAssignment } from '../shared/types.ts';
 
 /**
@@ -15,6 +16,8 @@ export interface LocalPolicy {
   commands?: string[];
   /** Extra regexes redacted from every event the node sends. */
   redactPatterns?: string[];
+  /** O8a: repos this node may work on, and how (local decision; the Hub cannot change it). */
+  git?: { repos: { repo: string; access: RepoAccess }[] };
 }
 
 /** Returns a rejection reason, or null when the assignment is allowed. */
@@ -24,7 +27,26 @@ export function checkAssignment(policy: LocalPolicy, a: SessionAssignment, activ
   if (!policy.agents.includes(a.spec.agent)) return 'policy:agent';
   if (!isInsideRoots(a.spec.workspace, policy.workspaceRoots)) return 'policy:workspace';
   if (activeCount >= policy.maxConcurrency) return 'policy:concurrency';
+  if (a.spec.git) {
+    // O8a: the node re-checks every Git assignment against its own allowlist, before anything else.
+    const g = a.spec.git;
+    const repo = normalizeRepo(g.repo);
+    const entry = repo ? (policy.git?.repos ?? []).find((r) => normalizeRepo(r.repo) === repo) : undefined;
+    if (!entry) return 'policy:repo';
+    if (g.publish === 'branch' && entry.access !== 'push-fleet') return 'policy:repo_access';
+    if (!isValidFleetBranch(g.branch)) return 'policy:branch';
+    if (!isSha(g.baseSha)) return 'policy:base_sha';
+  }
   return null;
+}
+
+/** O8a: the node's allowlist as reported to the Hub (canonical ids; invalid entries refused at startup). */
+export function gitRepos(policy: LocalPolicy): { repo: string; access: RepoAccess }[] {
+  return (policy.git?.repos ?? []).map((r) => {
+    const repo = normalizeRepo(r.repo);
+    if (!repo || (r.access !== 'read' && r.access !== 'push-fleet')) throw new Error(`invalid policy.git.repos entry: ${JSON.stringify(r).slice(0, 120)}`);
+    return { repo, access: r.access };
+  });
 }
 
 export function isInsideRoots(workspace: string, roots: string[]): boolean {

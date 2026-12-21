@@ -8,6 +8,8 @@ import { Store } from './store.ts';
 import { assertMasterKey, decryptSecret, encryptSecret } from './secrets.ts';
 import { buildHubTools } from './tools.ts';
 import { handoffBrief, ORCHESTRATOR_KEY, orchestratorBrief } from './orchestrator.ts';
+import { applyGitClaim, sanitizeGitClaim, type GitClaim, type GitState } from './git-guard.ts';
+import { isSha, isValidBaseRef, normalizeRepo, repoScopeGap, taskBranch } from '../shared/git.ts';
 import { requirementText, safeRelPath, satisfies, statusFromSession, TASK_KEY, TASK_LIMITS, validateRequires } from './tasks.ts';
 import { applySignal, isAvailable, parseRateLimit, type QuotaState } from '../shared/quota.ts';
 import { HttpError, readJson, readRaw, requestToken, sendJson } from '../shared/http.ts';
@@ -31,6 +33,7 @@ import {
   INPUT_LIMITS,
   type JobGrant,
   type ResolvedInput,
+  type TaskGitSpec,
   type TaskInput,
   type TaskKind,
   type TaskRequires,
@@ -104,6 +107,14 @@ interface TaskRow {
   status: TaskStatus; wait_reason: string | null; current_session_id: string | null; attempts: number; max_attempts: number;
   summary: string | null; error: string | null; created_by: string; created_at: number; updated_at: number; finished_at: number | null;
 }
+interface GitWorkspaceRow {
+  id: string; tenant_id: string; job_id: string; task_id: string; session_id: string | null; node_id: string | null;
+  repo: string; branch: string; base_ref: string; publish: 'none' | 'branch';
+  base_sha: string | null; head_sha: string | null; remote_head_sha: string | null; diff_base_sha: string | null;
+  state: GitState; verified_at: number | null; last_error: string | null; created_at: number; updated_at: number;
+}
+/** Why a Git task cannot get a session in O8a: nothing resolves base_sha until O8d. */
+export const GIT_BASE_WAIT = 'git: base commit not resolved — GitHub Read Integration (O8d) not configured';
 interface ApprovalRow {
   id: string; tenant_id: string; job_id: string; task_id: string | null; requested_by: string; question: string; options: string;
   multi: number; allow_text: number; status: 'pending' | 'answered' | 'cancelled' | 'expired'; answer: string | null;
@@ -473,6 +484,16 @@ export class Hub {
       return false;
     }
     let data: Record<string, unknown> = e.data && typeof e.data === 'object' ? e.data : {};
+    let gitClaim: GitClaim | null = null;
+    if (e.type === 'git') {
+      const c = sanitizeGitClaim(data);
+      if ('error' in c) {
+        this.audit(node.tenant_id, `node:${node.id}`, 'git.event_rejected', s.id, { reason: c.error });
+        return false;
+      }
+      gitClaim = c;
+      data = { ...c };
+    }
     let artifact: { path: string; size: number; sha256: string; content: string | null } | null = null;
     if (e.type === 'artifact') {
       artifact = sanitizeArtifact(data);
@@ -492,6 +513,7 @@ export class Hub {
       this.store.run('INSERT OR IGNORE INTO artifacts (tenant_id, session_id, path, size, sha256, content, created_at) VALUES (?,?,?,?,?,?,?)',
         s.tenant_id, s.id, artifact.path, artifact.size, artifact.sha256, artifact.content, Date.now());
     }
+    if (gitClaim) this.onGitClaim(node, s, gitClaim);
     if (e.type === 'instruction' && typeof data.messageId === 'string') {
       if (data.state === 'acknowledged') this.store.run(`UPDATE instructions SET state = 'acknowledged', acked_at = ? WHERE id = ? AND session_id = ? AND state IN ('sent','delivered')`, Date.now(), data.messageId, s.id);
       if (data.state === 'rejected') this.store.run(`UPDATE instructions SET state = 'rejected', reason = ? WHERE id = ? AND session_id = ?`, String(data.reason ?? '').slice(0, 300), data.messageId, s.id);
@@ -724,6 +746,7 @@ export class Hub {
       if (!caps.modes.includes(s.mode) || !caps.agents.includes(spec.agent)) return false;
       if (task && !satisfies(caps, requires)) return false;
       if (requires.nodeIds && !requires.nodeIds.includes(n.id)) return false;
+      if (spec.git && !nodeAllowsRepo(caps, spec.git.repo, spec.git.publish)) return false;
       if (s.mode === 'node_subscription' && !local) {
         const b = this.store.get<{ local_ref: string }>('SELECT local_ref FROM account_bindings WHERE account_id = ? AND node_id = ?', a.id, n.id);
         const login = b && caps.localAccounts.find((l) => l.localRef === b.local_ref && l.provider === a.provider);
@@ -916,6 +939,7 @@ export class Hub {
         tools: caps.tools ?? [],
         resources: caps.resources ?? null,
         permissions: caps.permissions ?? null,
+        git: caps.git ?? null,
         ai: accounts.flatMap((a) => {
           const v = this.aiAvailability(n, a, now);
           return v ? [{ accountId: a.id, provider: a.provider, label: a.label, drivers: v.drivers, available: v.reason === null, reason: v.reason,
@@ -1167,14 +1191,17 @@ export class Hub {
   // Tools act on logical tasks; the Hub turns each attempt into a session. Owner only until
   // job-scoped orchestrator tokens arrive (O3).
 
-  createJob(ctx: HubCtx, args: { title?: string }) {
+  createJob(ctx: HubCtx, args: { title?: string; allowedRepos?: unknown }) {
     requireOwner(ctx);
     const title = typeof args.title === 'string' ? args.title.trim() : '';
     if (!title || title.length > 200) throw new ToolError('invalid_spec', 'title must be 1–200 characters');
+    // O8a: the owner's explicit repo grant for this job (absent = no Git tasks in this job).
+    const allowedRepos = validateRepoList(args.allowedRepos);
     const id = randomUUID();
     const now = Date.now();
-    this.store.run(`INSERT INTO jobs (id, tenant_id, title, status, created_by, created_at, updated_at) VALUES (?,?,?,'open',?,?,?)`, id, ctx.tenantId, title, ctx.userId, now, now);
-    this.audit(ctx.tenantId, `user:${ctx.userId}`, 'job.create', id, {});
+    this.store.run(`INSERT INTO jobs (id, tenant_id, title, status, created_by, created_at, updated_at, grant) VALUES (?,?,?,'open',?,?,?,?)`,
+      id, ctx.tenantId, title, ctx.userId, now, now, allowedRepos ? JSON.stringify({ allowedRepos }) : null);
+    this.audit(ctx.tenantId, `user:${ctx.userId}`, 'job.create', id, allowedRepos ? { allowedRepos } : {});
     return this.jobView(this.jobFor(ctx, id));
   }
 
@@ -1210,7 +1237,7 @@ export class Hub {
    */
   orchestrate(ctx: HubCtx, args: {
     goal?: string; title?: string; agent?: string; model?: string; accountId?: string; nodeId?: string;
-    maxTasks?: number; allowedNodeIds?: string[]; allowedAccountIds?: string[]; maxHandovers?: number;
+    maxTasks?: number; allowedNodeIds?: string[]; allowedAccountIds?: string[]; maxHandovers?: number; allowedRepos?: string[];
   }) {
     requireOwner(ctx);
     const maxHandovers = args.maxHandovers === undefined ? 2 : Number(args.maxHandovers);
@@ -1253,7 +1280,7 @@ export class Hub {
 
   createTask(ctx: HubCtx, args: {
     jobId?: string; key?: string; title?: string; kind?: string; spec?: Record<string, unknown>; requires?: unknown;
-    dependsOn?: unknown; inputs?: unknown; nodeId?: string; accountId?: string; maxAttempts?: number;
+    dependsOn?: unknown; inputs?: unknown; nodeId?: string; accountId?: string; maxAttempts?: number; git?: unknown;
   }, internal: { role?: 'orchestrator' } = {}) {
     requireTaskWriter(ctx);
     const job = this.jobFor(ctx, String(args.jobId));
@@ -1283,6 +1310,14 @@ export class Hub {
     if (grant?.allowedAccountIds) requires.accountIds = [...grant.allowedAccountIds];
     const deps = this.resolveDependsOn(job, args.dependsOn);
     const inputs = validateInputs(args.inputs, deps, (ref) => this.taskInJob(job.id, ref));
+    // O8a: Git tasks need the repo in node allowlist ∩ installation ∩ job grant (fail closed).
+    const git = args.git === undefined || args.git === null ? null : validateGitSpec(args.git);
+    if (git) {
+      if (internal.role) throw new ToolError('invalid_spec', 'the orchestrator task cannot have a Git workspace');
+      if (inputs.length) throw new ToolError('invalid_spec', 'Git tasks take code from GitHub, never from Hub artifact inputs (D9)');
+      const gap = this.gitScopeGap(ctx, job, git);
+      if (gap) throw new ToolError('repo_not_allowed', `repo ${git.repo} is not in the ${gap}`);
+    }
     let pin: string | null = null;
     if (args.nodeId !== undefined && args.nodeId !== null && args.nodeId !== '') {
       const n = this.store.get<NodeRow>('SELECT * FROM nodes WHERE id = ? AND tenant_id = ?', String(args.nodeId), ctx.tenantId);
@@ -1311,7 +1346,12 @@ export class Hub {
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'blocked',?,?,?,?)`,
         id, ctx.tenantId, job.id, args.key ?? null, title, kind, JSON.stringify(spec), JSON.stringify(requires), JSON.stringify(deps.map((d) => d.id)), JSON.stringify(inputs),
         pin, accountId, maxAttempts, ctx.userId, now, now);
-      this.audit(ctx.tenantId, actorOf(ctx), 'task.create', id, { jobId: job.id, kind, agent, dependsOn: deps.length });
+      this.audit(ctx.tenantId, actorOf(ctx), 'task.create', id, { jobId: job.id, kind, agent, dependsOn: deps.length, ...(git ? { repo: git.repo } : {}) });
+      if (git) {
+        // The branch is built here, from the job and task ids — never by the caller or the node.
+        this.store.run(`INSERT INTO git_workspaces (id, tenant_id, job_id, task_id, repo, branch, base_ref, publish, state, created_at, updated_at)
+          VALUES (?,?,?,?,?,?,?,?,'pending',?,?)`, randomUUID(), ctx.tenantId, job.id, id, git.repo, taskBranch(job.id, id), git.baseRef, git.publish, now, now);
+      }
       this.evaluateDependencies(this.task(id)!);
     });
     this.schedule();
@@ -1355,7 +1395,7 @@ export class Hub {
       ? this.store.all<any>('SELECT id, path, size, sha256, content IS NOT NULL AS inline FROM artifacts WHERE session_id = ? AND tenant_id = ? ORDER BY id', t.current_session_id, ctx.tenantId)
         .map((a) => ({ id: a.id, path: a.path, size: a.size, sha256: a.sha256, inline: a.inline === 1 }))
       : [];
-    return { id: t.id, key: t.key, status: t.status, summary: t.summary, error: t.error, attempts: t.attempts, sessionId: t.current_session_id, artifacts };
+    return { id: t.id, key: t.key, status: t.status, summary: t.summary, error: t.error, attempts: t.attempts, sessionId: t.current_session_id, artifacts, git: this.gitView(t.id) };
   }
 
   sendTask(ctx: HubCtx, args: { taskId?: string; text?: string }) {
@@ -1407,6 +1447,17 @@ export class Hub {
   private startAttempt(t: TaskRow): void {
     const spec = JSON.parse(t.spec) as SessionSpec;
     const pin = t.node_id;
+    // O8a gate: a Git task gets a session only with a valid Hub-resolved base SHA and its repo
+    // still in every scope. Nothing resolves base_sha before O8d, so Git tasks wait.
+    const ws = this.gitWorkspace(t.id);
+    if (ws) {
+      const gap = !isSha(ws.base_sha) ? GIT_BASE_WAIT : this.gitScopeGapForTask(t, ws);
+      if (gap) {
+        if (t.current_session_id !== null || t.wait_reason !== gap) this.updateTask(t.id, { status: 'queued', current_session_id: null, wait_reason: gap });
+        return;
+      }
+      spec.git = { repo: ws.repo, branch: ws.branch, baseSha: ws.base_sha!, publish: ws.publish };
+    }
     let a: AccountRow | null;
     if (t.kind === 'execution') a = this.account(this.localAccountId(t.tenant_id));
     else a = this.pickAiAccount(t, spec);
@@ -1440,7 +1491,8 @@ export class Hub {
         .filter((a) => a.scope !== 'personal' || a.owner_user_id === t.created_by);
     const nodes = this.store.all<NodeRow>('SELECT * FROM nodes WHERE tenant_id = ? AND online = 1', t.tenant_id)
       .filter((n) => (!t.node_id || n.id === t.node_id) && (!requires.nodeIds || requires.nodeIds.includes(n.id))
-        && parseCaps(n.capabilities).agents.includes(spec.agent) && satisfies(parseCaps(n.capabilities), requires));
+        && parseCaps(n.capabilities).agents.includes(spec.agent) && satisfies(parseCaps(n.capabilities), requires)
+        && (!spec.git || nodeAllowsRepo(parseCaps(n.capabilities), spec.git.repo, spec.git.publish)));
     for (const a of accounts) {
       if (a.provider === 'local' || !this.modes.includes(a.mode)) continue;
       if (requires.accountIds && !requires.accountIds.includes(a.id)) continue;
@@ -1661,6 +1713,67 @@ export class Hub {
     return { jobId: job.id, savedAt: now };
   }
 
+  // ───────────── O8a: Git contracts (no Git operations, no GitHub calls) ─────────────
+
+  private gitWorkspace(taskId: string): GitWorkspaceRow | undefined {
+    return this.store.get<GitWorkspaceRow>('SELECT * FROM git_workspaces WHERE task_id = ?', taskId);
+  }
+
+  /** Repos the tenant's GitHub installation covers. Empty in O8a: no integration is active yet. */
+  private installationRepos(tenantId: string): string[] {
+    const row = this.store.get<{ repos: string }>('SELECT repos FROM github_integration WHERE tenant_id = ?', tenantId);
+    try { return row ? (JSON.parse(row.repos) as unknown[]).map(normalizeRepo).filter((r): r is string => !!r) : []; } catch { return []; }
+  }
+
+  /** Repos some node of the tenant allows (with enough access for the publish mode). */
+  private nodeRepos(tenantId: string, publish: 'none' | 'branch'): string[] {
+    return [...new Set(this.store.all<NodeRow>('SELECT * FROM nodes WHERE tenant_id = ?', tenantId)
+      .flatMap((n) => (parseCaps(n.capabilities).git?.repos ?? []).filter((r) => publish === 'none' || r.access === 'push-fleet').map((r) => r.repo)))];
+  }
+
+  /** D-O8a.1 at creation: job grant (∩ the job token's own grant) ∩ installation ∩ node allowlists. */
+  private gitScopeGap(ctx: HubCtx, job: JobRow, git: TaskGitSpec): string | null {
+    const jobRepos = (JSON.parse(job.grant ?? '{}') as JobGrant).allowedRepos;
+    const scope = ctx.job ? (jobRepos ?? []).filter((r) => (ctx.job!.grant.allowedRepos ?? []).includes(r)) : jobRepos;
+    return repoScopeGap(git.repo, { job: scope, installation: this.installationRepos(job.tenant_id), nodes: this.nodeRepos(job.tenant_id, git.publish) });
+  }
+
+  /** The same scopes re-checked before every attempt (a grant or installation may have changed). */
+  private gitScopeGapForTask(t: TaskRow, ws: GitWorkspaceRow): string | null {
+    const jobRepos = (JSON.parse(this.job(t.job_id).grant ?? '{}') as JobGrant).allowedRepos;
+    const gap = repoScopeGap(ws.repo, { job: jobRepos, installation: this.installationRepos(t.tenant_id), nodes: this.nodeRepos(t.tenant_id, ws.publish) });
+    return gap ? `git: repo ${ws.repo} is no longer in the ${gap}` : null;
+  }
+
+  /**
+   * D-O8a.3 / D15: a node's Git event is a claim. It may move the workspace only along
+   * pending → workspace_ready → local_committed → publish_claimed, from the task's current attempt
+   * on the node that holds it. Verified states are never set from a node event.
+   */
+  private onGitClaim(node: NodeRow, s: SessionRow, claim: GitClaim): void {
+    const refuse = (reason: string) => this.audit(node.tenant_id, `node:${node.id}`, 'git.claim_refused', s.id, { kind: claim.kind, reason });
+    const ws = s.task_id ? this.gitWorkspace(s.task_id) : undefined;
+    if (!ws || ws.tenant_id !== s.tenant_id) return refuse('no_git_workspace');
+    if (this.task(ws.task_id)?.current_session_id !== s.id) return refuse('not_the_current_attempt');
+    if (isTerminal(s.state)) return refuse('attempt_not_live');
+    const r = applyGitClaim(ws, claim);
+    if ('refused' in r) return refuse(r.refused);
+    if (r.state === ws.state && r.headSha === ws.head_sha) return; // informational
+    this.store.run('UPDATE git_workspaces SET state = ?, head_sha = ?, session_id = ?, node_id = ?, updated_at = ? WHERE id = ?',
+      r.state, r.headSha, s.id, node.id, Date.now(), ws.id);
+    queueMicrotask(() => this.bus.emit('task'));
+  }
+
+  private gitView(taskId: string) {
+    const w = this.gitWorkspace(taskId);
+    if (!w) return null;
+    return {
+      repo: w.repo, branch: w.branch, baseRef: w.base_ref, publish: w.publish, state: w.state,
+      baseSha: w.base_sha, headSha: w.head_sha, remoteHeadSha: w.remote_head_sha, diffBaseSha: w.diff_base_sha,
+      verified: ['remote_published', 'reviewed', 'merged'].includes(w.state), verifiedAt: w.verified_at,
+    };
+  }
+
   /** Why a task's queued attempt has no node yet (shown as the task's wait_reason). */
   private explainTaskWait(s: SessionRow, a: AccountRow, spec: SessionSpec): void {
     const t = this.task(s.task_id!)!;
@@ -1709,7 +1822,7 @@ export class Hub {
    * O3: mint a job-scoped orchestrator token (returned once; only its hash is stored). Used when
    * the Hub starts an orchestrator session (O4); never handed to a user interface.
    */
-  issueJobToken(jobId: string, opts: { maxTasks?: number; allowedNodeIds?: string[]; allowedAccountIds?: string[]; ttlMs?: number; sessionId?: string } = {}): string {
+  issueJobToken(jobId: string, opts: { maxTasks?: number; allowedNodeIds?: string[]; allowedAccountIds?: string[]; allowedRepos?: string[]; ttlMs?: number; sessionId?: string } = {}): string {
     const job = this.store.get<JobRow>('SELECT * FROM jobs WHERE id = ?', jobId);
     if (!job || job.status !== 'open') throw new ToolError('invalid_state', 'job tokens are only issued for open jobs');
     const grant: JobGrant = { ...this.validateGrant(job.tenant_id, opts), ...(opts.sessionId ? { sessionId: opts.sessionId } : {}) };
@@ -1721,7 +1834,7 @@ export class Hub {
     return token;
   }
 
-  private validateGrant(tenantId: string, opts: { maxTasks?: unknown; allowedNodeIds?: unknown; allowedAccountIds?: unknown }): JobGrant {
+  private validateGrant(tenantId: string, opts: { maxTasks?: unknown; allowedNodeIds?: unknown; allowedAccountIds?: unknown; allowedRepos?: unknown }): JobGrant {
     const maxTasks = opts.maxTasks === undefined ? 50 : Number(opts.maxTasks);
     if (!Number.isInteger(maxTasks) || maxTasks < 1 || maxTasks > JOB_TOKEN_LIMITS.maxTasks) throw new ToolError('invalid_spec', 'maxTasks out of range');
     const ids = (list: unknown, table: 'nodes' | 'accounts') => {
@@ -1737,6 +1850,8 @@ export class Hub {
     const accounts = ids(opts.allowedAccountIds, 'accounts');
     if (nodes) grant.allowedNodeIds = nodes;
     if (accounts) grant.allowedAccountIds = accounts;
+    const repos = validateRepoList(opts.allowedRepos);
+    if (repos) grant.allowedRepos = repos;
     return grant;
   }
 
@@ -1796,6 +1911,7 @@ export class Hub {
       pinnedNodeId: t.node_id, accountId: t.account_id, attempts: t.attempts, maxAttempts: t.max_attempts,
       session: s ? { id: s.id, state: s.state, nodeId: s.node_id, accountId: s.account_id, pauseReason: s.pause_reason } : null,
       summary: t.summary, error: t.error, createdAt: t.created_at, updatedAt: t.updated_at, finishedAt: t.finished_at,
+      git: this.gitView(t.id),
     };
   }
 
@@ -2103,8 +2219,18 @@ const LABEL_KEY = /^[a-z0-9_.-]{1,32}$/;
 const LABEL_VALUE = /^[A-Za-z0-9_.:-]{1,32}$/;
 
 /** O1 capability registry fields: bounded and typed; free text never passes (no paths, no emails). */
-function sanitizeRegistry(c: Partial<NodeCapabilities> | undefined): Pick<NodeCapabilities, 'tools' | 'resources' | 'permissions'> {
-  const out: Pick<NodeCapabilities, 'tools' | 'resources' | 'permissions'> = {};
+function sanitizeRegistry(c: Partial<NodeCapabilities> | undefined): Pick<NodeCapabilities, 'tools' | 'resources' | 'permissions' | 'git'> {
+  const out: Pick<NodeCapabilities, 'tools' | 'resources' | 'permissions' | 'git'> = {};
+  const g = c?.git;
+  if (g && typeof g === 'object' && Array.isArray(g.repos)) {
+    // O8a: only canonical repo ids and an access level — never a URL, path, key or token.
+    const repos = new Map<string, 'read' | 'push-fleet'>();
+    for (const r of g.repos.slice(0, 50)) {
+      const repo = normalizeRepo(r?.repo);
+      if (repo && (r.access === 'read' || r.access === 'push-fleet')) repos.set(repo, r.access);
+    }
+    out.git = { version: typeof g.version === 'string' && /^[0-9A-Za-z.+-]{1,64}$/.test(g.version) ? g.version : null, repos: [...repos].map(([repo, access]) => ({ repo, access })) };
+  }
   if (Array.isArray(c?.tools)) {
     out.tools = c!.tools.filter((t) => typeof t?.name === 'string' && TOOL_NAME.test(t.name)).slice(0, 50).map((t) => ({
       name: t.name,
@@ -2311,4 +2437,34 @@ function validateOptions(raw: unknown): { id: string; label: string; description
     seen.add(o.id);
     return { id: o.id, label: o.label.trim(), ...(o.description ? { description: o.description } : {}) };
   });
+}
+
+/** O8a: does a node's LOCAL allowlist cover the repo with enough access for the publish mode? */
+function nodeAllowsRepo(caps: NodeCapabilities, repo: string, publish: 'none' | 'branch'): boolean {
+  return (caps.git?.repos ?? []).some((r) => r.repo === repo && (publish === 'none' || r.access === 'push-fleet'));
+}
+
+/** O8a: a list of canonical repo ids (≤ 20), or undefined when absent. */
+function validateRepoList(raw: unknown): string[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw) || raw.length > 20) throw new ToolError('invalid_spec', 'allowedRepos must list at most 20 repos');
+  return [...new Set(raw.map((r) => {
+    const repo = normalizeRepo(r);
+    if (!repo) throw new ToolError('invalid_spec', `bad repo: ${String(r).slice(0, 80)} (expected github.com/<owner>/<name>)`);
+    return repo;
+  }))];
+}
+
+/** O8a: the task's Git request. The branch is not accepted from the caller (the Hub builds it). */
+function validateGitSpec(raw: unknown): TaskGitSpec {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new ToolError('invalid_spec', 'git must be an object');
+  const g = raw as Record<string, unknown>;
+  const unknown = Object.keys(g).filter((k) => !['repo', 'baseRef', 'publish'].includes(k));
+  if (unknown.length) throw new ToolError('invalid_spec', `git.${unknown[0]!.slice(0, 40)} is not accepted (the Hub builds the branch)`);
+  const repo = normalizeRepo(g.repo);
+  if (!repo) throw new ToolError('invalid_spec', 'git.repo must be github.com/<owner>/<name>');
+  if (!isValidBaseRef(g.baseRef)) throw new ToolError('invalid_spec', 'git.baseRef must be a branch name or a full commit SHA');
+  const publish = g.publish === undefined ? 'none' : g.publish;
+  if (publish !== 'none' && publish !== 'branch') throw new ToolError('invalid_spec', 'git.publish must be none or branch');
+  return { repo, baseRef: g.baseRef as string, publish };
 }

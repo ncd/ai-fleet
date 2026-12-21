@@ -99,6 +99,23 @@ CREATE TABLE IF NOT EXISTS reports (
   kind TEXT NOT NULL CHECK (kind IN ('interim','final')), title TEXT NOT NULL, body TEXT NOT NULL,
   created_by TEXT NOT NULL, created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS reports_job ON reports (job_id, created_at);
+-- O8a: one Git workspace record per task. Nodes may only CLAIM workspace_ready, local_committed
+-- and publish_claimed (src/hub/git-guard.ts); verified states are set by the Hub (O8d verifier).
+-- base_sha stays NULL until the Hub resolves it on GitHub (O8d); a Git task never dispatches without it.
+CREATE TABLE IF NOT EXISTS git_workspaces (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, job_id TEXT NOT NULL, task_id TEXT NOT NULL, session_id TEXT, node_id TEXT,
+  repo TEXT NOT NULL, branch TEXT NOT NULL, base_ref TEXT NOT NULL, publish TEXT NOT NULL CHECK (publish IN ('none','branch')),
+  base_sha TEXT, head_sha TEXT, remote_head_sha TEXT, diff_base_sha TEXT,
+  state TEXT NOT NULL CHECK (state IN ('pending','workspace_ready','local_committed','publish_claimed','remote_published',
+                                       'publish_unverified','reviewed','merged','failed','abandoned')),
+  review_approval_id TEXT, reviewed_sha TEXT, pr_number INTEGER, pr_state TEXT, ci_state TEXT, merge_sha TEXT,
+  verified_at INTEGER, last_error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS git_ws_task ON git_workspaces (task_id);
+CREATE INDEX IF NOT EXISTS git_ws_tenant ON git_workspaces (tenant_id, state);
+-- O8a: schema only. No credential or key column, no API writes it; the read-only App arrives in O8d.
+CREATE TABLE IF NOT EXISTS github_integration (
+  tenant_id TEXT PRIMARY KEY, app_id TEXT NOT NULL, installation_id TEXT NOT NULL,
+  repos TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 `;
 
 export class Store {

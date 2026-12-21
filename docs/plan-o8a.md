@@ -1,7 +1,31 @@
 # 16a. O8a — Git contracts, schema and scope checks (implementation plan)
 
-Status: **plan for review. Not implemented.** Based on the approved O8 plan (`c607683`, `docs/plan-o8-git-workspaces.md`) and on O8.0 being done (`eef5ac5`).
+Status: **revision 2 — APPROVED_WITH_CHANGES and implemented** (decisions in §0). Based on the approved O8 plan (`c607683`, `docs/plan-o8-git-workspaces.md`) and on O8.0 being done (`eef5ac5`).
 No GitHub App, PAT or deploy key is created, GitHub is not contacted, G2 is not run, and nothing is pushed or merged.
+
+## 0. Owner decisions (approval with changes)
+
+| # | Decision | Implemented as |
+|---|---|---|
+| O8a-1 | Every Git task needs an explicit `job.allowedRepos`; owner-created jobs too (`job_create.allowedRepos`). Scope = node ∩ installation ∩ job grant; any missing or empty scope fails closed. | `repoScopeGap` (src/shared/git.ts), checked at `task_create` and again before every attempt. Job tokens: job grant ∩ the token's own `allowedRepos`. Supersedes Q3. |
+| O8a-2 | Branch built by the Hub as `fleet/<full-job-uuid>/<task-id>`; neither caller nor node may choose it. | `taskBranch`; `git.branch`/unknown keys refused at `task_create`; the guard refuses claims naming another branch; the node re-validates the shape (`policy:branch`). Supersedes Q2. |
+| O8a-3 | Full transition guard. Nodes may only claim `workspace_ready`, `local_committed`, `publish_claimed`; every verified state is set only by the Hub / later verifier. | `src/hub/git-guard.ts` (§2a). |
+| O8a-4 | `github_integration` is schema only: no credential, no key, no active integration. | Table without any key column; no API writes it (tests insert fixture rows). |
+| O8a-5 | `base_sha` nullable, but no dispatch without a valid SHA. | Dispatch gate in `startAttempt` (`isSha`), wait reason `GIT_BASE_WAIT`. |
+| O8a-6 | Accept SHA-1 and SHA-256. | `isSha`: 40 or 64 lowercase hex. |
+
+## 2a. Transition guard (specification)
+
+Node claims (`type: 'git'` events) are sanitized to a fixed set of fields (kind, repo, branch, base/head/parent SHA, counts, stage, reason); anything else is dropped. Then:
+
+| Kind | Allowed from | Condition | Result |
+|---|---|---|---|
+| `workspace` | `pending` | `baseSha` = the Hub's `base_sha` | `workspace_ready` |
+| `commit` | `workspace_ready`, `local_committed`, `publish_claimed` | `parentSha` = current head (or base); `headSha` ≠ parent | `local_committed`, head = `headSha` |
+| `push` | `local_committed` | `headSha` = current head | `publish_claimed` |
+| `sync`, `completion`, `failed` | any | — | recorded, no transition |
+
+Always refused (audited `git.claim_refused` / `git.event_rejected`): unknown kinds (including any verified-state name), another repo or branch, malformed SHAs, claims from a session that is not the task's current attempt, not live, not on the claiming node, or of another tenant. Replays are refused by the chain (stale parent/head) and by `(session, seq)` deduplication. `remote_published`, `publish_unverified`, `reviewed`, `merged`, `failed`, `abandoned` are never reachable from a node event.
 
 ## 1. Goal and scope
 

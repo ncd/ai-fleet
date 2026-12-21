@@ -51,6 +51,26 @@ export interface SessionSpec {
   inputs?: ResolvedInput[];
   /** Set by the Hub only: this session is the job's orchestrator (gets the Fleet MCP with a job token). */
   role?: 'orchestrator';
+  /** O8a, set by the Hub only: the task's Git workspace (branch built by the Hub, base verified). */
+  git?: SessionGit;
+}
+
+/** O8a: what a task asks for (validated by the Hub; the branch is never caller-chosen). */
+export interface TaskGitSpec {
+  /** Canonical `github.com/<owner>/<name>`. */
+  repo: string;
+  /** Branch name or full commit SHA to start from (resolved to base_sha by the Hub in O8d). */
+  baseRef: string;
+  /** `branch` = publish fleet/<job>/<task> later (O8c); `none` = local only. */
+  publish: 'none' | 'branch';
+}
+
+/** O8a: the Git part of a session assignment — Hub-built, re-validated by the node. */
+export interface SessionGit {
+  repo: string;
+  branch: string;
+  baseSha: string;
+  publish: 'none' | 'branch';
 }
 
 export interface ResolvedInput {
@@ -154,7 +174,7 @@ export type NodeCommandPayload =
 
 export type NodeCommand = NodeCommandPayload & { id: number };
 
-export type AgentEventType = 'state' | 'progress' | 'quota' | 'usage' | 'result' | 'artifact' | 'instruction';
+export type AgentEventType = 'state' | 'progress' | 'quota' | 'usage' | 'result' | 'artifact' | 'instruction' | 'git';
 
 export interface AgentEvent {
   sessionId: string;
@@ -193,6 +213,8 @@ export interface NodeCapabilities {
   tools?: NodeTool[];
   resources?: NodeResources;
   permissions?: NodePermissions;
+  /** O8a: repos this node's LOCAL policy allows, with access level. Never a credential or path. */
+  git?: { version: string | null; repos: { repo: string; access: 'read' | 'push-fleet' }[] };
 }
 
 /**
@@ -225,6 +247,8 @@ export interface JobGrant {
   allowedAccountIds?: string[];
   /** Internal: the orchestrator session a token was issued to (revoked when it stops). */
   sessionId?: string;
+  /** O8a: repos Git tasks in this job may use (canonical ids). Absent or empty = no Git. */
+  allowedRepos?: string[];
 }
 
 /** O2b: files from a completed dependency, staged into this task's workspace before it starts. */
