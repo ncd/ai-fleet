@@ -8,6 +8,7 @@ import type { DriverContext, DriverOutcome, SessionDriver } from './driver.ts';
 import { handleMcpRequest, ToolError, type McpTool } from '../shared/mcp.ts';
 import { requestToken, readJson, sendJson, sleep } from '../shared/http.ts';
 import type {
+  LoginInfo,
   AgentEvent,
   AgentEventType,
   ModelAccess,
@@ -49,6 +50,12 @@ export interface AgentOptions {
   mcp?: boolean;
   /** Durable state directory (V3). Without it the agent keeps everything in memory. */
   stateDir?: string;
+  /**
+   * Checks a CLI subscription login on this node (e.g. `claude auth status`, no quota).
+   * Called for local accounts without an inline token; the non-secret result goes into hello.
+   */
+  loginProbe?: (localRef: string, account: LocalAccount) => Promise<LoginInfo>;
+  loginProbeIntervalMs?: number;
 }
 
 interface LocalSession {
@@ -71,7 +78,7 @@ interface LocalSession {
  * sequence-numbered events that survive disconnects and Hub restarts.
  */
 export class NodeAgent {
-  readonly opts: Required<Omit<AgentOptions, 'localAccounts' | 'stateDir'>> & { localAccounts: Record<string, LocalAccount>; stateDir?: string };
+  readonly opts: Required<Omit<AgentOptions, 'localAccounts' | 'stateDir' | 'loginProbe'>> & { localAccounts: Record<string, LocalAccount>; stateDir?: string; loginProbe?: AgentOptions['loginProbe'] };
   mcpUrl = '';
   private sessions = new Map<string, LocalSession>();
   private outbox: AgentEvent[] = [];
@@ -88,13 +95,15 @@ export class NodeAgent {
   /** Shutting down: accept no new commands (a resume sent now is picked up after the restart). */
   private stopping = false;
   private lastHubError: string | null = null;
+  private logins = new Map<string, LoginInfo>();
+  private probeTimer: NodeJS.Timeout | null = null;
   /** Random per process start; the Hub records a 'restarted' node event when it changes. */
   private readonly bootId = randomBytes(9).toString('base64url');
 
   constructor(opts: AgentOptions) {
     // `?? {}` after the spread: an explicit `localAccounts: undefined` must not erase the default
     // (a mode B node has no local logins and still has to connect).
-    this.opts = { pollWaitMs: 20_000, retryMs: 1000, flushMs: 250, mcp: true, ...opts, localAccounts: opts.localAccounts ?? {} };
+    this.opts = { pollWaitMs: 20_000, retryMs: 1000, flushMs: 250, mcp: true, loginProbeIntervalMs: 10 * 60_000, ...opts, localAccounts: opts.localAccounts ?? {} };
     this.redactors = (opts.policy.redactPatterns ?? []).map((p) => new RegExp(p, 'g'));
   }
 
@@ -114,8 +123,24 @@ export class NodeAgent {
       this.recover();
     }
     if (this.opts.mcp) await this.startMcp();
+    await this.probeLogins();
+    if (this.opts.loginProbe) this.probeTimer = setInterval(() => { void this.probeLogins(); }, this.opts.loginProbeIntervalMs);
     this.running = true;
     this.loops = [this.pollLoop(), this.flushLoop()];
+  }
+
+  /** Re-check CLI logins (local only; no credential leaves the node). Re-hello when something changed. */
+  async probeLogins(): Promise<void> {
+    if (!this.opts.loginProbe) return;
+    let changed = false;
+    for (const [ref, acc] of Object.entries(this.opts.localAccounts)) {
+      if (acc.token) continue; // simulated logins carry an inline token; real CLI logins don't
+      const next = await this.opts.loginProbe(ref, acc).catch((err) => ({ loggedIn: false, authMethod: null, plan: null, eligible: false, checkedAt: Date.now(), error: String(err?.message ?? err) }));
+      const prev = this.logins.get(ref);
+      if (!prev || prev.eligible !== next.eligible || prev.loggedIn !== next.loggedIn || prev.authMethod !== next.authMethod || prev.plan !== next.plan) changed = true;
+      this.logins.set(ref, next);
+    }
+    if (changed) this.helloDone = false;
   }
 
   /**
@@ -154,6 +179,7 @@ export class NodeAgent {
       for (const s of this.sessions.values()) if (s.state === 'running') s.stopRequest = 'cancel';
     }
     this.running = false;
+    if (this.probeTimer) clearInterval(this.probeTimer);
     this.pollCtrl?.abort();
     await Promise.allSettled(this.loops);
     // Tell the Hub we are going away on purpose — best effort and bounded: a hung Hub must not keep
@@ -219,7 +245,7 @@ export class NodeAgent {
       capabilities: {
         agents: Object.keys(this.opts.drivers).filter((a) => this.opts.policy.agents.includes(a)),
         modes: [...this.opts.policy.allowedModes],
-        localAccounts: Object.entries(this.opts.localAccounts).map(([localRef, a]) => ({ localRef, provider: a.provider })),
+        localAccounts: Object.entries(this.opts.localAccounts).map(([localRef, a]) => ({ localRef, provider: a.provider, ...(this.logins.has(localRef) ? { login: this.logins.get(localRef) } : {}) })),
         maxConcurrency: this.opts.policy.maxConcurrency,
       },
       sessions: [...this.sessions.values()]

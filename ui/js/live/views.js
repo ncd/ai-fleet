@@ -19,6 +19,15 @@ function sessionRow(state, s) {
     <div class="right">${statePill(s)}</div></a>`;
 }
 
+/** Login state reported by the node itself (metadata only — the Hub never sees the credential). */
+function loginLine(l) {
+  const lg = l.login;
+  const pill = !lg ? '<span class="pill outline">not checked</span>'
+    : lg.eligible ? `<span class="pill good">${icon('check')}${lg.authMethod === 'none' ? 'no login needed' : `subscription${lg.plan ? ` · ${esc(lg.plan)}` : ''}`}</span>`
+    : `<span class="pill crit">${icon('alert')}${lg.loggedIn ? `not a subscription login (${esc(lg.authMethod ?? '?')})` : 'not logged in'}</span>`;
+  return `<div class="row small"><code>${esc(l.localRef)}</code><span class="muted">${esc(l.provider)}</span>${pill}${lg?.checkedAt ? `<span class="faint tiny">checked ${rel(lg.checkedAt)}</span>` : ''}</div>`;
+}
+
 const empty = (text) => `<div class="empty">${icon('sessions')}<div>${esc(text)}</div></div>`;
 
 export const views = [
@@ -64,7 +73,8 @@ export const views = [
           ${n.online ? '<span class="pill good"><span class="dot pulse" style="width:6px;height:6px"></span>online</span>' : '<span class="pill neutral">offline</span>'}</div>
         <div class="card-body small">
           <div class="row wrap" style="gap:6px">${n.capabilities.agents.map((a) => `<span class="pill outline">${icon('terminal')}${esc(a)}</span>`).join('')}${n.capabilities.modes.map((m) => modeBadge(m)).join('')}</div>
-          <div class="muted mt-s">${n.activeSessions}/${n.capabilities.maxConcurrency} session slots in use · logins: ${esc(n.capabilities.localAccounts.map((l) => `${l.localRef} (${l.provider})`).join(', ') || 'none')}</div>
+          <div class="muted mt-s">${n.activeSessions}/${n.capabilities.maxConcurrency} session slots in use</div>
+          <div class="stack tight mt-s">${n.capabilities.localAccounts.map(loginLine).join('') || '<span class="muted">no local logins</span>'}</div>
         </div></a>`).join('') || `<section class="card">${empty('No nodes enrolled yet.')}</section>`,
     },
   },
@@ -100,12 +110,14 @@ function activityLine(e) {
   if (e.source === 'hub') {
     const map = { created: 'Task created', assigned: 'Placed on a node', instruction_queued: 'Instruction queued', instruction_sent: 'Instruction sent to the node',
       resume_requested: 'Resume requested', reconnected: `Node reconnected (${d.state}${d.pauseReason ? ` · ${d.pauseReason}` : ''})`, disconnected: 'Node disconnected',
-      closed: 'Closed by you', lost: 'Lost (node gone too long)', rejected_by_node: `Rejected by node policy: ${d.reason}` };
+      closed: 'Closed by you', lost: 'Lost (node gone too long)', rejected_by_node: `Rejected by node policy: ${d.reason}`, waiting: `Waiting: ${d.reason}` };
     return map[e.type] ? ['hub', map[e.type]] : null;
   }
   switch (e.type) {
     case 'state': return ['state', `${d.state}${d.reason ? ` · ${d.reason}` : ''}${d.error ? ` · ${d.error}` : ''}`];
-    case 'progress': return d.action === 'output' ? ['output', d.text] : ['step', d.text];
+    case 'progress':
+      if (d.action === 'auth') return ['auth', `turn ${d.resumed ? 'resumed (--resume, same conversation)' : 'started'} · ${d.apiKeySource === 'none' ? 'subscription login (apiKeySource=none)' : `apiKeySource=${d.apiKeySource}`}${d.model ? ` · ${d.model}` : ''}`];
+      return d.action === 'output' ? ['output', d.text] : ['step', d.text];
     case 'artifact': return ['file', `${d.path} · ${d.size} B · sha256 ${String(d.sha256).slice(0, 12)}…`];
     case 'instruction': return ['instruction', `instruction ${d.state}${d.reason ? ` · ${d.reason}` : ''}`];
     case 'result': return null;
@@ -263,7 +275,7 @@ const sessionView = {
       if (tab === 'log') return `<div class="log-line"><span class="ts">${esc(clockOf(e.ts))}</span><span class="k k-system">${e.seq ?? 'hub'}</span><span>${esc(`${e.type} ${JSON.stringify(e.data)}`)}</span></div>`;
       const a = activityLine(e);
       if (!a) return '';
-      const k = { output: 'k-progress', state: 'k-assistant', file: 'k-tool', instruction: 'k-user', hub: 'k-system', step: 'k-tool' }[a[0]];
+      const k = { output: 'k-progress', state: 'k-assistant', file: 'k-tool', instruction: 'k-user', hub: 'k-system', step: 'k-tool', auth: 'k-approval' }[a[0]];
       return `<div class="log-line"><span class="ts">${esc(clockOf(e.ts))}</span><span class="k ${k}">${esc(a[0])}</span><span>${esc(a[1])}</span></div>`;
     };
     const repaint = () => { con.innerHTML = events.map(line).join(''); con.scrollTop = con.scrollHeight; };

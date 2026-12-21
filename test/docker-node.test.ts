@@ -36,7 +36,9 @@ describe('Docker node (R4) — real container', { skip: enabled ? false : 'set F
   it('enrolls through host.docker.internal → loopback Hub and shows online with its real capabilities', async () => {
     const n = await f.waitFor(async () => { const x = await nodeInfo(); return x?.online ? x : null; }, 'docker node online', 60_000);
     assert.deepEqual(n.capabilities.agents, ['script-runner']);
-    assert.deepEqual(n.capabilities.localAccounts, [{ localRef: 'local-runner', provider: 'local' }]);
+    assert.equal(n.capabilities.localAccounts.length, 1);
+    assert.deepEqual({ localRef: n.capabilities.localAccounts[0].localRef, provider: n.capabilities.localAccounts[0].provider }, { localRef: 'local-runner', provider: 'local' });
+    assert.equal(n.capabilities.localAccounts[0].login?.eligible, true, 'no-AI login reference needs no CLI login');
     await f.owner.call('account_bind_node', { accountId: localAccountId, nodeId: n.id, localRef: 'local-runner' });
   });
 

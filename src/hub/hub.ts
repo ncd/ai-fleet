@@ -16,6 +16,7 @@ import {
   type AgentEvent,
   type ExecutionMode,
   type NodeCapabilities,
+  type LoginInfo,
   type NodeCommandPayload,
   type NodeHello,
   type QuotaPolicy,
@@ -589,6 +590,7 @@ export class Hub {
         if (this.accountBlocked(a, now) || !this.accountHasCapacity(a)) continue;
         const spec = JSON.parse(s.spec) as SessionSpec;
         const candidates = this.eligibleNodes(s, a, spec, true);
+        if (candidates.length === 0) this.explainWait(s, a);
         if (candidates.length === 0) {
           if (JSON.parse(s.rejected_by).length > 0 && this.eligibleNodes(s, a, spec, false).length === 0) {
             this.markTerminal(s, 'failed', 'no_eligible_node_after_policy_rejections');
@@ -621,11 +623,29 @@ export class Hub {
       if (!caps.modes.includes(s.mode) || !caps.agents.includes(spec.agent)) return false;
       if (s.mode === 'node_subscription') {
         const b = this.store.get<{ local_ref: string }>('SELECT local_ref FROM account_bindings WHERE account_id = ? AND node_id = ?', a.id, n.id);
-        if (!b || !caps.localAccounts.some((l) => l.localRef === b.local_ref && l.provider === a.provider)) return false;
+        const login = b && caps.localAccounts.find((l) => l.localRef === b.local_ref && l.provider === a.provider);
+        if (!login) return false;
+        // A node that checked its CLI login must have a verified subscription login (never an API key).
+        if (login.login && !login.login.eligible) return false;
       }
       if (!requireLive) return true;
       return n.online === 1 && this.nodeHasCapacity(n);
     });
+  }
+
+  /** Tell the owner (once per reason) why a queued session can't be placed — e.g. no verified login. */
+  private explainWait(s: SessionRow, a: AccountRow): void {
+    if (s.mode !== 'node_subscription') return;
+    const nodes = this.store.all<NodeRow>('SELECT * FROM nodes WHERE tenant_id = ? AND online = 1', s.tenant_id);
+    const unverified = nodes.filter((n) => {
+      const b = this.store.get<{ local_ref: string }>('SELECT local_ref FROM account_bindings WHERE account_id = ? AND node_id = ?', a.id, n.id);
+      const l = b && parseCaps(n.capabilities).localAccounts.find((x) => x.localRef === b.local_ref);
+      return !!(l && l.login && !l.login.eligible);
+    });
+    if (!unverified.length) return;
+    const reason = `no online node with a verified subscription login for ${a.label} (${unverified.map((n) => n.name).join(', ')}: not logged in or not a subscription login)`;
+    const last = this.store.get<{ data: string }>(`SELECT data FROM events WHERE session_id = ? AND type = 'waiting' ORDER BY id DESC LIMIT 1`, s.id);
+    if (!last || JSON.parse(last.data).reason !== reason) this.hubEvent(s, 'waiting', { reason });
   }
 
   private nodeLoad(nodeId: string): number {
@@ -1036,6 +1056,12 @@ export class Hub {
         windows: liveWindows(a, now), windowsReportedAt: a.quota_windows_at, blockedForNewWork: this.accountBlocked(a, now),
       },
       spentUsd: a.spent_usd, activeSessions: active,
+      // Per-node CLI login state for this account (mode A): metadata only, never a credential.
+      logins: a.mode !== 'node_subscription' ? [] : this.store.all<{ node_id: string; local_ref: string }>('SELECT node_id, local_ref FROM account_bindings WHERE account_id = ?', a.id).map((b) => {
+        const n = this.store.get<NodeRow>('SELECT * FROM nodes WHERE id = ?', b.node_id);
+        const l = n ? parseCaps(n.capabilities).localAccounts.find((x) => x.localRef === b.local_ref) : undefined;
+        return { nodeId: b.node_id, nodeName: n?.name ?? null, localRef: b.local_ref, online: n?.online === 1, reported: !!l, login: l?.login ?? null };
+      }),
     };
   }
 
@@ -1081,6 +1107,16 @@ function parseCaps(raw: string): NodeCapabilities {
   }
 }
 
+/** Only the non-secret login fields survive (no email, org or credential can be stored). */
+function sanitizeLogin(l: any): LoginInfo {
+  const str = (v: unknown) => (typeof v === 'string' && v.length <= 32 && /^[\w.-]+$/.test(v) ? v : null);
+  return {
+    loggedIn: l.loggedIn === true, authMethod: str(l.authMethod), plan: str(l.plan), eligible: l.eligible === true,
+    checkedAt: Number.isFinite(Number(l.checkedAt)) ? Number(l.checkedAt) : 0,
+    ...(typeof l.error === 'string' ? { error: l.error.slice(0, 120) } : {}),
+  };
+}
+
 function sanitizeCapabilities(c: Partial<NodeCapabilities> | undefined): NodeCapabilities {
   const strs = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string').slice(0, 50) : []);
   return {
@@ -1088,7 +1124,7 @@ function sanitizeCapabilities(c: Partial<NodeCapabilities> | undefined): NodeCap
     modes: strs(c?.modes).filter((m): m is ExecutionMode => EXECUTION_MODES.includes(m as ExecutionMode)),
     localAccounts: Array.isArray(c?.localAccounts)
       ? c!.localAccounts.filter((l) => typeof l?.localRef === 'string' && typeof l?.provider === 'string').slice(0, 50)
-          .map((l) => ({ localRef: l.localRef, provider: l.provider }))
+          .map((l) => ({ localRef: l.localRef, provider: l.provider, ...(l.login && typeof l.login === 'object' ? { login: sanitizeLogin(l.login) } : {}) }))
       : [],
     maxConcurrency: Math.min(Math.max(toInt(c?.maxConcurrency), 0), 64),
   };

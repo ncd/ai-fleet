@@ -155,9 +155,19 @@ export interface NodeHello {
   bootId?: string;
 }
 
+/** Non-secret result of the node's own login check (`claude auth status`): never email or credential. */
+export interface LoginInfo {
+  loggedIn: boolean;
+  authMethod: string | null;
+  plan: string | null;
+  eligible: boolean;
+  checkedAt: number;
+  error?: string;
+}
+
 export interface NodeCapabilities {
   agents: string[];
   modes: ExecutionMode[];
-  localAccounts: { localRef: string; provider: string }[];
+  localAccounts: { localRef: string; provider: string; login?: LoginInfo }[];
   maxConcurrency: number;
 }

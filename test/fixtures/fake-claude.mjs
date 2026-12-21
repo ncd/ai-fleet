@@ -18,6 +18,15 @@ if (recordEnv) (await import('node:fs')).writeFileSync(recordEnv, JSON.stringify
   hasApiKey: !!process.env.ANTHROPIC_API_KEY,
 }));
 
+// `auth status --json`: mimics the real output INCLUDING personal fields, to prove the agent drops them.
+// --auth-status=<authMethod>:<plan>:<loggedIn>, e.g. claude.ai:max:true or api_key::true
+if (rest.includes('auth') && rest.includes('status')) {
+  const [method = 'claude.ai', plan = 'max', logged = 'true'] = (opt('auth-status') ?? 'claude.ai:max:true').split(':');
+  process.stdout.write(JSON.stringify({ loggedIn: logged === 'true', authMethod: method || null, subscriptionType: plan || null, apiProvider: 'firstParty',
+    email: 'owner-personal@example.com', orgName: 'Personal Org', orgId: 'org_123' }) + '\n');
+  process.exit(0);
+}
+
 process.on('SIGINT', () => process.exit(130));
 
 // --call-api: behave like Claude Code in mode B — one real Messages API call to ANTHROPIC_BASE_URL
