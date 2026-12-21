@@ -7,6 +7,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Store } from './store.ts';
 import { assertMasterKey, decryptSecret, encryptSecret } from './secrets.ts';
 import { buildHubTools } from './tools.ts';
+import { requirementText, satisfies, statusFromSession, TASK_KEY, TASK_LIMITS, validateRequires } from './tasks.ts';
 import { applySignal, isAvailable, parseRateLimit, type QuotaState } from '../shared/quota.ts';
 import { HttpError, readJson, readRaw, requestToken, sendJson } from '../shared/http.ts';
 import { handleMcpRequest, ToolError, type McpTool } from '../shared/mcp.ts';
@@ -26,6 +27,10 @@ import {
   type QuotaWindowStatus,
   type SessionSpec,
   type SessionState,
+  type TaskKind,
+  type TaskRequires,
+  type TaskStatus,
+  TERMINAL_TASK_STATUSES,
 } from '../shared/types.ts';
 
 export interface HubOptions {
@@ -71,6 +76,14 @@ interface SessionRow {
   pause_reason: string | null; spec: string; checkpoint: string | null; rejected_by: string;
   summary: string | null; error: string | null; created_at: number; updated_at: number; disconnected_at: number | null;
   pin_node_id: string | null;
+  task_id: string | null;
+}
+interface JobRow { id: string; tenant_id: string; title: string; status: 'open' | 'closed' | 'cancelled'; created_by: string; created_at: number; updated_at: number }
+interface TaskRow {
+  id: string; tenant_id: string; job_id: string; key: string | null; title: string; kind: TaskKind;
+  spec: string; requires: string; depends_on: string; inputs: string; node_id: string | null; account_id: string | null;
+  status: TaskStatus; wait_reason: string | null; current_session_id: string | null; attempts: number; max_attempts: number;
+  summary: string | null; error: string | null; created_by: string; created_at: number; updated_at: number; finished_at: number | null;
 }
 interface InstructionRow { id: string; session_id: string; text: string; state: string; created_at: number; sent_at: number | null; delivered_at: number | null; acked_at: number | null; reason: string | null }
 
@@ -83,6 +96,9 @@ const ACTIVE = `('assigned','running','resuming')`;
 const EMPTY_CAPS: NodeCapabilities = { agents: [], modes: [], localAccounts: [], maxConcurrency: 0 };
 
 const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
+const isTaskTerminal = (st: TaskStatus) => TERMINAL_TASK_STATUSES.includes(st);
+/** Reason a reasoning task waits when no node can run it with an available AI account. */
+export const NO_AI_NODE = 'no AI-capable node';
 const newToken = (prefix: string) => `${prefix}_${randomBytes(24).toString('base64url')}`;
 
 export class Hub {
@@ -146,6 +162,7 @@ export class Hub {
     const tenantId = randomUUID();
     this.store.run('INSERT INTO tenants (id, name, created_at) VALUES (?,?,?)', tenantId, name, Date.now());
     const { userId, token } = this.addUser(tenantId, ownerEmail, 'owner');
+    this.localAccountId(tenantId);
     return { tenantId, userId, token };
   }
 
@@ -321,6 +338,10 @@ export class Hub {
         const s = this.store.get<SessionRow>('SELECT * FROM sessions WHERE id = ? AND tenant_id = ?', sessionId, node.tenant_id);
         if (s && isTerminal(s.state)) this.enqueue(node.id, { type: 'cancel', sessionId });
       }
+      // I2: lost attempts this node no longer holds are confirmed released (a retry may now run).
+      for (const s of this.store.all<SessionRow>(`SELECT * FROM sessions WHERE node_id = ? AND state = 'lost' AND task_id IS NOT NULL`, node.id)) {
+        if (!reported.has(s.id)) this.markReleased(s, 'node no longer holds it');
+      }
     });
     this.schedule();
     return { nodeId: node.id };
@@ -431,7 +452,10 @@ export class Hub {
       if (data.state === 'acknowledged') this.store.run(`UPDATE instructions SET state = 'acknowledged', acked_at = ? WHERE id = ? AND session_id = ? AND state IN ('sent','delivered')`, Date.now(), data.messageId, s.id);
       if (data.state === 'rejected') this.store.run(`UPDATE instructions SET state = 'rejected', reason = ? WHERE id = ? AND session_id = ?`, String(data.reason ?? '').slice(0, 300), data.messageId, s.id);
     }
+    // I5: the built-in local account has no provider and no AI quota; nodes cannot give it one.
+    const local = (e.type === 'quota' || e.type === 'usage') && this.account(s.account_id).provider === 'local';
     if (e.type === 'state') this.onNodeState(s, data);
+    else if (local) { /* ignored */ }
     else if (e.type === 'quota' && data.kind === 'status') this.onQuotaStatus(s.account_id, sanitizeWindows(data.windows), `node:${node.id}`);
     else if (e.type === 'quota') this.onQuotaSignal(s.account_id, sanitizeSignal(data), `node:${node.id}`);
     else if (e.type === 'usage' && s.mode === 'node_subscription') {
@@ -449,9 +473,12 @@ export class Hub {
         // (A late cancelled/failed is usually our own zombie cancel or revoked token: keep `lost`.)
         this.updateSession(s.id, { state: 'completed', summary: typeof d.summary === 'string' ? d.summary.slice(0, 4000) : null, error: null });
         this.hubEvent(s, 'late_result_accepted', { state: st });
+        this.markReleased(s, 'late result');
       } else if ((st === 'running' || st === 'paused') && s.node_id) {
         // Zombie: the Hub already gave up on it; stop it rather than risk duplicate work.
         this.enqueue(s.node_id, { type: 'cancel', sessionId: s.id });
+      } else if (s.state === 'lost' && (st === 'cancelled' || st === 'failed')) {
+        this.markReleased(s, `node reported ${st}`);
       }
       return;
     }
@@ -587,6 +614,10 @@ export class Hub {
   schedule(): void {
     this.store.tx(() => {
       const now = Date.now();
+      // 0) Reasoning tasks waiting for an AI-capable node: dispatch once one is available.
+      for (const t of this.store.all<TaskRow>(`SELECT * FROM tasks WHERE status = 'queued' AND current_session_id IS NULL ORDER BY created_at`)) {
+        this.startAttempt(t);
+      }
       // 1) Resume paused sessions that want to run (quota pauses resume automatically; user pauses do not).
       for (const s of this.store.all<SessionRow>(`SELECT * FROM sessions WHERE state = 'paused' AND desired = 'running' AND node_id IS NOT NULL ORDER BY updated_at`)) {
         if (!this.modes.includes(s.mode)) continue;
@@ -610,6 +641,7 @@ export class Hub {
         const spec = JSON.parse(s.spec) as SessionSpec;
         const candidates = this.eligibleNodes(s, a, spec, true);
         if (candidates.length === 0) this.explainWait(s, a);
+        if (candidates.length === 0 && s.task_id) this.explainTaskWait(s, a, spec);
         if (candidates.length === 0) {
           if (JSON.parse(s.rejected_by).length > 0 && this.eligibleNodes(s, a, spec, false).length === 0) {
             this.markTerminal(s, 'failed', 'no_eligible_node_after_policy_rejections');
@@ -635,12 +667,18 @@ export class Hub {
 
   private eligibleNodes(s: SessionRow, a: AccountRow, spec: SessionSpec, requireLive: boolean): NodeRow[] {
     const rejected = new Set<string>(JSON.parse(s.rejected_by));
+    const task = s.task_id ? this.task(s.task_id) : null;
+    const requires: TaskRequires = task ? JSON.parse(task.requires) : {};
+    const local = a.provider === 'local';
+    // I5: the local account runs execution drivers only, and never a reasoning task.
+    if (local && (!isExecutionDriver(spec.agent) || task?.kind === 'reasoning')) return [];
     return this.store.all<NodeRow>('SELECT * FROM nodes WHERE tenant_id = ?', s.tenant_id).filter((n) => {
       if (rejected.has(n.id)) return false;
       if (s.pin_node_id && n.id !== s.pin_node_id) return false;
       const caps = parseCaps(n.capabilities);
       if (!caps.modes.includes(s.mode) || !caps.agents.includes(spec.agent)) return false;
-      if (s.mode === 'node_subscription') {
+      if (task && !satisfies(caps, requires)) return false;
+      if (s.mode === 'node_subscription' && !local) {
         const b = this.store.get<{ local_ref: string }>('SELECT local_ref FROM account_bindings WHERE account_id = ? AND node_id = ?', a.id, n.id);
         const login = b && caps.localAccounts.find((l) => l.localRef === b.local_ref && l.provider === a.provider);
         if (!login) return false;
@@ -873,6 +911,7 @@ export class Hub {
     if (!EXECUTION_MODES.includes(mode)) throw new ToolError('invalid_mode');
     if (!this.modes.includes(mode)) throw new ToolError('extension_disabled', 'hub_api (Hub-owned API credentials) is a disabled extension; set FLEET_EXT_HUB_API=1 to enable it.');
     if (!args.provider || !/^[a-z0-9_-]+$/.test(args.provider)) throw new ToolError('invalid_provider');
+    if (args.provider === 'local') throw new ToolError('reserved_provider', 'Every tenant has a built-in local (no AI) account; it cannot be registered.');
     if (!args.label) throw new ToolError('invalid_label');
     const policy = normalizePolicy(mode, args.policy);
     const id = randomUUID();
@@ -925,6 +964,11 @@ export class Hub {
       throw new ToolError('account_scope_violation', 'Personal subscription accounts can only be used by their owner.');
     }
     const spec = validateSpec(args.spec);
+    if (a.provider === 'local') {
+      // I5: the local account runs real processes on the owner's nodes: owner only, no AI driver.
+      requireOwner(ctx);
+      if (!isExecutionDriver(spec.agent)) throw new ToolError('invalid_spec', `the local account runs execution drivers only, not ${spec.agent}`);
+    }
     let pin: string | null = null;
     if (args.nodeId !== undefined && args.nodeId !== null && args.nodeId !== '') {
       const n = this.store.get<NodeRow>('SELECT * FROM nodes WHERE id = ? AND tenant_id = ?', String(args.nodeId), ctx.tenantId);
@@ -1071,6 +1115,323 @@ export class Hub {
     return this.sessionView(this.session(s.id));
   }
 
+  // ───────────────────────────── jobs & tasks (O2) ─────────────────────────────
+  // Tools act on logical tasks; the Hub turns each attempt into a session. Owner only until
+  // job-scoped orchestrator tokens arrive (O3).
+
+  createJob(ctx: HubCtx, args: { title?: string }) {
+    requireOwner(ctx);
+    const title = typeof args.title === 'string' ? args.title.trim() : '';
+    if (!title || title.length > 200) throw new ToolError('invalid_spec', 'title must be 1–200 characters');
+    const id = randomUUID();
+    const now = Date.now();
+    this.store.run(`INSERT INTO jobs (id, tenant_id, title, status, created_by, created_at, updated_at) VALUES (?,?,?,'open',?,?,?)`, id, ctx.tenantId, title, ctx.userId, now, now);
+    this.audit(ctx.tenantId, `user:${ctx.userId}`, 'job.create', id, {});
+    return this.jobView(this.jobFor(ctx, id));
+  }
+
+  getJob(ctx: HubCtx, args: { jobId?: string }) {
+    return this.jobView(this.jobFor(ctx, String(args.jobId)));
+  }
+
+  listJobs(ctx: HubCtx, args: { status?: string }) {
+    const rows = args.status
+      ? this.store.all<JobRow>('SELECT * FROM jobs WHERE tenant_id = ? AND status = ? ORDER BY created_at', ctx.tenantId, String(args.status))
+      : this.store.all<JobRow>('SELECT * FROM jobs WHERE tenant_id = ? ORDER BY created_at', ctx.tenantId);
+    return rows.map((j) => this.jobView(j));
+  }
+
+  cancelJob(ctx: HubCtx, args: { jobId?: string }) {
+    requireOwner(ctx);
+    const j = this.jobFor(ctx, String(args.jobId));
+    this.store.tx(() => {
+      for (const t of this.store.all<TaskRow>('SELECT * FROM tasks WHERE job_id = ? ORDER BY created_at', j.id)) this.cancelTaskRow(t, 'job cancelled');
+      this.store.run(`UPDATE jobs SET status = 'cancelled', updated_at = ? WHERE id = ? AND status = 'open'`, Date.now(), j.id);
+    });
+    this.audit(ctx.tenantId, `user:${ctx.userId}`, 'job.cancel', j.id, {});
+    this.schedule();
+    return this.jobView(this.jobFor(ctx, j.id));
+  }
+
+  createTask(ctx: HubCtx, args: {
+    jobId?: string; key?: string; title?: string; kind?: string; spec?: Record<string, unknown>; requires?: unknown;
+    dependsOn?: unknown; inputs?: unknown; nodeId?: string; accountId?: string; maxAttempts?: number;
+  }) {
+    requireOwner(ctx);
+    const job = this.jobFor(ctx, String(args.jobId));
+    if (job.status !== 'open') throw new ToolError('invalid_state', `job is ${job.status}`);
+    const kind = args.kind as TaskKind;
+    if (kind !== 'execution' && kind !== 'reasoning') throw new ToolError('invalid_spec', 'kind must be execution or reasoning');
+    const title = typeof args.title === 'string' ? args.title.trim() : '';
+    if (!title || title.length > 200) throw new ToolError('invalid_spec', 'title must be 1–200 characters');
+    if (args.key !== undefined && (typeof args.key !== 'string' || !TASK_KEY.test(args.key))) throw new ToolError('invalid_spec', 'key must match [A-Za-z0-9][A-Za-z0-9_-]{0,63}');
+    if (args.key && this.store.get('SELECT id FROM tasks WHERE job_id = ? AND key = ?', job.id, args.key)) throw new ToolError('invalid_spec', `key ${args.key} already used in this job`);
+    const count = this.store.get<{ c: number }>('SELECT COUNT(*) AS c FROM tasks WHERE job_id = ?', job.id)!.c;
+    if (count >= TASK_LIMITS.tasksPerJob) throw new ToolError('limit_exceeded', `at most ${TASK_LIMITS.tasksPerJob} tasks per job`);
+    const id = randomUUID();
+    const rawSpec = args.spec && typeof args.spec === 'object' ? args.spec : {};
+    const agent = typeof rawSpec.agent === 'string' && rawSpec.agent ? rawSpec.agent : kind === 'execution' ? 'script-runner' : 'claude-code';
+    // I5: execution tasks use execution drivers only; reasoning tasks never do.
+    if (kind === 'execution' && !isExecutionDriver(agent)) throw new ToolError('invalid_spec', `execution tasks run execution drivers only, not ${agent}`);
+    if (kind === 'reasoning' && isExecutionDriver(agent)) throw new ToolError('invalid_spec', `reasoning tasks need an AI driver, not ${agent}`);
+    const spec = validateSpec({ ...rawSpec, agent, workspace: typeof rawSpec.workspace === 'string' ? rawSpec.workspace : `jobs/${job.id}/${args.key ?? id}` } as Partial<SessionSpec>);
+    const requires = validateRequires(args.requires);
+    if ((Array.isArray(args.dependsOn) && args.dependsOn.length) || (Array.isArray(args.inputs) && args.inputs.length)) {
+      throw new ToolError('invalid_spec', 'dependsOn and inputs are not supported yet');
+    }
+    let pin: string | null = null;
+    if (args.nodeId !== undefined && args.nodeId !== null && args.nodeId !== '') {
+      const n = this.store.get<NodeRow>('SELECT * FROM nodes WHERE id = ? AND tenant_id = ?', String(args.nodeId), ctx.tenantId);
+      if (!n) throw new ToolError('not_found', 'node not found');
+      pin = n.id;
+    }
+    let accountId: string | null = null;
+    if (args.accountId !== undefined && args.accountId !== null && args.accountId !== '') {
+      const a = this.accountFor(ctx, String(args.accountId));
+      if (kind === 'execution') {
+        if (a.provider !== 'local') throw new ToolError('invalid_spec', 'execution tasks always run on the built-in local account');
+      } else {
+        if (a.provider === 'local') throw new ToolError('invalid_spec', 'reasoning tasks can never run on the local (no AI) account');
+        if (!this.modes.includes(a.mode)) throw new ToolError('extension_disabled', `${a.mode} is a disabled extension`);
+        if (a.scope === 'personal' && a.owner_user_id !== ctx.userId) throw new ToolError('account_scope_violation', 'Personal subscription accounts can only be used by their owner.');
+        accountId = a.id;
+      }
+    }
+    const maxAttempts = args.maxAttempts === undefined ? 1 : Number(args.maxAttempts);
+    if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > TASK_LIMITS.maxAttempts) throw new ToolError('invalid_spec', `maxAttempts must be 1–${TASK_LIMITS.maxAttempts}`);
+    const now = Date.now();
+    this.store.tx(() => {
+      this.store.run(`INSERT INTO tasks (id, tenant_id, job_id, key, title, kind, spec, requires, depends_on, inputs, node_id, account_id, status, max_attempts, created_by, created_at, updated_at)
+        VALUES (?,?,?,?,?,?,?,?,'[]','[]',?,?,'queued',?,?,?,?)`,
+        id, ctx.tenantId, job.id, args.key ?? null, title, kind, JSON.stringify(spec), JSON.stringify(requires), pin, accountId, maxAttempts, ctx.userId, now, now);
+      this.audit(ctx.tenantId, `user:${ctx.userId}`, 'task.create', id, { jobId: job.id, kind, agent });
+      this.startAttempt(this.task(id)!);
+    });
+    this.schedule();
+    return this.taskView(this.task(id)!);
+  }
+
+  getTask(ctx: HubCtx, args: { taskId?: string }) {
+    return this.taskView(this.taskFor(ctx, String(args.taskId)));
+  }
+
+  listTasks(ctx: HubCtx, args: { jobId?: string; status?: string }) {
+    const job = this.jobFor(ctx, String(args.jobId));
+    const rows = args.status
+      ? this.store.all<TaskRow>('SELECT * FROM tasks WHERE job_id = ? AND tenant_id = ? AND status = ? ORDER BY created_at', job.id, ctx.tenantId, String(args.status))
+      : this.store.all<TaskRow>('SELECT * FROM tasks WHERE job_id = ? AND tenant_id = ? ORDER BY created_at', job.id, ctx.tenantId);
+    return rows.map((t) => this.taskView(t));
+  }
+
+  /** Long-poll until any/all of the tasks are terminal (or the timeout passes). */
+  async waitTasks(ctx: HubCtx, args: { taskIds?: unknown; mode?: string; timeoutMs?: number }) {
+    const ids = Array.isArray(args.taskIds) ? [...new Set(args.taskIds.map(String))] : [];
+    if (!ids.length || ids.length > 100) throw new ToolError('invalid_spec', 'taskIds must list 1–100 tasks');
+    for (const id of ids) this.taskFor(ctx, id);
+    const mode = args.mode === 'any' ? 'any' : 'all';
+    const deadline = Date.now() + Math.min(Math.max(Number(args.timeoutMs ?? 0) || 0, 0), 30_000);
+    for (;;) {
+      const rows = ids.map((id) => this.task(id)!);
+      const done = rows.filter((t) => isTaskTerminal(t.status));
+      const satisfied = mode === 'any' ? done.length > 0 : done.length === rows.length;
+      const left = deadline - Date.now();
+      if (satisfied || left <= 0) {
+        return { satisfied, done: done.map((t) => this.taskView(t)), pending: rows.filter((t) => !isTaskTerminal(t.status)).map((t) => ({ id: t.id, key: t.key, status: t.status, waitReason: t.wait_reason })) };
+      }
+      await this.waitFor('task', left);
+    }
+  }
+
+  taskResult(ctx: HubCtx, args: { taskId?: string }) {
+    const t = this.taskFor(ctx, String(args.taskId));
+    const artifacts = t.status === 'completed' && t.current_session_id
+      ? this.store.all<any>('SELECT id, path, size, sha256, content IS NOT NULL AS inline FROM artifacts WHERE session_id = ? AND tenant_id = ? ORDER BY id', t.current_session_id, ctx.tenantId)
+        .map((a) => ({ id: a.id, path: a.path, size: a.size, sha256: a.sha256, inline: a.inline === 1 }))
+      : [];
+    return { id: t.id, key: t.key, status: t.status, summary: t.summary, error: t.error, attempts: t.attempts, sessionId: t.current_session_id, artifacts };
+  }
+
+  sendTask(ctx: HubCtx, args: { taskId?: string; text?: string }) {
+    const t = this.taskFor(ctx, String(args.taskId));
+    if (isTaskTerminal(t.status) || !t.current_session_id) throw new ToolError('invalid_state', `task is ${t.status}`);
+    return this.sendInstruction(ctx, { sessionId: t.current_session_id, text: args.text });
+  }
+
+  cancelTask(ctx: HubCtx, args: { taskId?: string }) {
+    requireOwner(ctx);
+    const t = this.taskFor(ctx, String(args.taskId));
+    this.store.tx(() => this.cancelTaskRow(t, 'cancelled by owner'));
+    this.audit(ctx.tenantId, `user:${ctx.userId}`, 'task.cancel', t.id, {});
+    this.schedule();
+    return this.taskView(this.task(t.id)!);
+  }
+
+  /**
+   * Explicit new attempt for a failed task. I2: a lost attempt may still run on a partitioned
+   * node, so it must be confirmed released first (or the owner forces it, audited).
+   */
+  retryTask(ctx: HubCtx, args: { taskId?: string; force?: boolean }) {
+    requireOwner(ctx);
+    const t = this.taskFor(ctx, String(args.taskId));
+    if (t.status !== 'failed') throw new ToolError('invalid_state', `only failed tasks can be retried (task is ${t.status})`);
+    if (this.job(t.job_id).status !== 'open') throw new ToolError('invalid_state', 'job is not open');
+    const last = t.current_session_id ? this.session(t.current_session_id) : null;
+    if (last && last.state === 'lost' && !this.isReleased(last.id)) {
+      if (args.force !== true) throw new ToolError('previous_attempt_unconfirmed', 'the previous attempt was lost and may still run on its node; retry after it reconnects, or pass force: true');
+      this.audit(ctx.tenantId, `user:${ctx.userId}`, 'task.retry_forced', t.id, { lostSessionId: last.id });
+    }
+    this.store.tx(() => {
+      this.updateTask(t.id, { status: 'queued', error: null, summary: null, finished_at: null, wait_reason: null });
+      this.startAttempt(this.task(t.id)!);
+    });
+    this.audit(ctx.tenantId, `user:${ctx.userId}`, 'task.retry', t.id, {});
+    this.schedule();
+    return this.taskView(this.task(t.id)!);
+  }
+
+  /**
+   * Start the next attempt of a queued task: a new session. Execution tasks run on the tenant's
+   * built-in local account; reasoning tasks wait (no session) until a node can run them with an
+   * available AI account — while execution tasks keep running (no-AI rule).
+   */
+  private startAttempt(t: TaskRow): void {
+    const spec = JSON.parse(t.spec) as SessionSpec;
+    let a: AccountRow | null;
+    if (t.kind === 'execution') a = this.account(this.localAccountId(t.tenant_id));
+    else a = this.pickAiAccount(t, spec);
+    if (!a) {
+      if (t.current_session_id !== null || t.wait_reason !== NO_AI_NODE) this.updateTask(t.id, { status: 'queued', current_session_id: null, wait_reason: NO_AI_NODE });
+      return;
+    }
+    const id = randomUUID();
+    const now = Date.now();
+    this.store.run(
+      `INSERT INTO sessions (id, tenant_id, created_by, account_id, mode, state, desired, spec, created_at, updated_at, pin_node_id, task_id) VALUES (?,?,?,?,?,'queued','running',?,?,?,?,?)`,
+      id, t.tenant_id, t.created_by, a.id, a.mode, JSON.stringify(spec), now, now, t.node_id, t.id);
+    this.updateTask(t.id, { status: 'queued', current_session_id: id, attempts: t.attempts + 1, wait_reason: null });
+    this.hubEvent(this.session(id), 'created', { accountId: a.id, taskId: t.id, attempt: t.attempts + 1 });
+  }
+
+  /** I5: only AI accounts (never local) with a node that can run this task right now. */
+  private pickAiAccount(t: TaskRow, spec: SessionSpec): AccountRow | null {
+    const requires = JSON.parse(t.requires) as TaskRequires;
+    const accounts = t.account_id
+      ? [this.account(t.account_id)]
+      : this.store.all<AccountRow>(`SELECT * FROM accounts WHERE tenant_id = ? AND provider != 'local' ORDER BY created_at`, t.tenant_id)
+        .filter((a) => a.scope !== 'personal' || a.owner_user_id === t.created_by);
+    const nodes = this.store.all<NodeRow>('SELECT * FROM nodes WHERE tenant_id = ? AND online = 1', t.tenant_id)
+      .filter((n) => (!t.node_id || n.id === t.node_id) && parseCaps(n.capabilities).agents.includes(spec.agent) && satisfies(parseCaps(n.capabilities), requires));
+    for (const a of accounts) {
+      if (a.provider === 'local' || !this.modes.includes(a.mode)) continue;
+      if (nodes.some((n) => this.aiAvailability(n, a)?.reason === null)) return a;
+    }
+    return null;
+  }
+
+  /** I1: derive the task's status from its current attempt (terminal task statuses are final). */
+  private syncTask(taskId: string): void {
+    const t = this.task(taskId);
+    if (!t || isTaskTerminal(t.status) || !t.current_session_id) return;
+    const s = this.session(t.current_session_id);
+    // Automatic retry only after a reported failure, never after `lost` (it may still be running).
+    if (s.state === 'failed' && t.attempts < t.max_attempts && this.job(t.job_id).status === 'open') {
+      this.hubEvent(s, 'task_retry_scheduled', { taskId: t.id, attempt: t.attempts + 1 });
+      this.startAttempt(t);
+      return;
+    }
+    const status = statusFromSession(s.state);
+    const fields: Record<string, string | number | null> = { status, wait_reason: s.state === 'queued' ? t.wait_reason : null };
+    if (isTaskTerminal(status)) {
+      fields.summary = s.summary;
+      fields.error = s.state === 'lost' ? `attempt lost (${s.error ?? 'node disconnected'})` : s.error;
+      fields.finished_at = Date.now();
+    }
+    if (status === t.status && fields.wait_reason === t.wait_reason && !isTaskTerminal(status)) return;
+    this.updateTask(t.id, fields);
+  }
+
+  /** User/job cancellation is authoritative: the task is cancelled now; its attempt follows. */
+  private cancelTaskRow(t: TaskRow, reason: string): void {
+    if (isTaskTerminal(t.status)) return;
+    this.updateTask(t.id, { status: 'cancelled', error: reason, finished_at: Date.now(), wait_reason: null });
+    const s = t.current_session_id ? this.session(t.current_session_id) : null;
+    if (!s || isTerminal(s.state)) return;
+    this.updateSession(s.id, { desired: 'cancelled' });
+    this.store.run(`UPDATE instructions SET state = 'cancelled' WHERE session_id = ? AND state = 'queued'`, s.id);
+    if (!s.node_id || s.state === 'queued') this.markTerminal(s, 'cancelled', 'cancelled_before_start');
+    else this.enqueue(s.node_id, { type: 'cancel', sessionId: s.id });
+  }
+
+  /** Why a task's queued attempt has no node yet (shown as the task's wait_reason). */
+  private explainTaskWait(s: SessionRow, a: AccountRow, spec: SessionSpec): void {
+    const t = this.task(s.task_id!)!;
+    const req = requirementText(spec.agent, JSON.parse(t.requires) as TaskRequires);
+    const reason = this.eligibleNodes(s, a, spec, false).length ? `waiting for a free online node with ${req}` : `no online node with ${req}`;
+    if (t.wait_reason !== reason) this.updateTask(t.id, { wait_reason: reason });
+  }
+
+  private markReleased(s: SessionRow, why: string): void {
+    if (!s.task_id || this.isReleased(s.id)) return;
+    this.hubEvent(s, 'released', { reason: why });
+  }
+
+  private isReleased(sessionId: string): boolean {
+    return !!this.store.get(`SELECT id FROM events WHERE session_id = ? AND type = 'released' LIMIT 1`, sessionId);
+  }
+
+  /** The tenant's built-in local (no AI) account: no provider credential, no quota, execution only. */
+  localAccountId(tenantId: string): string {
+    const row = this.store.get<{ id: string }>(`SELECT id FROM accounts WHERE tenant_id = ? AND provider = 'local' AND scope = 'tenant' ORDER BY created_at LIMIT 1`, tenantId);
+    if (row) return row.id;
+    const id = randomUUID();
+    this.store.run(
+      `INSERT INTO accounts (id, tenant_id, provider, mode, scope, owner_user_id, label, secret_enc, policy, created_at) VALUES (?,?,'local','node_subscription','tenant',NULL,'Local execution (no AI)',NULL,?,?)`,
+      id, tenantId, JSON.stringify({ windows: [], fallbackCooldownMs: 60_000, maxConcurrentSessions: 64 }), Date.now());
+    return id;
+  }
+
+  private updateTask(id: string, fields: Record<string, string | number | null>): void {
+    const keys = Object.keys(fields);
+    this.store.run(`UPDATE tasks SET ${keys.map((k) => `${k} = ?`).join(', ')}, updated_at = ? WHERE id = ?`, ...keys.map((k) => fields[k]!), Date.now(), id);
+    queueMicrotask(() => this.bus.emit('task'));
+  }
+
+  private task(id: string): TaskRow | undefined {
+    return this.store.get<TaskRow>('SELECT * FROM tasks WHERE id = ?', id);
+  }
+
+  private taskFor(ctx: HubCtx, id: string): TaskRow {
+    const t = this.store.get<TaskRow>('SELECT * FROM tasks WHERE id = ? AND tenant_id = ?', id, ctx.tenantId);
+    if (!t) throw new ToolError('not_found', 'task not found');
+    return t;
+  }
+
+  private job(id: string): JobRow {
+    return this.store.get<JobRow>('SELECT * FROM jobs WHERE id = ?', id)!;
+  }
+
+  private jobFor(ctx: HubCtx, id: string): JobRow {
+    const j = this.store.get<JobRow>('SELECT * FROM jobs WHERE id = ? AND tenant_id = ?', id, ctx.tenantId);
+    if (!j) throw new ToolError('not_found', 'job not found');
+    return j;
+  }
+
+  private jobView(j: JobRow) {
+    const counts = Object.fromEntries(this.store.all<{ status: string; c: number }>('SELECT status, COUNT(*) AS c FROM tasks WHERE job_id = ? GROUP BY status', j.id).map((r) => [r.status, r.c]));
+    return { id: j.id, title: j.title, status: j.status, tasks: counts, createdBy: j.created_by, createdAt: j.created_at, updatedAt: j.updated_at };
+  }
+
+  private taskView(t: TaskRow) {
+    const s = t.current_session_id ? this.session(t.current_session_id) : null;
+    return {
+      id: t.id, jobId: t.job_id, key: t.key, title: t.title, kind: t.kind, status: t.status, waitReason: t.wait_reason,
+      spec: JSON.parse(t.spec) as SessionSpec, requires: JSON.parse(t.requires) as TaskRequires, dependsOn: JSON.parse(t.depends_on) as string[], inputs: JSON.parse(t.inputs),
+      pinnedNodeId: t.node_id, accountId: t.account_id, attempts: t.attempts, maxAttempts: t.max_attempts,
+      session: s ? { id: s.id, state: s.state, nodeId: s.node_id, accountId: s.account_id, pauseReason: s.pause_reason } : null,
+      summary: t.summary, error: t.error, createdAt: t.created_at, updatedAt: t.updated_at, finishedAt: t.finished_at,
+    };
+  }
+
   // ───────────────────────────── helpers ─────────────────────────────
 
   private account(id: string): AccountRow {
@@ -1100,6 +1461,11 @@ export class Hub {
     const sets = keys.map((k) => `${k} = ?`).join(', ');
     this.store.run(`UPDATE sessions SET ${sets}, updated_at = ? WHERE id = ?`, ...keys.map((k) => fields[k]!), Date.now(), id);
     this.bus.emit(`session:${id}`);
+    // I1: a task always follows its current attempt, in the same transaction.
+    if ('state' in fields) {
+      const t = this.store.get<{ task_id: string | null }>('SELECT task_id FROM sessions WHERE id = ?', id);
+      if (t?.task_id) this.syncTask(t.task_id);
+    }
   }
 
   private markTerminal(s: SessionRow, state: 'lost' | 'failed' | 'cancelled', error: string): void {

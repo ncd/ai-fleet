@@ -69,6 +69,24 @@ CREATE INDEX IF NOT EXISTS node_events_node ON node_events (node_id, id);
 CREATE TABLE IF NOT EXISTS audit (
   id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id TEXT, actor TEXT NOT NULL, action TEXT NOT NULL,
   target TEXT, data TEXT, ts INTEGER NOT NULL);
+-- O2: logical work. A job groups tasks and is the orchestration authorization scope (with tenant).
+CREATE TABLE IF NOT EXISTS jobs (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, title TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('open','closed','cancelled')),
+  created_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS jobs_tenant ON jobs (tenant_id, status);
+-- A task is one unit of logical work; its sessions are execution attempts on nodes.
+CREATE TABLE IF NOT EXISTS tasks (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, job_id TEXT NOT NULL REFERENCES jobs(id), key TEXT, title TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('execution','reasoning')),
+  spec TEXT NOT NULL, requires TEXT NOT NULL DEFAULT '{}', depends_on TEXT NOT NULL DEFAULT '[]', inputs TEXT NOT NULL DEFAULT '[]',
+  node_id TEXT, account_id TEXT,
+  status TEXT NOT NULL CHECK (status IN ('blocked','queued','running','completed','failed','cancelled')),
+  wait_reason TEXT, current_session_id TEXT, attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 1,
+  summary TEXT, error TEXT, created_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, finished_at INTEGER,
+  UNIQUE (job_id, key));
+CREATE INDEX IF NOT EXISTS tasks_job ON tasks (job_id, status);
+CREATE INDEX IF NOT EXISTS tasks_status ON tasks (tenant_id, status);
 `;
 
 export class Store {
@@ -89,6 +107,11 @@ export class Store {
     this.ensureColumn('usage', 'cache_read_tokens', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumn('sessions', 'pin_node_id', 'TEXT');
     this.ensureColumn('nodes', 'boot_id', 'TEXT');
+    this.ensureColumn('sessions', 'task_id', 'TEXT');
+    this.db.exec('CREATE INDEX IF NOT EXISTS sessions_task ON sessions (task_id)');
+    // I2: at most one live execution attempt per task, enforced by the database itself.
+    this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS sessions_task_active ON sessions (task_id)
+      WHERE task_id IS NOT NULL AND state NOT IN ('completed','failed','cancelled','lost')`);
   }
 
   private ensureColumn(table: string, column: string, ddl: string): void {

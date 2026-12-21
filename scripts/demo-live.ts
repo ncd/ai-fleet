@@ -41,7 +41,7 @@ async function main() {
   for (let i = 0; i < 50 && !existsSync(tokenFile); i++) await sleep(200);
   const owner = new McpClient(`${hubUrl}/mcp`, readFileSync(tokenFile, 'utf8').trim());
   for (let i = 0; i < 50; i++) { if (await fetch(`${hubUrl}/healthz`).then((r) => r.ok).catch(() => false)) break; await sleep(200); }
-  const local = await owner.call('account_register', { provider: 'local', mode: 'node_subscription', label: 'Local runner (no AI)', policy: { maxConcurrentSessions: 3 } });
+  // Every tenant has a built-in local (no AI) account for execution work: nothing to register or bind.
 
   // Node 1: the Mac (a real agent process with its own state and workspace).
   const macDir = path.join(dir, 'mac-1');
@@ -64,7 +64,6 @@ async function main() {
     const list = await owner.call<any[]>('fleet_nodes_list');
     return list.filter((n) => n.online).length >= 2 ? list : null;
   }, 'both nodes online', 60_000);
-  for (const n of nodes) await owner.call('account_bind_node', { accountId: local.id, nodeId: n.id, localRef: 'local-runner' });
   log(`nodes online: ${nodes.map((n) => n.name).join(', ')}`);
   log(`PWA (LIVE): ${hubUrl}/app/   — sign in with the token in ${path.relative(root, tokenFile)}`);
 

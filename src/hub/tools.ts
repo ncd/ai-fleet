@@ -152,5 +152,82 @@ export function buildHubTools(hub: Hub): McpTool<HubCtx>[] {
       inputSchema: obj({ sessionId: id }, ['sessionId']),
       handler: (a, ctx) => hub.cancelSession(ctx, a),
     },
+    // ── O2: jobs and tasks (logical work; each attempt runs as a session on a node) ──
+    {
+      name: 'job_create',
+      description: 'Owner only. Create a job: the container and authorization scope for the tasks of one orchestration.',
+      inputSchema: obj({ title: { type: 'string' } }, ['title']),
+      handler: (a, ctx) => hub.createJob(ctx, a),
+    },
+    {
+      name: 'job_get',
+      description: 'A job with its task counts by status.',
+      inputSchema: obj({ jobId: id }, ['jobId']),
+      handler: (a, ctx) => hub.getJob(ctx, a),
+    },
+    {
+      name: 'job_list',
+      description: 'Jobs in your tenant, optionally filtered by status (open | closed | cancelled).',
+      inputSchema: obj({ status: { type: 'string' } }),
+      handler: (a, ctx) => hub.listJobs(ctx, a),
+    },
+    {
+      name: 'job_cancel',
+      description: 'Owner only. Cancel every unfinished task of a job and close it.',
+      inputSchema: obj({ jobId: id }, ['jobId']),
+      handler: (a, ctx) => hub.cancelJob(ctx, a),
+    },
+    {
+      name: 'task_create',
+      description: 'Owner only. Create a task in a job. kind=execution runs real processes with no AI (script-runner) on the built-in local account; kind=reasoning needs an AI driver and an available AI account and waits ("no AI-capable node") until one exists. requires matches the capability registry: tools ("python3>=3.10"), labels, os, arch. nodeId pins a node.',
+      inputSchema: obj({
+        jobId: id, key: { type: 'string' }, title: { type: 'string' }, kind: { type: 'string', enum: ['execution', 'reasoning'] },
+        spec: { type: 'object' }, requires: { type: 'object' }, dependsOn: { type: 'array', items: { type: 'string' } },
+        inputs: { type: 'array', items: { type: 'object' } }, nodeId: id, accountId: id, maxAttempts: { type: 'integer' },
+      }, ['jobId', 'title', 'kind', 'spec']),
+      handler: (a, ctx) => hub.createTask(ctx, a),
+    },
+    {
+      name: 'task_get',
+      description: 'A task with its status, wait reason and current attempt (session).',
+      inputSchema: obj({ taskId: id }, ['taskId']),
+      handler: (a, ctx) => hub.getTask(ctx, a),
+    },
+    {
+      name: 'task_list',
+      description: 'Tasks of a job, optionally filtered by status (blocked | queued | running | completed | failed | cancelled).',
+      inputSchema: obj({ jobId: id, status: { type: 'string' } }, ['jobId']),
+      handler: (a, ctx) => hub.listTasks(ctx, a),
+    },
+    {
+      name: 'task_wait',
+      description: 'Long-poll until any or all of the given tasks finish (timeoutMs ≤ 30000). Returns finished tasks and the pending ones with their wait reasons.',
+      inputSchema: obj({ taskIds: { type: 'array', items: { type: 'string' } }, mode: { type: 'string', enum: ['any', 'all'] }, timeoutMs: { type: 'integer' } }, ['taskIds']),
+      handler: (a, ctx) => hub.waitTasks(ctx, a),
+    },
+    {
+      name: 'task_result',
+      description: 'Result of a task: status, summary, error, attempts and its artifacts (metadata; fetch content with session_artifacts).',
+      inputSchema: obj({ taskId: id }, ['taskId']),
+      handler: (a, ctx) => hub.taskResult(ctx, a),
+    },
+    {
+      name: 'task_send',
+      description: 'Send an instruction to the current attempt of an interactive task.',
+      inputSchema: obj({ taskId: id, text: { type: 'string' } }, ['taskId', 'text']),
+      handler: (a, ctx) => hub.sendTask(ctx, a),
+    },
+    {
+      name: 'task_cancel',
+      description: 'Owner only. Cancel a task (and its running attempt).',
+      inputSchema: obj({ taskId: id }, ['taskId']),
+      handler: (a, ctx) => hub.cancelTask(ctx, a),
+    },
+    {
+      name: 'task_retry',
+      description: 'Owner only. Start a new attempt of a failed task. Refused while a lost attempt may still run on its node, unless force is true (audited).',
+      inputSchema: obj({ taskId: id, force: { type: 'boolean' } }, ['taskId']),
+      handler: (a, ctx) => hub.retryTask(ctx, a),
+    },
   ];
 }

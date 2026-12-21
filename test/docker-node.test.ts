@@ -20,7 +20,7 @@ describe('Docker node (R4) — real container', { skip: enabled ? false : 'set F
     if (!docker(['image', 'ls', '-q', IMAGE])) buildImage();
     removeNode(name);
     f = await Fleet.create({ mode: 'node_subscription', nodes: [] });
-    localAccountId = (await f.owner.call('account_register', { provider: 'local', mode: 'node_subscription', label: 'Local runner (no AI)', policy: { maxConcurrentSessions: 2 } })).id;
+    localAccountId = await f.addLocalRunnerAccount(); // built-in local (no AI) account
     const { code } = await f.owner.call<{ code: string }>('fleet_enrollment_code_create');
     const port = new URL(f.hubUrl).port;
     docker(dockerRunArgs({ name, hubUrl: `http://host.docker.internal:${port}`, enrollCode: code }));
@@ -39,7 +39,7 @@ describe('Docker node (R4) — real container', { skip: enabled ? false : 'set F
     assert.equal(n.capabilities.localAccounts.length, 1);
     assert.deepEqual({ localRef: n.capabilities.localAccounts[0].localRef, provider: n.capabilities.localAccounts[0].provider }, { localRef: 'local-runner', provider: 'local' });
     assert.equal(n.capabilities.localAccounts[0].login?.eligible, true, 'no-AI login reference needs no CLI login');
-    await f.owner.call('account_bind_node', { accountId: localAccountId, nodeId: n.id, localRef: 'local-runner' });
+    // The built-in local account needs no binding: no credential exists for it anywhere.
   });
 
   it('runs with least privilege (docker inspect)', () => {

@@ -183,6 +183,29 @@ export interface NodeCapabilities {
 export const EXECUTION_DRIVERS: readonly string[] = ['script-runner'];
 export const isExecutionDriver = (agent: string): boolean => EXECUTION_DRIVERS.includes(agent);
 
+export type TaskKind = 'execution' | 'reasoning';
+export type TaskStatus = 'blocked' | 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+export const TERMINAL_TASK_STATUSES: readonly TaskStatus[] = ['completed', 'failed', 'cancelled'];
+
+/** Where a task may run: matched against the node's capability registry (O1). */
+export interface TaskRequires {
+  /** "python3" or "python3>=3.10" (dotted numeric comparison). */
+  tools?: string[];
+  labels?: Record<string, string>;
+  os?: string;
+  arch?: string;
+}
+
+/** O2b: files from a completed dependency, staged into this task's workspace before it starts. */
+export interface TaskInput {
+  /** Task id or key in the same job; must also be listed in dependsOn. */
+  fromTask: string;
+  /** Exact relative paths or "dir/" prefixes; default: every artifact of that task. */
+  paths?: string[];
+  /** Destination directory inside the workspace; default "inputs/<key or id>". */
+  as?: string;
+}
+
 export interface NodeTool {
   name: string;
   version: string | null;

@@ -367,7 +367,9 @@ export class NodeAgent {
       };
       this.sessions.set(s.id, s);
       this.persist(s);
-      const reason = checkAssignment(this.opts.policy, a, this.activeCount() - 1);
+      // I5: the Hub's local (no AI) account may only drive execution drivers on this node.
+      const reason = checkAssignment(this.opts.policy, a, this.activeCount() - 1)
+        ?? (a.provider === 'local' && this.opts.drivers[a.spec.agent]?.kind !== 'execution' ? 'policy:local_account_ai_driver' : null);
       if (reason) {
         s.state = 'done';
         this.persist(s);
@@ -473,6 +475,10 @@ export class NodeAgent {
 
   /** The only place where execution modes differ on the node. */
   private resolveAccess(a: SessionAssignment): ModelAccess {
+    if (a.provider === 'local') {
+      // Built-in local account: no provider, no credential, no model access of any kind.
+      return { baseUrl: '', headers: {}, env: {}, viaHub: false };
+    }
     if (a.mode === 'node_subscription') {
       const local = this.opts.localAccounts[a.localRef ?? ''];
       if (!local || local.provider !== a.provider) throw new Error('local_account_missing');

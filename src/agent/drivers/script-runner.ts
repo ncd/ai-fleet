@@ -107,6 +107,7 @@ export async function safePath(workspace: string, rel: string): Promise<string> 
 const sha256 = (b: Buffer) => createHash('sha256').update(b).digest('hex');
 
 export class ScriptRunnerDriver implements SessionDriver {
+  readonly kind = 'execution' as const;
   opts: Required<ScriptRunnerOptions>;
 
   constructor(opts: ScriptRunnerOptions) {

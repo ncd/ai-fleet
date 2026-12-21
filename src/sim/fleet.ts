@@ -173,10 +173,10 @@ export class Fleet {
     return agent;
   }
 
-  /** Register the credential-free "Local runner (no AI)" account and bind it to every node. */
+  /** The tenant's built-in "Local execution (no AI)" account (no credential, no binding needed). */
   async addLocalRunnerAccount(): Promise<string> {
-    const acc = await this.owner.call('account_register', { provider: 'local', mode: 'node_subscription', label: 'Local runner (no AI)', policy: { maxConcurrentSessions: 3 } });
-    for (const nodeId of this.nodeIds.values()) await this.owner.call('account_bind_node', { accountId: acc.id, nodeId, localRef: 'local-runner' });
+    const acc = (await this.owner.call<any[]>('accounts_list')).find((a) => a.provider === 'local' && a.scope === 'tenant');
+    if (!acc) throw new Error('built-in local account missing');
     return acc.id;
   }
 

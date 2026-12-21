@@ -6,6 +6,11 @@ import type { ExecutionMode, ModelAccess, PauseReason, QuotaSignal, QuotaStatus,
  * from: the agent resolves `access` per execution mode. That is what makes A/B interchangeable.
  */
 export interface SessionDriver {
+  /**
+   * 'execution' = runs real processes with no AI model or provider quota (may run on the
+   * tenant's built-in local account). Anything else counts as AI (the safe default).
+   */
+  readonly kind?: 'ai' | 'execution';
   run(ctx: DriverContext): Promise<DriverOutcome>;
 }
 

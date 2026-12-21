@@ -47,7 +47,10 @@ describe('tenant isolation', () => {
 
   it('hides other tenants\u2019 nodes, accounts and sessions', async () => {
     assert.deepEqual((await other.call<any[]>('fleet_nodes_list')).map((n) => n.name), ['neighbour-node']);
-    assert.deepEqual(await other.call('accounts_list'), []);
+    // Only the neighbour's own built-in local account, never tenant 1's accounts.
+    const theirs = await other.call<any[]>('accounts_list');
+    assert.deepEqual(theirs.map((a) => a.provider), ['local']);
+    assert.ok(!theirs.some((a) => a.id === f.accountId || a.id === f.hub.localAccountId(f.tenantId)));
     assert.deepEqual(await other.call('session_list'), []);
     await rejects(other.call('session_get', { sessionId }), 'not_found');
     await rejects(other.call('session_events', { sessionId }), 'not_found');
