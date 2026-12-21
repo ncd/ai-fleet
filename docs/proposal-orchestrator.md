@@ -1,0 +1,379 @@
+# 15. Proposal — CLI-based AI Orchestrator, capability-based execution, Mode B out of scope
+
+Date: 2026-12-21. Status: **revision 3 — approved; O0, O1, O2a and O2b are being implemented.**
+Branch: `feat/interaction-prototype` (head `b8277a9`). Nothing is merged to `main`, and nothing will be.
+
+## 15.00 Owner decisions on revision 2 (approved with changes)
+
+| # | Decision | Effect on the design |
+|---|---|---|
+| 1 | The Job is the first authorization scope for orchestration. Tenant isolation stays independent of it. No Project entity yet | Every job/task/artifact query filters by `tenant_id` **and** by job. Neither check replaces the other |
+| 2 | One built-in `local` account per tenant: no provider credentials, no AI quota, execution tasks only, **never** eligible for reasoning tasks. Negative scheduler tests | 15.10 I5 lists the enforcement points. The provider `local` is reserved, so `account_register` refuses it |
+| 3 | Artifacts are transferred only from Hub storage: 256 KB per file, 4 MB and 100 files per task. Authorization is checked again when inputs are resolved **and** when a download is served. **An artifact ID is never a bearer credential** | 15.6 and 15.10 I4 |
+| 4 | Add `npm run test:ext` as a **separate CI job**. The default suite covers only Mode A and current features; extension tests stay simulated (no real API credits) | Mode B tests move to `test/ext/`; the default glob is `test/*.test.ts`. O0 adds the CI job |
+
+## 15.0 Review decisions (revision 1 → 2)
+
+| # | Owner decision | Where it is addressed |
+|---|---|---|
+| 1 | `FLEET_EXT_HUB_API`, default false. Disable Mode B safely, keep its code, gate its tests | 15.3, O0 |
+| 2 | Logical work goes in a separate **`tasks`** entity. `sessions` stay execution attempts. A task can have several sessions. `blocked` is a task status. JSON dependencies are fine | 15.5 |
+| 3 | Milestones O0, O1, O2a, O2b | 15.8 |
+| 4 | Strict artifact transfer: tenant/project authorization, workspace confinement, size limits, SHA-256 at source and destination | 15.6 |
+| 5 | Orchestrator tokens are job-scoped and least-privilege. Owner tokens and provider credentials never reach an AI session | 15.7 |
+| 6 | Keep V3 behaviour and tests. Validate with real non-AI processes. No real Claude CLI, quota or API billing | 15.8 |
+
+## 15.1 Direction
+- **Mode B is out of scope.** No Hub-owned API keys, gateway or API credits. The code stays, dormant.
+- **Mode A only.** Each AI CLI logs in locally on its node with the owner's subscription.
+- **The AI Orchestrator is an existing AI CLI.** The MVP uses Claude Code with the owner's subscription; Codex can follow later. AI Fleet ships no LLM and no planner.
+- **AI Fleet provides** the Hub, a headless Native Agent and the Fleet MCP Server.
+- **Execution is capability-based.** Nodes without AI still run scripts, builds, tests, Docker, database and deploy work.
+
+## 15.2 What can be reused
+This is unchanged from revision 1. In short:
+- **Hub:** registry, enrollment and heartbeat; the scheduler (eligibility, capacity, pin, reject-and-reschedule); the session lifecycle; events and long-poll; artifacts, already SHA-256 checked when the Hub receives them; instructions; node history; quota per account; login verification.
+- **Agent:** V3 durability, the Claude Code driver (mode A), the script-runner driver, node MCP.
+- **Other:** the Docker node, the live PWA, 96 tests and the Docker end-to-end tests.
+
+The new work sits **on top of** sessions: a task creates sessions, and every placement, pause and recovery rule from V3/R is reused as is.
+
+## 15.3 Mode B is disabled, not deleted (O0)
+
+| Behaviour when `FLEET_EXT_HUB_API` is not `1` | Mechanism |
+|---|---|
+| `account_register {mode:'hub_api'}` is rejected with `extension_disabled` | check in `registerAccount` |
+| `/gateway/*` returns 404 and is never routed. Gateway tokens are never minted or accepted | check in the router and in `startSession` |
+| Existing `hub_api` accounts or sessions in a database are not scheduled. They wait with the reason `hub_api extension disabled` | filter in `eligibleNodes`/`explainWait` |
+| The agent advertises `modes: ['node_subscription']` only, unless the agent config opts in | agent config |
+| The LIVE PWA hides API-account and budget UI | `/app/config.json` gets `extensions: []` |
+| Mode B tests live in `test/ext/` and run only with `npm run test:ext`, which sets `FLEET_EXT_HUB_API=1`. The default suite (`test/*.test.ts`) never includes them, and `Fleet.create({mode:'hub_api'})` throws unless the flag is set. Because they are simulated, they cost nothing | file layout + harness guard |
+
+Nothing is deleted: `secrets.ts`, the gateway, budgets/prices, the fake-claude Docker target and the docs all stay. CI runs the default suite in one job and `npm run test:ext` in a **separate job** (approved). Both are simulated, so they use no API credits.
+
+## 15.4 Capability registry (O1)
+
+### Node → Hub: `hello.capabilities`
+The existing fields are kept, so old agents still work. These fields are new:
+```ts
+interface NodeCapabilities {
+  agents: string[]; modes: ExecutionMode[]; localAccounts: {...}[]; maxConcurrency: number; // existing
+  tools?: { name: string; version: string | null }[];   // probed: `<cmd> --version`, argv only, 3 s timeout
+  resources?: { os: string; arch: string; cpus: number; memMb: number; labels: Record<string, string> };
+  permissions?: { commands: string[]; workspaceRoots: number; network: 'unrestricted' | 'none' | 'unknown' };
+}
+```
+- **Tools:** the agent probes only the commands that its local policy already allows for script-runner. It never probes arbitrary binaries. Results are re-probed every 10 minutes, together with the login probe. Each version string is capped at 64 characters.
+- **Labels:** come from agent config, for example `{ "docker": "true", "env": "lab" }`. At most 20 labels, each `[a-z0-9_.-]{1,32}`.
+- **Path privacy:** `permissions.workspaceRoots` is a count only. Paths are never sent.
+- **Hub side:** `sanitizeCaps` validates and caps every field. The capabilities are stored in the existing `nodes.capabilities` JSON column. **No schema change.**
+
+### AI availability
+AI availability is **computed by the Hub, not stored**. For each node it is the set of `(driver, account)` pairs where all of these hold:
+- the node advertises the driver;
+- the account is bound to the node;
+- `login.eligible` is true;
+- the account is not quota-blocked.
+
+### MCP: `fleet_capabilities {nodeId?}`
+```jsonc
+[{ "nodeId": "...", "name": "mac", "online": true, "load": 1, "maxConcurrency": 2,
+   "drivers": ["claude-code", "script-runner"],
+   "tools": [{ "name": "python3", "version": "3.12.16" }],
+   "resources": { "os": "darwin", "arch": "arm64", "cpus": 12, "memMb": 16384, "labels": {} },
+   "permissions": { "commands": ["python3", "npm"], "network": "unknown" },
+   "ai": [{ "driver": "claude-code", "accountId": "...", "provider": "anthropic",
+            "available": true, "quota": { "five_hour": 0.42 } }] }]
+```
+The response never contains local refs, profile paths, emails, tokens or secrets. The LIVE PWA node page shows the same data.
+
+## 15.5 Task model (O2a + O2b)
+
+### Entities
+```
+jobs   1 ── * tasks   1 ── * sessions (attempts)   1 ── * events / artifacts / instructions
+```
+- **Job:** the authorization boundary. It groups the tasks of one orchestration, and later it will also hold the orchestrator session and its token. Revision 1 used "project"; this design treats a job as the project scope. A real projects entity can come later. **Decision needed, see 15.9.**
+- **Task:** one logical unit of work. It holds requirements, dependencies, inputs and status.
+- **Session:** unchanged. It is one execution attempt on one node, and it gets one new nullable column, `task_id`. Sessions created directly through `session_create` keep `task_id = NULL` and behave exactly as today.
+
+### Schema (additive only: two new tables and one new column)
+```sql
+CREATE TABLE IF NOT EXISTS jobs (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, title TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('open','closed','cancelled')),
+  created_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS jobs_tenant ON jobs (tenant_id, status);
+
+CREATE TABLE IF NOT EXISTS tasks (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, job_id TEXT NOT NULL REFERENCES jobs(id),
+  key TEXT,                                   -- optional orchestrator-chosen name, unique in the job
+  title TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('execution','reasoning')),
+  spec TEXT NOT NULL,                         -- JSON: { agent, prompt, workspace?, interactive? }
+  requires TEXT NOT NULL DEFAULT '{}',        -- JSON: TaskRequires
+  depends_on TEXT NOT NULL DEFAULT '[]',      -- JSON: task ids (resolved from ids or keys at create time)
+  inputs TEXT NOT NULL DEFAULT '[]',          -- JSON: TaskInput[]
+  node_id TEXT, account_id TEXT,              -- optional pin / AI account choice
+  status TEXT NOT NULL CHECK (status IN ('blocked','queued','running','completed','failed','cancelled')),
+  wait_reason TEXT,                           -- why queued/blocked, e.g. "no AI-capable node"
+  current_session_id TEXT, attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 1,
+  summary TEXT, error TEXT,
+  created_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, finished_at INTEGER,
+  UNIQUE (job_id, key));
+CREATE INDEX IF NOT EXISTS tasks_job ON tasks (job_id, status);
+CREATE INDEX IF NOT EXISTS tasks_status ON tasks (tenant_id, status);
+
+-- migrate(): ensureColumn('sessions', 'task_id', 'TEXT') + index sessions_task ON sessions (task_id)
+```
+- Both tables are created with `CREATE TABLE IF NOT EXISTS`, and the column is added with the existing `ensureColumn`. No table rebuilds and no destructive migration.
+- The `CHECK` constraint for the `job` token kind (15.7) is the only rebuild. It belongs to O3, not to this milestone.
+
+### Types
+```ts
+interface TaskRequires {
+  drivers?: string[];                   // default: execution → ['script-runner'], reasoning → ['claude-code']
+  tools?: string[];                     // "python3", "python3>=3.10" (dotted numeric compare)
+  labels?: Record<string, string>;      // exact match
+  os?: string; arch?: string;
+}
+interface TaskInput {
+  fromTask: string;                     // task id or key in the SAME job; must also be in dependsOn
+  paths?: string[];                     // exact relative paths or "dir/" prefixes; default: all artifacts
+  as?: string;                          // destination dir, default "inputs/<key or id>"
+}
+```
+
+### Task status (separate from session state)
+```
+blocked ──deps completed──▶ queued ──session running──▶ running ──▶ completed
+   │                          │                           │
+   └──dep failed/cancelled────┴──▶ cancelled              └──▶ failed (attempts exhausted) / cancelled
+```
+- **`blocked`:** at least one dependency has not completed. Sessions never become `blocked`.
+- **`queued`:** dependencies are met and the current session is queued or assigned. `wait_reason` explains why it is not placed yet, for example `no online node with python3>=3.10` or `no AI-capable node`.
+- **`running`:** the current session is running, paused, resuming, disconnected or awaiting_input. The session state stays visible in `task_get`.
+- **Terminal states:**
+  - a completed session sets the task to `completed`, with its summary and artifacts;
+  - a failed or lost session sets the task to `failed`, unless `attempts < max_attempts`, in which case a new session is created. The default `max_attempts` is 1, which keeps today's rule of no automatic retry after running;
+  - `task_retry` creates another attempt explicitly.
+
+### Dispatch (reuses the session scheduler)
+1. When a task becomes `queued`, the Hub creates **one session**:
+   - `task_id`, `pin_node_id = task.node_id`, and a spec that carries `requires` and the resolved inputs;
+   - `account_id` comes from the task kind:
+     - `reasoning`: the task's `accountId`, or else the first tenant account whose provider fits the driver and that has at least one AI-available node;
+     - `execution`: the tenant's built-in **`local` execution account**, created once per tenant with provider `local`. It never needs a binding or a login. This replaces the `addLocalRunnerAccount` test helper.
+2. `eligibleNodes` gets one more filter, `satisfies(node.capabilities, task.requires)`. Pin, capacity, local-policy rejection with reschedule, login eligibility and quota are all unchanged.
+3. **No-AI rule:** a `reasoning` task with no AI-available node stays `queued` with `no AI-capable node`. Execution tasks don't depend on AI accounts, so they keep running. This works at O2a without any extra code path.
+
+### Dependencies and failure propagation (O2b)
+- `dependsOn` may only reference tasks that already exist in the same job, so the graph is acyclic by construction.
+- Limits:
+  - 20 dependencies per task;
+  - 200 tasks per job;
+  - inputs must be listed in `dependsOn`.
+- When a task completes, its dependents are re-evaluated. A dependent becomes `queued` once **all** of its dependencies have completed.
+- When a task ends `failed` or `cancelled`, every dependent, transitively, becomes `cancelled` with `error = "dependency <key|id> failed"` and one audit entry. A dependent that is already running is cancelled through the existing session cancel path.
+- Retrying a failed task does not bring back dependents that were already cancelled. The orchestrator creates new tasks instead. This keeps the rules simple and deterministic.
+
+## 15.6 Cross-node artifact transfer (O2b)
+
+**Flow:**
+1. Task A completes on node X. Its artifacts are already in the Hub, and the content was checked against its SHA-256 when it arrived.
+2. Task B becomes `queued`. The Hub resolves B's inputs into a fixed list of `{ artifactId, path, size, sha256 }` and stores it in the session spec (`spec.inputs`).
+3. Node Y receives `start` and stages the inputs **before** starting the driver:
+   - it fetches each file with `GET /node/v1/artifacts/:id?sessionId=…`;
+   - it writes the file into the workspace;
+   - then it starts the driver.
+
+**Validation:**
+
+| Check | Where |
+|---|---|
+| **Tenant/job authorization:** the request uses a node token; the session is assigned to *this* node and is active; the artifact id is in *that session's* resolved `spec.inputs`; the artifact's task belongs to the same tenant and job as the requesting task. Any mismatch returns 404, which reveals nothing | Hub `GET /node/v1/artifacts/:id` |
+| **Source SHA-256:** the producing node hashes the file; the Hub re-hashes the content on ingest (existing) and **again before serving it**. On a mismatch the Hub serves nothing and audits `artifact.corrupt` | node + Hub |
+| **Destination SHA-256:** the node hashes the downloaded bytes before writing, and re-hashes the written file. On a mismatch it deletes the file and the session fails with `input_integrity` | agent |
+| **Workspace confinement:** the destination is `<workspace>/<as>/<path>`. `as` and `path` are relative, contain no `..`, no NUL and no leading `/`, and are under 512 characters. The resolved real path must stay inside the workspace. Every existing path component is `lstat`-checked so there are **no symlinks**. Files are written with `O_EXCL` (`wx`) and mode 0600 | agent |
+| **Idempotent recovery:** if the target exists with the same SHA-256 it is skipped. If it exists with a different hash it is an error, never an overwrite. The V3 checkpoint records that staging is done | agent |
+| **Size limits:** each file must be at most 256 KB, the current limit for content stored in the Hub. Each task may receive at most 4 MB and 100 files in total. Artifacts that were reported as metadata only, because they were too large, **cannot be transferred**; `task_create` or dispatch fails with `input_not_transferable` | Hub at resolve time + agent |
+| **Audit:** `artifact.transfer` is written with the task, artifact, source node and destination node | Hub |
+
+Large and streaming transfers, node-to-node copies, and an object store are out of scope. They need a separate design.
+
+## 15.7 Fleet MCP API and job-scoped tokens
+
+### Tools added in O1 and O2
+In O1/O2 these tools are callable with the owner token. In O3 the same tools also accept a job token.
+
+| Tool | Args → Result |
+|---|---|
+| `fleet_capabilities` | `{nodeId?}` → list as in 15.4 |
+| `job_create` | `{title}` → `{jobId}` |
+| `job_get` / `job_list` | `{jobId}` / `{status?}` → job with task counts by status |
+| `job_cancel` | `{jobId}` → cancels every non-terminal task in the job |
+| `task_create` | `{jobId, key?, title, kind, spec:{agent?, prompt, workspace?, interactive?}, requires?, dependsOn?, inputs?, nodeId?, accountId?, maxAttempts?}` → `{taskId, status}` |
+| `task_get` | `{taskId}` → task + current session state + attempts + wait_reason |
+| `task_list` | `{jobId, status?}` → tasks |
+| `task_wait` | `{taskIds, mode:'any'\|'all', timeoutMs ≤ 30 000}` → `{done:[…], pending:[…]}`. This is a long-poll on task changes, using the same mechanism as `session_events` |
+| `task_result` | `{taskId}` → `{status, summary, error, attempts, artifacts:[{id, path, size, sha256}]}`. Content is not included; use `session_artifacts` |
+| `task_send` | `{taskId, text}` → forwards to the current session (`session_send`) |
+| `task_cancel` | `{taskId}` → cancels the session and propagates to dependents |
+| `task_retry` | `{taskId}` → new attempt if the task is `failed`, its dependencies are still completed and its job is open |
+
+**Rules for every tool:**
+- each tool filters by `tenant_id` and checks job membership;
+- errors use the existing `ToolError` codes: `not_found`, `invalid_spec`, `forbidden`, `limit_exceeded`, `input_not_transferable`, `extension_disabled`;
+- the existing `session_*` tools stay unchanged for the owner and the PWA.
+
+### Node API added in O2b
+- `GET /node/v1/artifacts/:id?sessionId=` returns raw bytes with `x-fleet-sha256` and `content-length`. Validation is described in 15.6.
+
+### Job-scoped orchestrator tokens (designed now, built in O3)
+- **Token:** a new token kind `job`. `subject_id` is the job id; `scope` is a JSON grant `{ tools, maxTasks, allowedNodeIds?, allowedAccountIds?, expiresAt }`. It expires when the job closes or is cancelled. Adding the kind requires a `tokens` table rebuild migration because of the `CHECK` constraint; this needs approval in O3.
+- **Allowed tools:** `fleet_capabilities`, `task_*` within its job, `approval_request/wait` and `report_publish` (O5), and `orchestrator_checkpoint` (O6). It can never reach account, enrollment, node-admin or `session_*` tools, other jobs, or other tenants.
+- **Delivery:** the Hub mints the token when it starts the orchestrator session. It is delivered only inside that session's `--mcp-config`, a file with mode 0600 in the session's state directory that is deleted when the session ends. The token is never written to events, logs, checkpoints or prompts, and it is redacted by the existing redactor.
+- **No credential exposure:** owner tokens and node tokens never enter an AI session. Provider credentials (subscription login, API keys) never leave the node's CLI profile. The Hub does not have them in mode A, and mode B stays disabled.
+- **Revocation:** handover (O6) revokes the old orchestrator's token before minting one for the new orchestrator.
+
+## 15.8 Backlog and acceptance criteria
+
+| ID | Milestone | Status |
+|---|---|---|
+| **O0** | Disable Mode B (flag, gated tests) | next |
+| **O1** | Capability registry | next |
+| **O2a** | Jobs/tasks, capability-based dispatch, no-AI rule | next |
+| **O2b** | Dependencies, failure propagation, cross-node artifact transfer | next |
+| O3 | Job tokens (migration) + Fleet MCP for the orchestrator | later |
+| O4 | Orchestrator bootstrap, validated with a fake orchestrator CLI | later |
+| O5 | Approvals + reports | later |
+| O6 | Handover + reasoning pause | later |
+| O7 | LIVE PWA task tree | later |
+| G1 | Real Claude orchestration run | **owner approval** |
+
+Each milestone gets one commit (or a few small ones). For every milestone:
+- typecheck and the full default suite stay green;
+- the V3 durability tests are unchanged and pass;
+- validation uses real non-AI processes: python3 through script-runner, and the Docker node when `npm run test:docker` is opted in;
+- **no real Claude CLI, no quota, no API billing.**
+
+**O0 — Mode B disabled**
+1. With the flag off:
+   - `account_register` for `hub_api` returns `extension_disabled`;
+   - `/gateway/*` returns 404;
+   - an existing `hub_api` session waits with the reason `hub_api extension disabled`;
+   - no gateway token is minted.
+2. With `FLEET_EXT_HUB_API=1`, the gated Mode B tests pass unchanged (`npm run test:ext`).
+3. The default suite contains no Mode B tests. No source file of the reusable code is deleted.
+
+**O1 — Capability registry**
+1. A real agent reports `tools` (python3 with its version, only allowed commands), `resources` and `permissions`, and the Hub sanitizes them. An agent that sends the old capability shape still works.
+2. `fleet_capabilities` returns drivers, tools, resources, permissions, load and computed `ai[]`. A node without AI accounts shows `ai: []` and is still listed.
+3. No local refs, paths, emails or tokens appear in the output (tested).
+4. The LIVE PWA node page shows tools, labels and AI availability.
+
+**O2a — Tasks and capability-based dispatch**
+1. `job_create` and `task_create` create a task. Its session has `task_id` set, and task status follows the session: queued → running → completed, with summary and artifacts available through `task_result`.
+2. A task requiring `python3>=3.10` is placed only on a matching node. A task requiring a missing tool or label stays `queued` with a clear `wait_reason`, and is placed as soon as a matching node comes online.
+3. The pin (`nodeId`), capacity and local-policy rejection behave exactly as they do for plain sessions.
+4. Execution tasks need no account binding or login (built-in `local` account).
+5. With no AI-available node, a `reasoning` task stays `queued` (`no AI-capable node`) while independent `execution` tasks complete.
+6. `task_wait` (any/all) returns within the timeout and wakes up on change. `task_cancel` and `task_retry` work. `max_attempts` is respected, and there is no implicit retry.
+7. A session failing on a crash/SIGKILL recovers through V3 within the same attempt; it does not count as a new attempt.
+8. Tenant isolation: another tenant's owner gets `not_found` for every job and task tool.
+
+**O2b — Dependencies and cross-node artifacts**
+1. B (`dependsOn: [A]`) is `blocked` until A completes, then it runs.
+2. If A fails, B and its transitive dependents become `cancelled` with `dependency A failed`. Already-completed tasks are untouched.
+3. A runs on the Docker node and writes `out/data.json`. B runs on the Mac node and reads `inputs/A/out/data.json`. The bytes are identical, with the SHA-256 checked by the Hub when serving and by the node after download and after writing.
+4. **Negative tests**, each rejected and audited:
+   - an artifact from another job or tenant;
+   - a fetch by a node that does not own the session;
+   - an artifact id outside `spec.inputs`;
+   - tampered Hub content (served nothing);
+   - a destination `as`/`path` containing `..` or an absolute path;
+   - a symlinked destination directory planted in the workspace;
+   - an existing file with a different hash;
+   - an input above the per-file or per-task size limit;
+   - a metadata-only (non-inline) artifact (`input_not_transferable`).
+5. If the agent is killed during staging, it recovers without duplicate or partial files (V3 checkpoint).
+6. Demo extension (`npm run demo:live`): a two-task job across the Docker and Mac nodes, visible through the live API.
+
+## 15.9 Decisions (resolved in revision 3, see 15.00)
+1. The Job is the authorization scope, and tenant isolation is checked independently.
+2. There is one built-in `local` account per tenant, used only for execution tasks.
+3. Only artifacts stored in the Hub are transferred: 256 KB per file, 4 MB and 100 files per task. Authorization is checked again when inputs are resolved and when a download is served.
+4. `test:ext` runs as a separate CI job, and the default suite holds no extension tests.
+
+## 15.10 Invariants checked before implementation
+
+Each invariant below lists the mechanism that enforces it and the test that proves it.
+
+**I1. Task and session status stay consistent.**
+- *Mechanism:*
+  - A task's status is never set directly by tools. Only `syncTask(taskId)` writes it, and it computes the status from the task's dependencies and its **current** session.
+  - `syncTask` is called in the same SQLite transaction whenever a session with `task_id` changes. That happens in one place: `updateSession`/`markTerminal`. So a task can never disagree with the attempt it points at.
+- *Mapping:*
+
+  | Current session | Task status |
+  |---|---|
+  | `queued`, `assigned` | `queued` |
+  | `running`, `paused`, `resuming`, `disconnected`, `awaiting_input` | `running` |
+  | `completed` | `completed` |
+  | `failed`, `lost` | `failed`, or a new attempt if the policy allows it (I2) |
+  | `cancelled` | `cancelled` |
+
+- *Terminal tasks are final.* After the task is terminal, a late `completed` on a `lost` attempt is recorded on the session but **does not revive the task**, because its dependents may already have been cancelled.
+- *Test:* after every scenario, an invariant check walks all tasks and asserts that `status == derive(current session, deps)`.
+
+**I2. The same task never runs twice at the same time.**
+- *Database guarantee:* a partial unique index allows **at most one non-terminal session per task**:
+  `CREATE UNIQUE INDEX sessions_task_active ON sessions (task_id) WHERE task_id IS NOT NULL AND state NOT IN ('completed','failed','cancelled','lost')`.
+  A second attempt can be created only after the previous one is terminal.
+- *Partitioned nodes:* `lost` is only the Hub's inference, so the node may still be running the attempt.
+  - Automatic retries (`attempts < max_attempts`) are therefore taken **only after `failed`** (the node reported that the process ended), **never after `lost`**.
+  - A manual `task_retry` after a `lost` attempt is refused with `previous_attempt_unconfirmed` until the old node has reconnected and the Hub has confirmed the attempt is no longer held. Confirmation comes either from hello reconciliation (the node no longer reports the session) or from a cancelled/failed state event for that attempt.
+  - The owner can override this with `force: true`, and the override is audited.
+- *Tests:*
+  - inserting a second active session for the same task is rejected by the index;
+  - retrying a lost attempt is refused until confirmation;
+  - auto-retry happens after `failed` and never after `lost`.
+
+**I3. Failures propagate correctly.**
+- *Mechanism:* when a task becomes `failed` or `cancelled`, the dependent closure (computed iteratively over `depends_on`) is cancelled in the same transaction:
+  - `blocked` and `queued` dependents become `cancelled` immediately;
+  - `running` dependents are cancelled through the normal session cancel. A dependent can only be running if its dependencies completed, so in practice this only happens after a `task_retry`.
+  - Dependents that already completed are never touched.
+- `task_retry` is allowed only when every dependency is still `completed`. It does not revive cancelled dependents.
+- *Tests:* a chain A→B→C plus a sibling D (independent): A fails, so B and C are cancelled with `dependency <A> failed`, while D completes. A diamond A→{B,C}→D, where B fails: D is cancelled and C completes.
+
+**I4. Artifacts are isolated across tenants and jobs; an artifact ID is never a bearer credential.**
+- *Resolve time (Hub, when a task is queued):*
+  - each input must reference a task in the **same tenant and the same job** that is also listed in `dependsOn` and has `completed`;
+  - artifacts are taken only from that task's **completed attempt**;
+  - limits are checked;
+  - the result is a fixed list `[{artifactId, path, size, sha256}]` stored in the session spec.
+- *Serve time (`GET /node/v1/artifacts/:id?sessionId=`):* the Hub checks all of the following **again**:
+  - node token → node;
+  - the session's tenant equals the node's tenant, the session is assigned to this node and is in a live state;
+  - the artifact id is in that session's resolved `spec.inputs`;
+  - the artifact row's tenant equals the session's tenant;
+  - the artifact's session belongs to a task in the same job that is in the requesting task's `depends_on`;
+  - the stored content still hashes to the recorded sha256.
+
+  Knowing an artifact id grants nothing. Every failure returns the same 404 and is audited.
+- *Node side:* the agent verifies the SHA-256 after download and again after writing the file, and confines writes to the workspace (no symlinks, `wx`, 0600).
+- *Tests:*
+  - another tenant's node and another job's task are refused;
+  - a wrong session, an id outside the session's inputs, a terminal session, and a tampered blob are each refused;
+  - a node of the *same* tenant that is not assigned the session is refused.
+
+**I5. Reasoning tasks can never run on the `local` account.**
+- *Enforcement points (defense in depth):*
+  1. `task_create`: `kind:'reasoning'` with the local account, or with an execution-only driver, is rejected with `invalid_spec`.
+  2. Dispatch: the account picker for reasoning tasks never returns a `local` account.
+  3. Scheduler (`eligibleNodes`): a session on the local account is placeable only when its driver is in the Hub's `EXECUTION_DRIVERS` allowlist (`script-runner`), **and** never when its task is a reasoning task.
+  4. `session_create`: using the local account directly needs the owner role and an execution driver.
+  5. Agent: a `local` provider assignment is refused (`local_account_ai_driver`) unless the driver declares `kind: 'execution'`. The agent gives such sessions no model access at all: no env, no headers, no base URL.
+  6. Quota and usage events reported for local-account sessions are ignored, so the local account never has quota.
+- *Tests:* each point is tested negatively: reasoning `task_create` with the local account; a session forced onto the local account with `claude-code`/`scripted` is never placed; the agent refuses a forged assignment; a direct `session_create` on the local account by a member is refused.
