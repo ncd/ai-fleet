@@ -221,6 +221,10 @@ export class Fleet {
   }
 
   static async create(o: FleetOptions): Promise<Fleet> {
+    // Mode B is a dormant extension: only the extension suite (npm run test:ext) may build one.
+    if (o.mode === 'hub_api' && process.env.FLEET_EXT_HUB_API !== '1') {
+      throw new Error('hub_api is a disabled extension: run mode B tests with `npm run test:ext` (FLEET_EXT_HUB_API=1)');
+    }
     const f = new Fleet(o.mode);
     await f.provider.start();
     f.provider.addAccount(f.providerAccount, {
@@ -232,6 +236,7 @@ export class Fleet {
       dbPath: f.dbPath,
       masterKey: randomBytes(32),
       upstreams: { anthropic: f.provider.url },
+      extHubApi: o.mode === 'hub_api',
       ...TEST_TIMINGS.hub,
     };
     await f.startHub();

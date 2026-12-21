@@ -8,7 +8,6 @@ import { McpClient, McpCallError } from '../src/shared/mcp.ts';
 import { sleep } from '../src/shared/http.ts';
 
 // Real Hub + real Native Agents (in this process) + the script-runner driver spawning REAL python3.
-// Mode B case uses the scripted driver against the simulated provider through the real gateway.
 const HELLO = 'write hello.py\n<<<\nprint("Hello, World!")\n>>>\nrun python3 hello.py\n';
 const FOLLOW = 'write greet.py\n<<<\nimport sys\nopen("output.txt", "w").write("Hello, " + sys.argv[1] + "\\n")\nprint("wrote output.txt")\n>>>\nrun python3 greet.py "AI Fleet"\n';
 const rejects = (p: Promise<unknown>, code: string) => assert.rejects(p, (e: unknown) => e instanceof McpCallError && e.code === code);
@@ -176,43 +175,21 @@ describe('agent configuration edge cases', () => {
     }
   });
 
-  it('a node without any local login (typical mode B node) still connects', async () => {
-    const f = await Fleet.create({ mode: 'hub_api', nodes: [] });
+  it('a node without any local login still connects', async () => {
+    const f = await Fleet.create({ mode: 'node_subscription', nodes: [] });
     try {
       const { code } = await f.owner.call('fleet_enrollment_code_create');
       const { NodeAgent } = await import('../src/agent/agent.ts');
       const { ScriptedDriver } = await import('../src/agent/drivers/scripted.ts');
       const { token } = await NodeAgent.enroll(f.hubUrl, code, 'no-logins');
       const agent = new NodeAgent({ hubUrl: f.hubUrl, token, name: 'no-logins', localAccounts: undefined, drivers: { scripted: new ScriptedDriver() },
-        policy: { allowedModes: ['hub_api'], agents: ['scripted'], workspaceRoots: [f.workspaceRoot], maxConcurrency: 1 }, pollWaitMs: 100, retryMs: 50, flushMs: 20 });
+        policy: { allowedModes: ['node_subscription'], agents: ['scripted'], workspaceRoots: [f.workspaceRoot], maxConcurrency: 1 }, pollWaitMs: 100, retryMs: 50, flushMs: 20 });
       await agent.start();
       try {
         await f.waitFor(async () => (await f.owner.call<any[]>('fleet_nodes_list')).find((n) => n.name === 'no-logins' && n.online), 'node online');
       } finally {
         await agent.stop();
       }
-    } finally {
-      await f.teardown();
-    }
-  });
-});
-
-describe('interactive sessions — mode B (hub_api) gateway tokens', () => {
-  it('each new turn gets a fresh gateway token; the previous one is revoked', async () => {
-    const f = await Fleet.create({ mode: 'hub_api' });
-    try {
-      const s = await f.owner.call('session_create', { accountId: f.accountId, spec: f.spec({ steps: 2, interactive: true } as any) });
-      await f.waitState(s.id, 'awaiting_input');
-      const firstToken = (f.agent('node-1') as any).sessions.get(s.id).assignment.gatewayToken;
-      const probe = (t: string) => fetch(`${f.hubUrl}/gateway/anthropic/v1/messages`, { method: 'POST', headers: { authorization: `Bearer ${t}`, 'content-type': 'application/json' }, body: '{}' });
-      assert.equal((await probe(firstToken)).status, 401, 'token revoked while waiting for input');
-      const { instruction } = await f.owner.call('session_send', { sessionId: s.id, text: 'summarize' });
-      await waitInstruction(f, s.id, instruction.id, 'acknowledged');
-      const t2 = await f.waitState(s.id, 'awaiting_input');
-      assert.match(t2.summary, /follow-up handled: summarize/);
-      const secondToken = (f.agent('node-1') as any).sessions.get(s.id).assignment.gatewayToken;
-      assert.notEqual(secondToken, firstToken);
-      assert.equal(f.provider.callsFor(f.providerAccount, 200).length, 3, '2 steps + 1 follow-up call, all through the gateway');
     } finally {
       await f.teardown();
     }

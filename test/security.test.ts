@@ -22,7 +22,7 @@ describe('tenant isolation', () => {
   let sessionId: string;
 
   before(async () => {
-    f = await Fleet.create({ mode: 'hub_api' });
+    f = await Fleet.create({ mode: 'node_subscription' });
     const boot = f.hub.bootstrapTenant('neighbour', 'neighbour@example.com');
     other = new McpClient(`${f.hubUrl}/mcp`, boot.token);
     const { code } = await other.call('fleet_enrollment_code_create');
@@ -32,7 +32,7 @@ describe('tenant isolation', () => {
     otherNode = new NodeAgent({
       hubUrl: f.hubUrl, token: enrolled.token, name: 'neighbour-node',
       drivers: { scripted: new ScriptedDriver() },
-      policy: { allowedModes: ['hub_api', 'node_subscription'], agents: ['scripted'], workspaceRoots: ['/'], maxConcurrency: 8 },
+      policy: { allowedModes: ['node_subscription'], agents: ['scripted'], workspaceRoots: ['/'], maxConcurrency: 8 },
       pollWaitMs: 100, retryMs: 50, flushMs: 20,
     });
     await otherNode.start();
@@ -83,26 +83,26 @@ describe('least privilege', () => {
   });
   after(async () => f.teardown());
 
-  it('keeps token kinds apart (user ≠ node ≠ gateway)', async () => {
+  it('keeps token kinds apart (user ≠ node); the disabled gateway does not exist', async () => {
     const nodeToken = f.agent('node-1').opts.token;
     assert.equal((await post(`${f.hubUrl}/mcp`, nodeToken, { jsonrpc: '2.0', id: 1, method: 'tools/list' })).status, 401);
     assert.equal((await fetch(`${f.hubUrl}/node/v1/commands`, { headers: { authorization: `Bearer ${f.ownerToken}` } })).status, 401);
-    assert.equal((await post(`${f.hubUrl}/gateway/anthropic/v1/messages`, f.ownerToken, {})).status, 401);
-    assert.equal((await post(`${f.hubUrl}/gateway/anthropic/v1/messages`, nodeToken, {})).status, 401);
+    assert.equal((await post(`${f.hubUrl}/gateway/anthropic/v1/messages`, f.ownerToken, {})).status, 404);
+    assert.equal((await post(`${f.hubUrl}/gateway/anthropic/v1/messages`, nodeToken, {})).status, 404);
   });
 
   it('restricts admin operations to owners and personal subscriptions to their owner', async () => {
     const member = f.hub.addUser(f.tenantId, 'member@example.com', 'member');
     const m = new McpClient(`${f.hubUrl}/mcp`, member.token);
     await rejects(m.call('fleet_enrollment_code_create'), 'forbidden');
-    await rejects(m.call('account_register', { provider: 'anthropic', mode: 'hub_api', label: 'x', secret: 'sk' }), 'forbidden');
+    await rejects(m.call('account_register', { provider: 'anthropic', mode: 'node_subscription', label: 'x' }), 'forbidden');
     await rejects(m.call('session_create', { accountId: f.accountId, spec: f.spec() }), 'account_scope_violation');
   });
 
   it('never accepts subscription secrets and caps subscription concurrency', async () => {
     await rejects(f.owner.call('account_register', { provider: 'anthropic', mode: 'node_subscription', label: 'x', secret: 'oauth-token' }), 'secret_not_allowed');
     await rejects(f.owner.call('account_register', { provider: 'anthropic', mode: 'node_subscription', label: 'x', policy: { maxConcurrentSessions: 10 } }), 'policy_violation');
-    await rejects(f.owner.call('account_register', { provider: 'anthropic', mode: 'hub_api', label: 'x' }), 'secret_required');
+    await rejects(f.owner.call('account_register', { provider: 'anthropic', mode: 'hub_api', label: 'x', secret: 'sk' }), 'extension_disabled');
   });
 
   it('enrollment codes are single-use', async () => {
@@ -153,7 +153,7 @@ describe('least privilege', () => {
 
 describe('local execution policy (enforced on the node)', () => {
   it('rejects disallowed workspaces and the Hub reschedules to a node that allows them', async () => {
-    const f = await Fleet.create({ mode: 'hub_api', nodes: [{ name: 'strict' }, { name: 'lenient' }] });
+    const f = await Fleet.create({ mode: 'node_subscription', nodes: [{ name: 'strict' }, { name: 'lenient' }] });
     try {
       const strict = f.agent('strict');
       const lenient = f.agent('lenient');
@@ -182,41 +182,6 @@ describe('local execution policy (enforced on the node)', () => {
       const done = await f.waitState(s.id, 'failed');
       assert.equal(done.error, 'no_eligible_node_after_policy_rejections');
       assert.equal(f.provider.calls.length, 0);
-    } finally {
-      await f.teardown();
-    }
-  });
-
-  it('never offers a mode the node does not allow', async () => {
-    const f = await Fleet.create({ mode: 'hub_api', nodes: [{ name: 'subs-only', policy: { allowedModes: ['node_subscription'] } }] }).catch((e) => e);
-    // Fleet.create waits for modes to be reported; a node allowing only another mode still reports it.
-    if (f instanceof Error) throw f;
-    try {
-      const s = await f.owner.call('session_create', { accountId: f.accountId, spec: f.spec() });
-      await sleep(300);
-      assert.equal((await f.session(s.id)).state, 'queued');
-      assert.deepEqual(f.hub.store.all(`SELECT id FROM commands WHERE session_id = ?`, s.id), []);
-    } finally {
-      await f.teardown();
-    }
-  });
-});
-
-describe('hub_api budget', () => {
-  it('pauses on budget exhaustion and does not auto-resume', async () => {
-    const f = await Fleet.create({ mode: 'hub_api', quota: { budgetUsd: 0.0005 } });
-    try {
-      // Each simulated call costs (12*3 + 8*15)/1e6 = $0.000156 → the 4th call exceeds the budget.
-      const s = await f.owner.call('session_create', { accountId: f.accountId, spec: f.spec({ steps: 10 }) });
-      const paused = await f.waitState(s.id, 'paused');
-      assert.equal(paused.pauseReason, 'quota');
-      const acc = (await f.owner.call<any[]>('accounts_list')).find((a) => a.id === f.accountId);
-      assert.equal(acc.quota.status, 'exhausted');
-      assert.equal(acc.quota.resetAt, null);
-      assert.equal(acc.quota.source, 'hub_budget');
-      assert.ok(acc.spentUsd >= 0.0005 && acc.spentUsd < 0.001);
-      await sleep(500);
-      assert.equal((await f.session(s.id)).state, 'paused');
     } finally {
       await f.teardown();
     }

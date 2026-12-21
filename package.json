@@ -3,15 +3,16 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "AI Fleet prototype: Hub, Native Node Agent, MCP, A/B execution modes",
+  "description": "AI Fleet prototype: Hub, Native Node Agent, Fleet MCP (mode A); mode B is a disabled extension",
   "engines": {
     "node": ">=24"
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p .",
-    "test": "node --disable-warning=ExperimentalWarning --test --test-reporter=spec \"test/**/*.test.ts\"",
+    "test": "node --disable-warning=ExperimentalWarning --test --test-reporter=spec \"test/*.test.ts\"",
+    "test:ext": "FLEET_EXT_HUB_API=1 node --disable-warning=ExperimentalWarning --test --test-reporter=spec \"test/ext/*.test.ts\"",
     "check": "npm run typecheck && npm test",
-    "ab-eval": "node --disable-warning=ExperimentalWarning scripts/ab-eval.ts",
+    "ab-eval": "FLEET_EXT_HUB_API=1 node --disable-warning=ExperimentalWarning scripts/ab-eval.ts",
     "hub": "node --disable-warning=ExperimentalWarning src/hub/main.ts",
     "agent": "node --disable-warning=ExperimentalWarning src/agent/main.ts",
     "ui": "node --disable-warning=ExperimentalWarning scripts/serve-ui.ts",

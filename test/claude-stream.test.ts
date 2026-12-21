@@ -3,13 +3,9 @@ import assert from 'node:assert/strict';
 import { readFileSync, mkdtempSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { ClaudeCodeDriver, parseStreamJsonLine, type StreamJsonEvent } from '../src/agent/drivers/claude-code.ts';
-import type { DriverContext } from '../src/agent/driver.ts';
-import type { ExecutionMode, QuotaStatus } from '../src/shared/types.ts';
+import { fixture, runDriver } from './helpers/claude-driver.ts';
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-const fixture = (name: string) => path.join(here, 'fixtures', 'claude-stream', `${name}.jsonl`);
 const parseAll = (name: string) =>
   readFileSync(fixture(name), 'utf8').split('\n').filter(Boolean).map(parseStreamJsonLine).filter((e): e is StreamJsonEvent => e !== null);
 
@@ -52,22 +48,6 @@ describe('stream-json parsing (fixtures sanitized from real Claude Code 2.1.353 
   });
 });
 
-// ───────── driver end-to-end against a fake CLI that replays fixtures ─────────
-const fakeCli = path.join(here, 'fixtures', 'fake-claude.mjs');
-
-function runDriver(fix: string, mode: ExecutionMode, cliOpts: string[] = [], extra: Partial<DriverContext> = {}) {
-  const workspace = mkdtempSync(path.join(tmpdir(), 'fleet-drv-'));
-  const seen = { progress: [] as string[], usage: [] as unknown[], quota: [] as QuotaStatus[] };
-  const ctx: DriverContext = {
-    sessionId: 's1', mode, spec: { agent: 'claude-code', workspace, prompt: 'test' }, checkpoint: undefined,
-    access: { baseUrl: '', headers: {}, env: {}, viaHub: mode === 'hub_api' }, fetch,
-    progress: (t) => seen.progress.push(t), usage: (u) => seen.usage.push(u), quotaStatus: (q) => seen.quota.push(q),
-    stopRequested: () => null, pauseReason: () => 'user', ...extra,
-  };
-  const driver = new ClaudeCodeDriver({ bin: process.execPath, binArgs: [fakeCli, fix, ...cliOpts] });
-  return driver.run(ctx).then((outcome) => ({ outcome, seen }));
-}
-
 describe('ClaudeCodeDriver end-to-end (fake CLI, no quota)', () => {
   it('completes, reports progress, cache-aware usage and proactive quota status', async () => {
     const { outcome, seen } = await runDriver(fixture('complete'), 'node_subscription');
@@ -82,11 +62,6 @@ describe('ClaudeCodeDriver end-to-end (fake CLI, no quota)', () => {
     const { outcome } = await runDriver(fixture('complete'), 'node_subscription', ['--api-key-source=ANTHROPIC_API_KEY', '--delay-ms=30']);
     assert.equal(outcome.kind, 'failed');
     assert.match(outcome.kind === 'failed' ? outcome.error : '', /^api_key_in_use: .*ANTHROPIC_API_KEY/);
-  });
-
-  it('mode B accepts an API key source (the hub gateway token is expected there)', async () => {
-    const { outcome } = await runDriver(fixture('complete'), 'hub_api', ['--api-key-source=ANTHROPIC_AUTH_TOKEN']);
-    assert.equal(outcome.kind, 'completed');
   });
 
   it('an interactive follow-up resumes the same conversation with the instruction as the prompt', async () => {
@@ -113,16 +88,8 @@ describe('ClaudeCodeDriver end-to-end (fake CLI, no quota)', () => {
     assert.ok(existsSync(workspace), 'workspace created before spawning');
   });
 
-  it('mode B runs the CLI with an empty per-session config dir and only the gateway token; mode A gets neither', async () => {
+  it('mode A gives the CLI neither a config dir override, a base URL nor any API credential', async () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'fleet-env-'));
-    const envB = path.join(dir, 'b.json');
-    const b = await runDriver(fixture('complete'), 'hub_api', [`--record-env=${envB}`],
-      { access: { baseUrl: 'http://hub/gateway/anthropic', headers: {}, env: { ANTHROPIC_BASE_URL: 'http://hub/gateway/anthropic', ANTHROPIC_AUTH_TOKEN: 'fgw_x' }, viaHub: true } });
-    assert.equal(b.outcome.kind, 'completed');
-    const rb = JSON.parse(readFileSync(envB, 'utf8'));
-    assert.match(rb.CLAUDE_CONFIG_DIR, /\.fleet-claude-config$/);
-    assert.equal(rb.hasAuthToken, true);
-    assert.equal(rb.hasApiKey, false);
     const envA = path.join(dir, 'a.json');
     process.env.ANTHROPIC_API_KEY = 'sk-must-not-reach-the-cli';
     try {

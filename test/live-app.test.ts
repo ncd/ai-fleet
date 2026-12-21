@@ -45,6 +45,7 @@ describe('Hub serves the LIVE PWA', () => {
     assert.equal(page.headers['x-content-type-options'], 'nosniff');
     const cfg = await raw(url, '/app/config.json');
     assert.deepEqual(JSON.parse(cfg.body).mode, 'live');
+    assert.deepEqual(JSON.parse(cfg.body).extensions, [], 'mode B extension is off by default');
     assert.equal((await raw(url, '/')).headers.location, '/app/');
   });
 

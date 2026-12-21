@@ -42,6 +42,11 @@ export interface HubOptions {
   maxPollWaitMs?: number;
   /** Serve the PWA from this directory at /app/ in LIVE mode (same origin as the MCP API). */
   uiDir?: string;
+  /**
+   * Mode B (Hub-owned API credentials + gateway) is a dormant extension: off unless enabled
+   * (FLEET_EXT_HUB_API=1). When off, nothing in the Hub can use, mint or route hub_api.
+   */
+  extHubApi?: boolean;
 }
 
 export interface HubCtx {
@@ -83,6 +88,8 @@ export class Hub {
   readonly store: Store;
   url = '';
   private opts: Required<Omit<HubOptions, 'upstreams' | 'uiDir'>> & { upstreams: Record<string, string>; uiDir?: string };
+  /** Execution modes this Hub serves (hub_api only with the extension enabled). */
+  readonly modes: readonly ExecutionMode[];
   private server: http.Server | null = null;
   private timer: NodeJS.Timeout | null = null;
   private bus = new EventEmitter();
@@ -98,8 +105,10 @@ export class Hub {
       nodeTimeoutMs: 45_000,
       lostAfterMs: 10 * 60_000,
       maxPollWaitMs: 25_000,
+      extHubApi: false,
       ...opts,
     };
+    this.modes = this.opts.extHubApi ? EXECUTION_MODES : ['node_subscription'];
     // A long-poll must return well before the heartbeat timeout, or a waiting node looks offline.
     this.opts.maxPollWaitMs = Math.max(100, Math.min(this.opts.maxPollWaitMs, Math.floor(this.opts.nodeTimeoutMs / 2)));
     this.store = new Store(opts.dbPath);
@@ -158,7 +167,11 @@ export class Hub {
       return;
     }
     if (this.opts.uiDir && req.method === 'GET' && p.startsWith('/app/')) return this.serveApp(p.slice('/app/'.length), res);
-    if (p.startsWith('/gateway/')) return this.gateway(req, res, url);
+    if (p.startsWith('/gateway/')) {
+      // Disabled extension: the route does not exist (no auth probe, no token check).
+      if (!this.opts.extHubApi) throw new HttpError(404, 'not_found');
+      return this.gateway(req, res, url);
+    }
     if (p === '/mcp') return this.mcp(req, res);
     if (p === '/node/v1/enroll' && req.method === 'POST') return sendJson(res, 200, this.enroll(await readJson(req)));
     if (p.startsWith('/node/v1/')) {
@@ -184,7 +197,7 @@ export class Hub {
       'x-frame-options': 'DENY',
       'content-security-policy': "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; manifest-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
     };
-    if (rel === 'config.json') return sendJson(res, 200, { mode: 'live', hub: { version: '0.2.0' } }, security);
+    if (rel === 'config.json') return sendJson(res, 200, { mode: 'live', hub: { version: '0.2.0' }, extensions: this.opts.extHubApi ? ['hub_api'] : [] }, security);
     const root = await realpath(this.opts.uiDir!);
     let decoded: string;
     try { decoded = decodeURIComponent(rel || 'index.html'); } catch { throw new HttpError(400, 'bad_path'); }
@@ -261,7 +274,7 @@ export class Hub {
   }
 
   private hello(node: NodeRow, body: NodeHello): { nodeId: string } {
-    const caps = sanitizeCapabilities(body.capabilities);
+    const caps = sanitizeCapabilities(body.capabilities, this.modes);
     const reported = new Map((Array.isArray(body.sessions) ? body.sessions : []).map((s) => [String(s.sessionId), {
       state: s.state === 'paused' ? 'paused' as const : s.state === 'idle' ? 'idle' as const : 'running' as const,
       pauseReason: PAUSE_REASONS.includes(s.pauseReason as string) ? (s.pauseReason as string) : 'user',
@@ -575,6 +588,7 @@ export class Hub {
       const now = Date.now();
       // 1) Resume paused sessions that want to run (quota pauses resume automatically; user pauses do not).
       for (const s of this.store.all<SessionRow>(`SELECT * FROM sessions WHERE state = 'paused' AND desired = 'running' AND node_id IS NOT NULL ORDER BY updated_at`)) {
+        if (!this.modes.includes(s.mode)) continue;
         const a = this.account(s.account_id);
         const node = this.store.get<NodeRow>('SELECT * FROM nodes WHERE id = ?', s.node_id!);
         if (!node || node.online === 0 || this.accountBlocked(a, now)) continue;
@@ -586,6 +600,10 @@ export class Hub {
       }
       // 2) Place queued sessions. A session never changes account (no silent account switching).
       for (const s of this.store.all<SessionRow>(`SELECT * FROM sessions WHERE state = 'queued' AND desired = 'running' ORDER BY created_at`)) {
+        if (!this.modes.includes(s.mode)) {
+          this.waitingEvent(s, 'hub_api extension disabled');
+          continue;
+        }
         const a = this.account(s.account_id);
         if (this.accountBlocked(a, now) || !this.accountHasCapacity(a)) continue;
         const spec = JSON.parse(s.spec) as SessionSpec;
@@ -643,7 +661,11 @@ export class Hub {
       return !!(l && l.login && !l.login.eligible);
     });
     if (!unverified.length) return;
-    const reason = `no online node with a verified subscription login for ${a.label} (${unverified.map((n) => n.name).join(', ')}: not logged in or not a subscription login)`;
+    this.waitingEvent(s, `no online node with a verified subscription login for ${a.label} (${unverified.map((n) => n.name).join(', ')}: not logged in or not a subscription login)`);
+  }
+
+  /** A `waiting` event, once per distinct reason. */
+  private waitingEvent(s: SessionRow, reason: string): void {
     const last = this.store.get<{ data: string }>(`SELECT data FROM events WHERE session_id = ? AND type = 'waiting' ORDER BY id DESC LIMIT 1`, s.id);
     if (!last || JSON.parse(last.data).reason !== reason) this.hubEvent(s, 'waiting', { reason });
   }
@@ -663,6 +685,7 @@ export class Hub {
   }
 
   private issueGatewayToken(s: SessionRow): string {
+    if (!this.opts.extHubApi) throw new Error('hub_api extension disabled: no gateway token may be minted');
     this.revokeGatewayTokens(s.id);
     const token = newToken('fgw');
     this.store.run('INSERT INTO tokens (hash, kind, tenant_id, subject_id, scope, expires_at) VALUES (?,?,?,?,?,?)',
@@ -797,6 +820,7 @@ export class Hub {
     requireOwner(ctx);
     const mode = args.mode as ExecutionMode;
     if (!EXECUTION_MODES.includes(mode)) throw new ToolError('invalid_mode');
+    if (!this.modes.includes(mode)) throw new ToolError('extension_disabled', 'hub_api (Hub-owned API credentials) is a disabled extension; set FLEET_EXT_HUB_API=1 to enable it.');
     if (!args.provider || !/^[a-z0-9_-]+$/.test(args.provider)) throw new ToolError('invalid_provider');
     if (!args.label) throw new ToolError('invalid_label');
     const policy = normalizePolicy(mode, args.policy);
@@ -845,6 +869,7 @@ export class Hub {
 
   createSession(ctx: HubCtx, args: { accountId?: string; spec?: Partial<SessionSpec>; nodeId?: string }) {
     const a = this.accountFor(ctx, String(args.accountId));
+    if (!this.modes.includes(a.mode)) throw new ToolError('extension_disabled', `${a.mode} is a disabled extension`);
     if (a.scope === 'personal' && a.owner_user_id !== ctx.userId) {
       throw new ToolError('account_scope_violation', 'Personal subscription accounts can only be used by their owner.');
     }
@@ -939,7 +964,7 @@ export class Hub {
   private deliverNextInstruction(s: SessionRow): void {
     if (s.state !== 'awaiting_input' || !s.node_id) return;
     const next = this.store.get<InstructionRow>(`SELECT * FROM instructions WHERE session_id = ? AND state = 'queued' ORDER BY created_at LIMIT 1`, s.id);
-    if (!next) return;
+    if (!next || !this.modes.includes(s.mode)) return;
     const gatewayToken = s.mode === 'hub_api' ? this.issueGatewayToken(s) : undefined;
     this.store.run(`UPDATE instructions SET state = 'sent', sent_at = ? WHERE id = ?`, Date.now(), next.id);
     this.updateSession(s.id, { state: 'resuming' });
@@ -1117,11 +1142,11 @@ function sanitizeLogin(l: any): LoginInfo {
   };
 }
 
-function sanitizeCapabilities(c: Partial<NodeCapabilities> | undefined): NodeCapabilities {
+function sanitizeCapabilities(c: Partial<NodeCapabilities> | undefined, served: readonly ExecutionMode[]): NodeCapabilities {
   const strs = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string').slice(0, 50) : []);
   return {
     agents: strs(c?.agents),
-    modes: strs(c?.modes).filter((m): m is ExecutionMode => EXECUTION_MODES.includes(m as ExecutionMode)),
+    modes: strs(c?.modes).filter((m): m is ExecutionMode => served.includes(m as ExecutionMode)),
     localAccounts: Array.isArray(c?.localAccounts)
       ? c!.localAccounts.filter((l) => typeof l?.localRef === 'string' && typeof l?.provider === 'string').slice(0, 50)
           .map((l) => ({ localRef: l.localRef, provider: l.provider, ...(l.login && typeof l.login === 'object' ? { login: sanitizeLogin(l.login) } : {}) }))
