@@ -1,4 +1,4 @@
-import type { ExecutionMode, ModelAccess, PauseReason, QuotaSignal, SessionSpec } from '../shared/types.ts';
+import type { ExecutionMode, ModelAccess, PauseReason, QuotaSignal, QuotaStatus, SessionSpec } from '../shared/types.ts';
 
 /**
  * A driver runs one AI session (Claude Code, Codex, a scripted simulator…) until it completes,
@@ -18,11 +18,20 @@ export interface DriverContext {
   /** fetch for model calls; for hub_api it fails while the node cannot reach the Hub. */
   fetch: typeof fetch;
   progress(text: string, data?: Record<string, unknown>): void;
-  usage(u: { inputTokens: number; outputTokens: number }): void;
+  usage(u: UsageReport): void;
+  /** Proactive quota status from the CLI (e.g. Claude Code rate_limit_event). */
+  quotaStatus?(q: QuotaStatus): void;
   stopRequested(): 'pause' | 'cancel' | null;
   pauseReason(): PauseReason;
   /** Node-level MCP endpoint scoped to this session (report_progress etc.), for AI CLIs. */
   mcp?: { url: string; token: string };
+}
+
+export interface UsageReport {
+  inputTokens: number;
+  outputTokens: number;
+  cacheCreationTokens?: number;
+  cacheReadTokens?: number;
 }
 
 export type DriverOutcome =

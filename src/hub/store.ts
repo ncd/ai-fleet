@@ -66,6 +66,20 @@ export class Store {
     this.db = new DatabaseSync(path);
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;');
     this.db.exec(SCHEMA);
+    this.migrate();
+  }
+
+  /** Additive, idempotent migrations for databases created by older versions. */
+  private migrate(): void {
+    this.ensureColumn('accounts', 'quota_windows', 'TEXT');
+    this.ensureColumn('accounts', 'quota_windows_at', 'INTEGER');
+    this.ensureColumn('usage', 'cache_creation_tokens', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('usage', 'cache_read_tokens', 'INTEGER NOT NULL DEFAULT 0');
+  }
+
+  private ensureColumn(table: string, column: string, ddl: string): void {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+    if (!cols.some((c) => c.name === column)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`);
   }
 
   get<T>(sql: string, ...params: SQLInputValue[]): T | undefined {

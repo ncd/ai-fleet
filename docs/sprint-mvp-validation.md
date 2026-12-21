@@ -57,7 +57,7 @@ Commit the existing prototype unchanged (docs, `src/`, `test/`, scripts).
 - **AC:** typecheck 0 errors; tests unchanged and green; runtime dependencies still zero;
   workflow lints locally (it can only *run* once a GitHub remote exists).
 
-### V2 — Spike #1 findings, no quota needed (task 1, part a) · M
+### V2 — Spike #1 findings, no quota needed (task 1, part a) · M — **done**
 - Parse `rate_limit_event` → agent `quota` event `{kind:'status', windows:[{name, utilization,
   resetsAt, status}]}`. Hub stores per-account window utilization; scheduler holds new
   starts/resumes when any window is `status != allowed` or `utilization ≥ threshold`
@@ -69,6 +69,12 @@ Commit the existing prototype unchanged (docs, `src/`, `test/`, scripts).
   keys replaced).
 - **AC:** fixture-driven parser tests; Hub test: utilization 0.96 → new session stays queued and
   `accounts_list` shows windows; status `allowed` again → it starts; all existing tests green.
+- **Result:** all AC met; 52/52 tests (3 consecutive runs), typecheck clean. Additions beyond the AC:
+  a fake-CLI harness runs the real `ClaudeCodeDriver` against the fixtures without quota; a
+  rejected window pauses running sessions until its reset time; a node can never clear an
+  exhaustion by reporting "allowed"; additive DB migration for existing hubs. Found and fixed:
+  a window with `utilization: null` was read as 0% (would have unblocked an account).
+  Also observed: `--resume` keeps the same native session id (fixture `pause-resume`).
 
 ### V3 — Durable Native Agent state (task 2) · L
 - `stateDir` (0700) with a local SQLite file (0600): `sessions` (assignment **without** gateway

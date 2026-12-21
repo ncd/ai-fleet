@@ -49,7 +49,8 @@ export type QuotaSource =
   | 'hub_window'
   | 'hub_budget'
   | 'manual'
-  | 'reset_elapsed';
+  | 'reset_elapsed'
+  | 'cli_status';
 
 export interface QuotaSignal {
   kind: 'exhausted' | 'available';
@@ -68,8 +69,26 @@ export interface QuotaWindow {
   maxRequests?: number;
 }
 
+/** Proactive quota status reported by a CLI (Claude Code `rate_limit_event`), per account window. */
+export interface QuotaWindowStatus {
+  name: string;
+  /** 0..1 (can exceed 1 when over the limit). */
+  utilization: number;
+  /** Epoch ms. */
+  resetsAt?: number;
+  /** e.g. allowed, allowed_warning, rejected. */
+  status: string;
+}
+export interface QuotaStatus {
+  status: string;
+  windows: QuotaWindowStatus[];
+  source: 'cli_rate_limit_event';
+}
+
 export interface QuotaPolicy {
   windows: QuotaWindow[];
+  /** Hold new starts/resumes when a reported window reaches this utilization (default 0.95). */
+  pauseAtUtilization?: number;
   /** Cool-down used when the provider gives no reset signal at all. */
   fallbackCooldownMs: number;
   maxConcurrentSessions: number;

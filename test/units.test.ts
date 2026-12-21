@@ -90,10 +90,10 @@ describe('mcp server', () => {
 
 describe('claude code driver helpers', () => {
   it('parses stream-json lines', () => {
-    assert.deepEqual(parseStreamJsonLine('{"type":"system","subtype":"init","session_id":"abc"}'), { kind: 'init', sessionId: 'abc' });
+    assert.deepEqual(parseStreamJsonLine('{"type":"system","subtype":"init","session_id":"abc","apiKeySource":"none","model":"m"}'), { kind: 'init', sessionId: 'abc', apiKeySource: 'none', model: 'm' });
     assert.deepEqual(parseStreamJsonLine('{"type":"assistant","message":{"content":[{"type":"text","text":"Working on it"}]}}'), { kind: 'text', text: 'Working on it' });
-    const r = parseStreamJsonLine('{"type":"result","subtype":"success","is_error":false,"result":"Done","session_id":"abc","total_cost_usd":0.12,"usage":{"input_tokens":10,"output_tokens":5}}');
-    assert.deepEqual(r, { kind: 'result', isError: false, text: 'Done', sessionId: 'abc', costUsd: 0.12, usage: { inputTokens: 10, outputTokens: 5 } });
+    const r = parseStreamJsonLine('{"type":"result","subtype":"success","is_error":false,"result":"Done","session_id":"abc","total_cost_usd":0.12,"terminal_reason":"completed","usage":{"input_tokens":10,"output_tokens":5,"cache_creation_input_tokens":7,"cache_read_input_tokens":900}}');
+    assert.deepEqual(r, { kind: 'result', isError: false, interrupted: false, terminalReason: 'completed', text: 'Done', sessionId: 'abc', costUsd: 0.12, usage: { inputTokens: 10, outputTokens: 5, cacheCreationTokens: 7, cacheReadTokens: 900 } });
     assert.equal(parseStreamJsonLine('not json'), null);
     assert.ok(looksRateLimited('Claude usage limit reached|1767000000'));
     assert.ok(!looksRateLimited('All tests pass'));

@@ -19,6 +19,7 @@ import {
   type QuotaPolicy,
   type QuotaSignal,
   type QuotaSource,
+  type QuotaWindowStatus,
   type SessionSpec,
   type SessionState,
 } from '../shared/types.ts';
@@ -51,7 +52,7 @@ interface AccountRow {
   id: string; tenant_id: string; provider: string; mode: ExecutionMode; scope: 'personal' | 'tenant';
   owner_user_id: string | null; label: string; secret_enc: string | null; policy: string;
   quota_status: 'available' | 'exhausted'; quota_reset_at: number | null; quota_source: QuotaSource | null;
-  spent_usd: number;
+  spent_usd: number; quota_windows: string | null; quota_windows_at: number | null;
 }
 interface SessionRow {
   id: string; tenant_id: string; created_by: string; account_id: string; mode: ExecutionMode;
@@ -316,10 +317,11 @@ export class Hub {
     if (Number(ins.changes) === 0) return false; // duplicate delivery (retry after timeout / reconnect)
 
     if (e.type === 'state') this.onNodeState(s, data);
+    else if (e.type === 'quota' && data.kind === 'status') this.onQuotaStatus(s.account_id, sanitizeWindows(data.windows), `node:${node.id}`);
     else if (e.type === 'quota') this.onQuotaSignal(s.account_id, sanitizeSignal(data), `node:${node.id}`);
     else if (e.type === 'usage' && s.mode === 'node_subscription') {
-      this.store.run('INSERT INTO usage (account_id, session_id, input_tokens, output_tokens, cost_usd, ts) VALUES (?,?,?,?,NULL,?)',
-        s.account_id, s.id, toInt(data.inputTokens), toInt(data.outputTokens), Date.now());
+      this.store.run('INSERT INTO usage (account_id, session_id, input_tokens, output_tokens, cost_usd, ts, cache_creation_tokens, cache_read_tokens) VALUES (?,?,?,?,NULL,?,?,?)',
+        s.account_id, s.id, toInt(data.inputTokens), toInt(data.outputTokens), Date.now(), toInt(data.cacheCreationTokens), toInt(data.cacheReadTokens));
     }
     return true;
   }
@@ -394,6 +396,34 @@ export class Hub {
     }
   }
 
+  /**
+   * Proactive per-window status from a CLI (mode A). Stored per ACCOUNT (any node may report it).
+   * A `rejected` window is an exhaustion signal; a high utilization only holds NEW work (running
+   * sessions continue until the provider says stop). A node can never clear an exhaustion this way.
+   */
+  onQuotaStatus(accountId: string, windows: QuotaWindowStatus[], reporter: string): void {
+    const a = this.store.get<AccountRow>('SELECT * FROM accounts WHERE id = ?', accountId);
+    if (!a || windows.length === 0) return;
+    const now = Date.now();
+    this.store.run('UPDATE accounts SET quota_windows = ?, quota_windows_at = ? WHERE id = ?', JSON.stringify(windows), now, accountId);
+    const rejected = windows.filter((w) => w.status === 'rejected');
+    if (rejected.length) {
+      const resetAt = Math.max(...rejected.map((w) => w.resetsAt ?? 0)) || undefined;
+      this.onQuotaSignal(accountId, { kind: 'exhausted', resetAt, source: 'cli_status', raw: `rate_limit_event ${rejected.map((w) => w.name).join(',')} rejected` }, reporter);
+    }
+  }
+
+  /** Why an account may not take NEW work right now (null = it may). */
+  accountBlocked(a: AccountRow, now = Date.now()): string | null {
+    if (!isAvailable(quotaOf(a), now)) return 'exhausted';
+    const threshold = (JSON.parse(a.policy) as QuotaPolicy).pauseAtUtilization ?? 0.95;
+    for (const w of liveWindows(a, now)) {
+      if (w.status !== 'allowed' && w.status !== 'allowed_warning') return `window ${w.name} ${w.status}`;
+      if (w.utilization >= threshold) return `window ${w.name} at ${Math.round(w.utilization * 100)}% (pause at ${Math.round(threshold * 100)}%)`;
+    }
+    return null;
+  }
+
   // ───────────────────────────── scheduler & timers ─────────────────────────────
 
   private tickSafe(): void {
@@ -433,7 +463,7 @@ export class Hub {
       for (const s of this.store.all<SessionRow>(`SELECT * FROM sessions WHERE state = 'paused' AND desired = 'running' AND node_id IS NOT NULL ORDER BY updated_at`)) {
         const a = this.account(s.account_id);
         const node = this.store.get<NodeRow>('SELECT * FROM nodes WHERE id = ?', s.node_id!);
-        if (!node || node.online === 0 || !isAvailable(quotaOf(a), now)) continue;
+        if (!node || node.online === 0 || this.accountBlocked(a, now)) continue;
         if (!this.accountHasCapacity(a) || !this.nodeHasCapacity(node)) continue;
         const gatewayToken = s.mode === 'hub_api' ? this.issueGatewayToken(s) : undefined;
         this.updateSession(s.id, { state: 'resuming' });
@@ -443,7 +473,7 @@ export class Hub {
       // 2) Place queued sessions. A session never changes account (no silent account switching).
       for (const s of this.store.all<SessionRow>(`SELECT * FROM sessions WHERE state = 'queued' AND desired = 'running' ORDER BY created_at`)) {
         const a = this.account(s.account_id);
-        if (!isAvailable(quotaOf(a), now) || !this.accountHasCapacity(a)) continue;
+        if (this.accountBlocked(a, now) || !this.accountHasCapacity(a)) continue;
         const spec = JSON.parse(s.spec) as SessionSpec;
         const candidates = this.eligibleNodes(s, a, spec, true);
         if (candidates.length === 0) {
@@ -816,7 +846,10 @@ export class Hub {
     return {
       id: a.id, provider: a.provider, mode: a.mode, scope: a.scope, ownerUserId: a.owner_user_id, label: a.label,
       policy: JSON.parse(a.policy) as QuotaPolicy,
-      quota: { status: q.status, available: isAvailable(q, now), resetAt: q.resetAt, source: q.source },
+      quota: {
+        status: q.status, available: isAvailable(q, now), resetAt: q.resetAt, source: q.source,
+        windows: liveWindows(a, now), windowsReportedAt: a.quota_windows_at, blockedForNewWork: this.accountBlocked(a, now),
+      },
       spentUsd: a.spent_usd, activeSessions: active,
     };
   }
@@ -887,13 +920,45 @@ function sanitizeSignal(d: Record<string, unknown>): QuotaSignal {
   return sig;
 }
 
+/** Reported windows that have not reset yet (a window past its resetsAt is stale and ignored). */
+function liveWindows(a: AccountRow, now: number): QuotaWindowStatus[] {
+  if (!a.quota_windows) return [];
+  try {
+    return (JSON.parse(a.quota_windows) as QuotaWindowStatus[]).filter((w) => w.resetsAt === undefined || w.resetsAt > now);
+  } catch {
+    return [];
+  }
+}
+
+/** Bounded, typed copy of CLI-reported windows (nodes are not trusted to send sane values). */
+function sanitizeWindows(raw: unknown): QuotaWindowStatus[] {
+  if (!Array.isArray(raw)) return [];
+  const now = Date.now();
+  return raw.slice(0, 8).flatMap((w: any) => {
+    const name = String(w?.name ?? '');
+    // Must be a real number: JSON turns NaN into null and Number(null) is 0, which would unblock.
+    const utilization = w?.utilization;
+    if (!/^[a-z0-9_]{1,32}$/i.test(name) || typeof utilization !== 'number' || !Number.isFinite(utilization)) return [];
+    const resetsAt = Number(w?.resetsAt);
+    return [{
+      name,
+      utilization: Math.min(Math.max(utilization, 0), 2),
+      resetsAt: Number.isFinite(resetsAt) && resetsAt > now - 86_400_000 && resetsAt < now + 40 * 86_400_000 ? resetsAt : undefined,
+      status: String(w?.status ?? 'unknown').slice(0, 24),
+    }];
+  });
+}
+
 function normalizePolicy(mode: ExecutionMode, p: Partial<QuotaPolicy> | undefined): QuotaPolicy {
   const windows = Array.isArray(p?.windows)
     ? p!.windows.filter((w) => typeof w?.name === 'string' && Number(w?.durationMs) > 0)
         .map((w) => ({ name: w.name, durationMs: Number(w.durationMs), ...(w.maxRequests ? { maxRequests: Number(w.maxRequests) } : {}) }))
     : [];
+  const pause = p?.pauseAtUtilization === undefined ? 0.95 : Number(p.pauseAtUtilization);
+  if (!Number.isFinite(pause) || pause < 0.5 || pause > 1) throw new ToolError('policy_violation', 'pauseAtUtilization must be between 0.5 and 1.');
   const policy: QuotaPolicy = {
     windows,
+    pauseAtUtilization: pause,
     fallbackCooldownMs: Number(p?.fallbackCooldownMs) > 0 ? Number(p!.fallbackCooldownMs) : 15 * 60_000,
     maxConcurrentSessions: Number(p?.maxConcurrentSessions) > 0 ? Number(p!.maxConcurrentSessions) : mode === 'node_subscription' ? 2 : 8,
   };

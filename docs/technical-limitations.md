@@ -7,7 +7,7 @@ possible or reliable, not what is permitted.
 
 | # | Limitation | Affects | Consequence / mitigation |
 |---|-----------|---------|--------------------------|
-| T1 | Subscriptions have **no documented API for the remaining quota**. The only signals are what the CLI prints when a limit is hit (sometimes including a reset time) | A | Quota is reactive. Parse CLI output (`looksRateLimited`, body-text reset parsing); fall back to the account's configured cool-down; cap concurrency |
+| T1 | Subscriptions have **no documented API for the remaining quota**. Claude Code does emit an undocumented `rate_limit_event` in stream-json with per-window `utilization`, `resetsAt` and `status` (spike #1) | A | **V2:** parsed into proactive per-account windows; new work is held at `pauseAtUtilization` (default 95%), a `rejected` window pauses running sessions until its reset. Text parsing + configured cool-down remain the fallback. Undocumented → re-check on CLI upgrades (fixtures) |
 | T2 | CLI output formats are not stable contracts (stream-json fields, limit messages) | A | Parsers are isolated in the driver with unit tests; capture real fixtures in the next spike; unknown shapes fall back to `policy_fallback` |
 | T3 | Subscription limits combine several windows (e.g. a session window plus a weekly cap), and the exact sizes change | A | `QuotaPolicy.windows[]` is configuration; provider-stated resets always win over guesses (`applySignal`) |
 | T4 | API rate limits are documented through response headers: `retry-after`, `anthropic-ratelimit-*-reset` (RFC 3339), OpenAI `x-ratelimit-reset-*` (durations) | B | Parsed in `parseRateLimit`. Windows enforced by the Hub reduce how often the provider returns 429 |
@@ -25,6 +25,6 @@ possible or reliable, not what is permitted.
 | L4 | Auth: bootstrap user tokens; nodes use bearer tokens (hashed at rest); no Google OIDC; no Ed25519 device keys | Per the v0.1 security design |
 | L5 | SQLite single writer; one Hub process; no HA | Enough for tens of nodes. Postgres + standby only if Mode B must be highly available |
 | L6 | Quota pauses for *other* sessions on an exhausted account take effect at their next step boundary, not instantly | Acceptable; real CLIs get an interrupt |
-| L7 | `node_subscription` usage reporting depends on what the CLI emits | Report "unknown" honestly; no cost estimate for subscriptions |
+| L7 | `node_subscription` usage reporting depends on what the CLI emits | **V2:** cache tokens included (they dominate: e.g. 66,888 cache-read vs 6 uncached input tokens per run). No cost estimate for subscriptions |
 | L8 | Approvals, scoped orchestrator tokens and the PWA are not implemented | Gaps G3, G4, G6 in architecture-review.md |
 | L9 | ~~No typecheck~~ **Resolved in V1**: `npm run typecheck` (TypeScript 7.1.2, strict) runs locally and in GitHub Actions CI. CI only runs once the repository is pushed to a GitHub remote | — |
