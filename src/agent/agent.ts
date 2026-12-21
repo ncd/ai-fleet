@@ -339,6 +339,7 @@ export class NodeAgent {
       fetch: access.viaHub ? this.hubRoutedFetch : fetch,
       progress: (text, data) => this.emit(s, 'progress', { text, ...data }),
       usage: (u) => this.emit(s, 'usage', { ...u }),
+      artifact: (a) => this.emit(s, 'artifact', { ...a }),
       quotaStatus: (q) => this.emit(s, 'quota', { kind: 'status', status: q.status, windows: q.windows, source: q.source }),
       saveCheckpoint: (cp) => {
         s.checkpoint = cp;

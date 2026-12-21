@@ -21,12 +21,23 @@ export interface DriverContext {
   usage(u: UsageReport): void;
   /** Proactive quota status from the CLI (e.g. Claude Code rate_limit_event). */
   quotaStatus?(q: QuotaStatus): void;
+  /** Text for this turn: the instruction of an interactive follow-up (defaults to spec.prompt). */
+  input?: string;
+  /** Report a file produced by the session (content base64, omitted when too large). */
+  artifact?(a: ArtifactReport): void;
   /** Persist a resumable checkpoint as soon as it changes (durable agents survive a crash). */
   saveCheckpoint?(cp: unknown): void;
   stopRequested(): 'pause' | 'cancel' | null;
   pauseReason(): PauseReason;
   /** Node-level MCP endpoint scoped to this session (report_progress etc.), for AI CLIs. */
   mcp?: { url: string; token: string };
+}
+
+export interface ArtifactReport {
+  path: string;
+  size: number;
+  sha256: string;
+  content?: string;
 }
 
 export interface UsageReport {

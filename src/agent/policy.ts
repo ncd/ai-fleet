@@ -11,6 +11,8 @@ export interface LocalPolicy {
   agents: string[];
   workspaceRoots: string[];
   maxConcurrency: number;
+  /** Executables the script-runner driver may run (e.g. ["python3"]). */
+  commands?: string[];
   /** Extra regexes redacted from every event the node sends. */
   redactPatterns?: string[];
 }

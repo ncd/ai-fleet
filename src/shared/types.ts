@@ -129,7 +129,7 @@ export type NodeCommandPayload =
 
 export type NodeCommand = NodeCommandPayload & { id: number };
 
-export type AgentEventType = 'state' | 'progress' | 'quota' | 'usage' | 'result';
+export type AgentEventType = 'state' | 'progress' | 'quota' | 'usage' | 'result' | 'artifact';
 
 export interface AgentEvent {
   sessionId: string;
