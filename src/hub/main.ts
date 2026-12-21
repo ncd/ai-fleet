@@ -1,0 +1,41 @@
+/**
+ * Hub entry point.
+ *   FLEET_HUB_HOST              bind address (default 127.0.0.1; use the node's Tailscale IP for the tailnet)
+ *   FLEET_HUB_PORT              default 7700
+ *   FLEET_DATA_DIR              default ./.fleet (hub.db, master.key, owner.token — all 0600)
+ *   FLEET_UPSTREAM_ANTHROPIC    hub_api gateway upstream (default https://api.anthropic.com)
+ *   FLEET_BOOTSTRAP_EMAIL       first run only: create a tenant + owner, write the owner token to owner.token
+ */
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import path from 'node:path';
+import { Hub } from './hub.ts';
+
+const dataDir = path.resolve(process.env.FLEET_DATA_DIR ?? '.fleet');
+mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+const keyFile = path.join(dataDir, 'master.key');
+if (!existsSync(keyFile)) writeFileSync(keyFile, randomBytes(32).toString('base64'), { mode: 0o600 });
+
+const hub = new Hub({
+  dbPath: path.join(dataDir, 'hub.db'),
+  masterKey: Buffer.from(readFileSync(keyFile, 'utf8').trim(), 'base64'),
+  host: process.env.FLEET_HUB_HOST ?? '127.0.0.1',
+  port: Number(process.env.FLEET_HUB_PORT ?? 7700),
+  upstreams: { anthropic: process.env.FLEET_UPSTREAM_ANTHROPIC ?? 'https://api.anthropic.com' },
+});
+
+const email = process.env.FLEET_BOOTSTRAP_EMAIL;
+if (email && !hub.store.get('SELECT id FROM tenants LIMIT 1')) {
+  const { token } = hub.bootstrapTenant('default', email);
+  const tokenFile = path.join(dataDir, 'owner.token');
+  writeFileSync(tokenFile, token, { mode: 0o600 });
+  console.log(`[hub] bootstrapped owner ${email}; token written to ${tokenFile}`);
+}
+
+const url = await hub.start();
+console.log(`[hub] listening on ${url} (MCP: ${url}/mcp)`);
+for (const sig of ['SIGINT', 'SIGTERM'] as const) {
+  process.on(sig, () => {
+    hub.stop().finally(() => process.exit(0));
+  });
+}

@@ -1,0 +1,425 @@
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { randomBytes } from 'node:crypto';
+import { checkAssignment, type LocalPolicy } from './policy.ts';
+import type { DriverContext, DriverOutcome, SessionDriver } from './driver.ts';
+import { handleMcpRequest, ToolError, type McpTool } from '../shared/mcp.ts';
+import { requestToken, readJson, sendJson, sleep } from '../shared/http.ts';
+import type {
+  AgentEvent,
+  AgentEventType,
+  ModelAccess,
+  NodeCommand,
+  NodeHello,
+  PauseReason,
+  SessionAssignment,
+} from '../shared/types.ts';
+
+/**
+ * A login that lives on this node (mode A). `token`/`baseUrl` are only for simulated providers;
+ * a real CLI login (e.g. `claude login`) is referenced by localRef with no secret here at all.
+ */
+export interface LocalAccount {
+  provider: string;
+  baseUrl?: string;
+  token?: string;
+  /**
+   * Non-secret selector for a CLI login profile, e.g. { CLAUDE_CONFIG_DIR: "~/.claude-personal" }
+   * or { CODEX_HOME: … }. Credential variables are refused (see PROFILE_ENV_FORBIDDEN).
+   */
+  env?: Record<string, string>;
+}
+
+/** Env that would inject a credential instead of selecting a local login profile. */
+const PROFILE_ENV_FORBIDDEN = /(API_KEY|AUTH_TOKEN|SECRET|PASSWORD|BASE_URL)/i;
+
+export interface AgentOptions {
+  hubUrl: string;
+  token: string;
+  name: string;
+  policy: LocalPolicy;
+  drivers: Record<string, SessionDriver>;
+  localAccounts?: Record<string, LocalAccount>;
+  pollWaitMs?: number;
+  retryMs?: number;
+  flushMs?: number;
+  /** Start the node-level MCP server on 127.0.0.1 (default true). */
+  mcp?: boolean;
+}
+
+interface LocalSession {
+  id: string;
+  assignment: SessionAssignment;
+  state: 'running' | 'paused' | 'done';
+  seq: number;
+  checkpoint: unknown;
+  stopRequest: 'pause' | 'cancel' | null;
+  pauseReason: PauseReason;
+  /** Session-scoped token for the node MCP server; lets an AI CLI report only on itself. */
+  localToken: string;
+}
+
+/**
+ * Native Node Agent: a lightweight daemon, not an AI. It connects out to the Hub, enforces the
+ * local policy, starts/pauses/resumes/cancels AI sessions through drivers, and streams
+ * sequence-numbered events that survive disconnects and Hub restarts.
+ */
+export class NodeAgent {
+  readonly opts: Required<Omit<AgentOptions, 'localAccounts'>> & { localAccounts: Record<string, LocalAccount> };
+  mcpUrl = '';
+  private sessions = new Map<string, LocalSession>();
+  private outbox: AgentEvent[] = [];
+  private handled = new Set<number>();
+  private running = false;
+  private partitioned = false;
+  private helloDone = false;
+  private loops: Promise<void>[] = [];
+  private pollCtrl: AbortController | null = null;
+  private mcpServer: http.Server | null = null;
+  private redactors: RegExp[];
+
+  constructor(opts: AgentOptions) {
+    this.opts = { pollWaitMs: 20_000, retryMs: 1000, flushMs: 250, mcp: true, localAccounts: {}, ...opts };
+    this.redactors = (opts.policy.redactPatterns ?? []).map((p) => new RegExp(p, 'g'));
+  }
+
+  static async enroll(hubUrl: string, code: string, name: string): Promise<{ nodeId: string; token: string }> {
+    const res = await fetch(`${hubUrl}/node/v1/enroll`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ code, name }),
+    });
+    if (!res.ok) throw new Error(`enroll failed: ${res.status} ${await res.text()}`);
+    return (await res.json()) as { nodeId: string; token: string };
+  }
+
+  async start(): Promise<void> {
+    if (this.opts.mcp) await this.startMcp();
+    this.running = true;
+    this.loops = [this.pollLoop(), this.flushLoop()];
+  }
+
+  /** Graceful stop: flush what we can. Running drivers are asked to cancel. */
+  async stop(): Promise<void> {
+    this.running = false;
+    this.pollCtrl?.abort();
+    for (const s of this.sessions.values()) if (s.state === 'running') s.stopRequest = 'cancel';
+    await Promise.allSettled(this.loops);
+    if (this.mcpServer) {
+      const closed = new Promise<void>((r) => this.mcpServer!.close(() => r()));
+      this.mcpServer.closeAllConnections();
+      await closed;
+    }
+  }
+
+  /** Simulates losing the network path to the Hub (Tailscale down, Wi-Fi off…). */
+  setPartitioned(value: boolean): void {
+    this.partitioned = value;
+    if (value) this.pollCtrl?.abort();
+  }
+
+  sessionState(sessionId: string): LocalSession['state'] | undefined {
+    return this.sessions.get(sessionId)?.state;
+  }
+
+  /** For tests/diagnostics: the node-MCP token handed to a session's AI CLI. */
+  sessionMcpToken(sessionId: string): string | undefined {
+    return this.sessions.get(sessionId)?.localToken;
+  }
+
+  // ───────────────────────────── Hub connection ─────────────────────────────
+
+  private async hubFetch(path: string, init: RequestInit = {}): Promise<any> {
+    if (this.partitioned) throw new Error('network_partition');
+    const res = await fetch(`${this.opts.hubUrl}${path}`, {
+      ...init,
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${this.opts.token}` },
+    });
+    if (!res.ok) throw new Error(`hub_${res.status}`);
+    return res.json();
+  }
+
+  private async hello(): Promise<void> {
+    const body: NodeHello = {
+      name: this.opts.name,
+      capabilities: {
+        agents: Object.keys(this.opts.drivers).filter((a) => this.opts.policy.agents.includes(a)),
+        modes: [...this.opts.policy.allowedModes],
+        localAccounts: Object.entries(this.opts.localAccounts).map(([localRef, a]) => ({ localRef, provider: a.provider })),
+        maxConcurrency: this.opts.policy.maxConcurrency,
+      },
+      sessions: [...this.sessions.values()]
+        .filter((s) => s.state !== 'done')
+        .map((s) => ({ sessionId: s.id, state: s.state as 'running' | 'paused' })),
+    };
+    await this.hubFetch('/node/v1/hello', { method: 'POST', body: JSON.stringify(body) });
+  }
+
+  private async pollLoop(): Promise<void> {
+    while (this.running) {
+      try {
+        if (!this.helloDone) {
+          await this.hello();
+          this.helloDone = true;
+        }
+        this.pollCtrl = new AbortController();
+        const { commands } = (await this.hubFetch(`/node/v1/commands?wait=${this.opts.pollWaitMs}`, {
+          signal: this.pollCtrl.signal,
+        })) as { commands: NodeCommand[] };
+        const ids: number[] = [];
+        for (const c of commands) {
+          if (!this.handled.has(c.id)) {
+            this.handled.add(c.id);
+            this.handle(c);
+          }
+          ids.push(c.id);
+        }
+        if (ids.length) await this.hubFetch('/node/v1/commands/ack', { method: 'POST', body: JSON.stringify({ ids }) });
+      } catch {
+        this.helloDone = false;
+        if (this.running) await sleep(this.opts.retryMs);
+      }
+    }
+  }
+
+  private async flushLoop(): Promise<void> {
+    while (this.running) {
+      await sleep(this.opts.flushMs);
+      await this.flush();
+    }
+    await this.flush();
+  }
+
+  private async flush(): Promise<void> {
+    if (this.outbox.length === 0 || this.partitioned) return;
+    const batch = this.outbox.slice(0, 200);
+    try {
+      await this.hubFetch('/node/v1/events', { method: 'POST', body: JSON.stringify({ events: batch }) });
+      this.outbox.splice(0, batch.length); // only drop after the Hub acknowledged them
+    } catch {
+      this.helloDone = false;
+    }
+  }
+
+  // ───────────────────────────── commands ─────────────────────────────
+
+  private handle(c: NodeCommand): void {
+    if (c.type === 'start') {
+      const a = c.assignment;
+      if (this.sessions.has(a.sessionId)) return;
+      const s: LocalSession = {
+        id: a.sessionId, assignment: a, state: 'running', seq: 0, checkpoint: a.checkpoint,
+        stopRequest: null, pauseReason: 'user', localToken: randomBytes(18).toString('base64url'),
+      };
+      this.sessions.set(s.id, s);
+      const reason = checkAssignment(this.opts.policy, a, this.activeCount() - 1);
+      if (reason) {
+        s.state = 'done';
+        this.emit(s, 'state', { state: 'rejected', reason });
+        return;
+      }
+      this.launch(s);
+      return;
+    }
+    const s = this.sessions.get(c.sessionId);
+    if (!s) return; // unknown to this process (e.g. node restarted): hello reconciliation handles it
+    if (c.type === 'pause') {
+      if (s.state === 'running') {
+        s.stopRequest = 'pause';
+        s.pauseReason = c.reason;
+      } else if (s.state === 'paused') {
+        this.emit(s, 'state', { state: 'paused', reason: s.pauseReason, checkpoint: s.checkpoint });
+      }
+    } else if (c.type === 'resume') {
+      if (s.state === 'paused') {
+        if (c.gatewayToken) s.assignment.gatewayToken = c.gatewayToken;
+        this.launch(s);
+      } else if (s.state === 'running') {
+        this.emit(s, 'state', { state: 'running' });
+      }
+    } else if (c.type === 'cancel') {
+      if (s.state === 'running') s.stopRequest = 'cancel';
+      else if (s.state === 'paused') {
+        s.state = 'done';
+        this.emit(s, 'state', { state: 'cancelled' });
+      }
+    }
+  }
+
+  private activeCount(): number {
+    let n = 0;
+    for (const s of this.sessions.values()) if (s.state === 'running') n++;
+    return n;
+  }
+
+  private launch(s: LocalSession): void {
+    const driver = this.opts.drivers[s.assignment.spec.agent];
+    s.state = 'running';
+    s.stopRequest = null;
+    this.emit(s, 'state', { state: 'running' });
+    if (!driver) return this.finish(s, { kind: 'failed', error: 'driver_missing' });
+    let access: ModelAccess;
+    try {
+      access = this.resolveAccess(s.assignment);
+    } catch (err) {
+      return this.finish(s, { kind: 'failed', error: (err as Error).message });
+    }
+    const ctx: DriverContext = {
+      sessionId: s.id,
+      mode: s.assignment.mode,
+      spec: s.assignment.spec,
+      checkpoint: s.checkpoint,
+      access,
+      fetch: access.viaHub ? this.hubRoutedFetch : fetch,
+      progress: (text, data) => this.emit(s, 'progress', { text, ...data }),
+      usage: (u) => this.emit(s, 'usage', u),
+      stopRequested: () => s.stopRequest,
+      pauseReason: () => s.pauseReason,
+      mcp: this.mcpUrl ? { url: this.mcpUrl, token: s.localToken } : undefined,
+    };
+    driver.run(ctx).then(
+      (o) => this.finish(s, o),
+      (err) => this.finish(s, { kind: 'failed', error: String((err as Error)?.message ?? err) }),
+    );
+  }
+
+  /** Model traffic to the Hub gateway shares the Hub network path (and its partitions). */
+  private hubRoutedFetch: typeof fetch = (input, init) => {
+    if (this.partitioned) return Promise.reject(new Error('network_partition'));
+    return fetch(input, init);
+  };
+
+  /** The only place where execution modes differ on the node. */
+  private resolveAccess(a: SessionAssignment): ModelAccess {
+    if (a.mode === 'node_subscription') {
+      const local = this.opts.localAccounts[a.localRef ?? ''];
+      if (!local || local.provider !== a.provider) throw new Error('local_account_missing');
+      const env = local.env ?? {};
+      const bad = Object.keys(env).find((k) => PROFILE_ENV_FORBIDDEN.test(k));
+      if (bad) throw new Error(`local_account_env_forbidden:${bad}`);
+      return {
+        baseUrl: local.baseUrl ?? '',
+        headers: local.token ? { authorization: `Bearer ${local.token}` } : {},
+        env: { ...env }, // real CLIs use their own on-disk login, selected by profile env
+        viaHub: false,
+      };
+    }
+    if (!a.gatewayToken) throw new Error('gateway_token_missing');
+    const baseUrl = `${this.opts.hubUrl}/gateway/${a.provider}`;
+    return {
+      baseUrl,
+      headers: { authorization: `Bearer ${a.gatewayToken}` },
+      env: { ANTHROPIC_BASE_URL: baseUrl, ANTHROPIC_AUTH_TOKEN: a.gatewayToken },
+      viaHub: true,
+    };
+  }
+
+  private finish(s: LocalSession, o: DriverOutcome): void {
+    switch (o.kind) {
+      case 'completed':
+        s.state = 'done';
+        this.emit(s, 'result', { summary: o.summary });
+        this.emit(s, 'state', { state: 'completed', summary: o.summary });
+        break;
+      case 'paused':
+        s.state = 'paused';
+        s.pauseReason = o.reason;
+        s.checkpoint = o.checkpoint;
+        if (o.signal) this.emit(s, 'quota', { ...o.signal });
+        this.emit(s, 'state', { state: 'paused', reason: o.reason, checkpoint: o.checkpoint });
+        break;
+      case 'cancelled':
+        s.state = 'done';
+        this.emit(s, 'state', { state: 'cancelled' });
+        break;
+      case 'failed':
+        s.state = 'done';
+        this.emit(s, 'state', { state: 'failed', error: o.error });
+        break;
+    }
+  }
+
+  private emit(s: LocalSession, type: AgentEventType, data: Record<string, unknown>): void {
+    this.outbox.push({ sessionId: s.id, seq: ++s.seq, type, data: this.redact(data, s) as Record<string, unknown>, ts: Date.now() });
+  }
+
+  /** Never ship credentials in events: known tokens plus policy regexes. */
+  private redact(v: unknown, s: LocalSession): unknown {
+    if (typeof v === 'string') {
+      let out = v;
+      const secrets = [s.assignment.gatewayToken, s.localToken, this.opts.token,
+        ...Object.values(this.opts.localAccounts).map((a) => a.token)].filter((x): x is string => !!x && x.length >= 8);
+      for (const secret of secrets) out = out.split(secret).join('[REDACTED]');
+      for (const re of this.redactors) out = out.replace(re, '[REDACTED]');
+      return out;
+    }
+    if (Array.isArray(v)) return v.map((x) => this.redact(x, s));
+    if (v && typeof v === 'object') {
+      return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, this.redact(x, s)]));
+    }
+    return v;
+  }
+
+  // ───────────────────────────── node-level MCP server ─────────────────────────────
+
+  private nodeTools(): McpTool<{ session: LocalSession }>[] {
+    return [
+      {
+        name: 'node_info',
+        description: 'Capabilities of this node and its current load.',
+        inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+        handler: () => ({
+          name: this.opts.name,
+          agents: Object.keys(this.opts.drivers),
+          modes: this.opts.policy.allowedModes,
+          maxConcurrency: this.opts.policy.maxConcurrency,
+          activeSessions: this.activeCount(),
+        }),
+      },
+      {
+        name: 'session_report_progress',
+        description: 'Report interim progress for the calling session; streamed live to the Hub and PWA.',
+        inputSchema: {
+          type: 'object',
+          properties: { text: { type: 'string' }, percent: { type: 'number' } },
+          required: ['text'],
+          additionalProperties: false,
+        },
+        handler: (args: { text?: unknown; percent?: unknown }, ctx) => {
+          if (typeof args.text !== 'string' || !args.text) throw new ToolError('invalid_text');
+          if (ctx.session.state !== 'running') throw new ToolError('session_not_running');
+          this.emit(ctx.session, 'progress', {
+            text: args.text.slice(0, 4000),
+            ...(typeof args.percent === 'number' ? { percent: args.percent } : {}),
+            via: 'mcp',
+          });
+          return { ok: true };
+        },
+      },
+    ];
+  }
+
+  private async startMcp(): Promise<void> {
+    const tools = this.nodeTools();
+    this.mcpServer = http.createServer(async (req, res) => {
+      try {
+        if (req.url !== '/mcp') return sendJson(res, 404, { error: 'not_found' });
+        // Streamable HTTP: no server-initiated SSE stream offered → 405 on GET, per MCP spec.
+        if (req.method !== 'POST') return sendJson(res, 405, { error: 'method_not_allowed' }, { allow: 'POST' });
+        const token = requestToken(req);
+        const session = token ? [...this.sessions.values()].find((s) => s.localToken === token) : undefined;
+        if (!session) return sendJson(res, 401, { error: 'unauthenticated' });
+        const out = await handleMcpRequest(await readJson(req), tools, { session }, `ai-fleet-node:${this.opts.name}`);
+        if (out === null) {
+          res.writeHead(202).end();
+          return;
+        }
+        sendJson(res, 200, out);
+      } catch {
+        if (!res.headersSent) sendJson(res, 500, { error: 'internal_error' });
+      }
+    });
+    await new Promise<void>((r) => this.mcpServer!.listen(0, '127.0.0.1', r));
+    this.mcpUrl = `http://127.0.0.1:${(this.mcpServer.address() as AddressInfo).port}/mcp`;
+  }
+}

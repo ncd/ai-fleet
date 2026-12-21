@@ -1,0 +1,965 @@
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { EventEmitter } from 'node:events';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { Store } from './store.ts';
+import { assertMasterKey, decryptSecret, encryptSecret } from './secrets.ts';
+import { buildHubTools } from './tools.ts';
+import { applySignal, isAvailable, parseRateLimit, type QuotaState } from '../shared/quota.ts';
+import { HttpError, readJson, readRaw, requestToken, sendJson } from '../shared/http.ts';
+import { handleMcpRequest, ToolError, type McpTool } from '../shared/mcp.ts';
+import {
+  EXECUTION_MODES,
+  isTerminal,
+  type AgentEvent,
+  type ExecutionMode,
+  type NodeCapabilities,
+  type NodeCommandPayload,
+  type NodeHello,
+  type QuotaPolicy,
+  type QuotaSignal,
+  type QuotaSource,
+  type SessionSpec,
+  type SessionState,
+} from '../shared/types.ts';
+
+export interface HubOptions {
+  dbPath: string;
+  masterKey: Buffer;
+  port?: number;
+  host?: string;
+  /** provider id → upstream base URL for the hub_api gateway, e.g. { anthropic: 'https://api.anthropic.com' } */
+  upstreams?: Record<string, string>;
+  tickMs?: number;
+  /** A node with no poll for this long is offline; its sessions become `disconnected`. */
+  nodeTimeoutMs?: number;
+  /** A `disconnected` session becomes `lost` after this grace period. */
+  lostAfterMs?: number;
+  maxPollWaitMs?: number;
+}
+
+export interface HubCtx {
+  tenantId: string;
+  userId: string;
+  role: 'owner' | 'member';
+}
+
+interface TokenRow { hash: string; kind: string; tenant_id: string; subject_id: string; scope: string | null; expires_at: number | null; revoked: number }
+interface UserRow { id: string; tenant_id: string; email: string; role: 'owner' | 'member' }
+interface NodeRow { id: string; tenant_id: string; name: string; capabilities: string; online: number; last_seen_at: number | null }
+interface AccountRow {
+  id: string; tenant_id: string; provider: string; mode: ExecutionMode; scope: 'personal' | 'tenant';
+  owner_user_id: string | null; label: string; secret_enc: string | null; policy: string;
+  quota_status: 'available' | 'exhausted'; quota_reset_at: number | null; quota_source: QuotaSource | null;
+  spent_usd: number;
+}
+interface SessionRow {
+  id: string; tenant_id: string; created_by: string; account_id: string; mode: ExecutionMode;
+  node_id: string | null; state: SessionState; desired: 'running' | 'paused' | 'cancelled';
+  pause_reason: string | null; spec: string; checkpoint: string | null; rejected_by: string;
+  summary: string | null; error: string | null; created_at: number; updated_at: number; disconnected_at: number | null;
+}
+
+/** ToS guardrail: consumer subscriptions are single-person; keep their usage shaped like one person's. */
+export const SUBSCRIPTION_MAX_CONCURRENCY = 3;
+const ACTIVE = `('assigned','running','resuming')`;
+const EMPTY_CAPS: NodeCapabilities = { agents: [], modes: [], localAccounts: [], maxConcurrency: 0 };
+
+const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
+const newToken = (prefix: string) => `${prefix}_${randomBytes(24).toString('base64url')}`;
+
+export class Hub {
+  readonly store: Store;
+  url = '';
+  private opts: Required<Omit<HubOptions, 'upstreams'>> & { upstreams: Record<string, string> };
+  private server: http.Server | null = null;
+  private timer: NodeJS.Timeout | null = null;
+  private bus = new EventEmitter();
+  private tools: McpTool<HubCtx>[];
+
+  constructor(opts: HubOptions) {
+    assertMasterKey(opts.masterKey);
+    this.opts = {
+      port: 0,
+      host: '127.0.0.1',
+      upstreams: {},
+      tickMs: 1000,
+      nodeTimeoutMs: 45_000,
+      lostAfterMs: 10 * 60_000,
+      maxPollWaitMs: 25_000,
+      ...opts,
+    };
+    this.store = new Store(opts.dbPath);
+    this.bus.setMaxListeners(0);
+    this.tools = buildHubTools(this);
+  }
+
+  // ───────────────────────────── lifecycle ─────────────────────────────
+
+  async start(): Promise<string> {
+    this.server = http.createServer((req, res) => {
+      this.route(req, res).catch((err) => this.fail(res, err));
+    });
+    await new Promise<void>((resolve) => this.server!.listen(this.opts.port, this.opts.host, resolve));
+    const addr = this.server.address() as AddressInfo;
+    this.url = `http://${this.opts.host}:${addr.port}`;
+    this.timer = setInterval(() => this.tickSafe(), this.opts.tickMs);
+    return this.url;
+  }
+
+  async stop(): Promise<void> {
+    if (this.timer) clearInterval(this.timer);
+    this.bus.emit('shutdown');
+    if (this.server) {
+      const closed = new Promise<void>((r) => this.server!.close(() => r()));
+      this.server.closeAllConnections();
+      await closed;
+    }
+    this.store.close();
+  }
+
+  /** Bootstrap without OAuth (prototype). Production: Google OIDC → users row → session cookie. */
+  bootstrapTenant(name: string, ownerEmail: string): { tenantId: string; userId: string; token: string } {
+    const tenantId = randomUUID();
+    this.store.run('INSERT INTO tenants (id, name, created_at) VALUES (?,?,?)', tenantId, name, Date.now());
+    const { userId, token } = this.addUser(tenantId, ownerEmail, 'owner');
+    return { tenantId, userId, token };
+  }
+
+  addUser(tenantId: string, email: string, role: 'owner' | 'member'): { userId: string; token: string } {
+    const userId = randomUUID();
+    this.store.run('INSERT INTO users (id, tenant_id, email, role) VALUES (?,?,?,?)', userId, tenantId, email, role);
+    const token = newToken('fus');
+    this.store.run('INSERT INTO tokens (hash, kind, tenant_id, subject_id) VALUES (?,?,?,?)', sha256(token), 'user', tenantId, userId);
+    return { userId, token };
+  }
+
+  // ───────────────────────────── HTTP routing ─────────────────────────────
+
+  private async route(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const url = new URL(req.url ?? '/', 'http://hub');
+    const p = url.pathname;
+    if (p === '/healthz') return sendJson(res, 200, { ok: true });
+    if (p.startsWith('/gateway/')) return this.gateway(req, res, url);
+    if (p === '/mcp') return this.mcp(req, res);
+    if (p === '/node/v1/enroll' && req.method === 'POST') return sendJson(res, 200, this.enroll(await readJson(req)));
+    if (p.startsWith('/node/v1/')) {
+      const node = this.authNode(req);
+      if (p === '/node/v1/hello' && req.method === 'POST') return sendJson(res, 200, this.hello(node, await readJson(req)));
+      if (p === '/node/v1/commands' && req.method === 'GET') return this.pollCommands(node, url, res);
+      if (p === '/node/v1/commands/ack' && req.method === 'POST') return sendJson(res, 200, this.ackCommands(node, await readJson(req)));
+      if (p === '/node/v1/events' && req.method === 'POST') return sendJson(res, 200, this.ingestEvents(node, await readJson(req)));
+    }
+    throw new HttpError(404, 'not_found');
+  }
+
+  private fail(res: http.ServerResponse, err: unknown): void {
+    if (res.headersSent) {
+      res.destroy();
+      return;
+    }
+    if (err instanceof HttpError) return sendJson(res, err.status, { error: err.code, message: err.message });
+    console.error('[hub] internal error', err);
+    sendJson(res, 500, { error: 'internal_error' });
+  }
+
+  private authToken(req: http.IncomingMessage, kind: 'user' | 'node' | 'gateway'): TokenRow {
+    const token = requestToken(req);
+    if (!token) throw new HttpError(401, 'unauthenticated');
+    const row = this.store.get<TokenRow>('SELECT * FROM tokens WHERE hash = ? AND kind = ? AND revoked = 0', sha256(token), kind);
+    if (!row || (row.expires_at !== null && row.expires_at < Date.now())) throw new HttpError(401, 'unauthenticated');
+    return row;
+  }
+
+  private authNode(req: http.IncomingMessage): NodeRow {
+    const tok = this.authToken(req, 'node');
+    const node = this.store.get<NodeRow>('SELECT * FROM nodes WHERE id = ? AND tenant_id = ?', tok.subject_id, tok.tenant_id);
+    if (!node) throw new HttpError(401, 'unauthenticated');
+    return node;
+  }
+
+  private async mcp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    if (req.method !== 'POST') throw new HttpError(405, 'method_not_allowed');
+    const tok = this.authToken(req, 'user');
+    const user = this.store.get<UserRow>('SELECT * FROM users WHERE id = ? AND tenant_id = ?', tok.subject_id, tok.tenant_id);
+    if (!user) throw new HttpError(401, 'unauthenticated');
+    const ctx: HubCtx = { tenantId: user.tenant_id, userId: user.id, role: user.role };
+    const out = await handleMcpRequest(await readJson(req), this.tools, ctx, 'ai-fleet-hub');
+    if (out === null) {
+      res.writeHead(202).end();
+      return;
+    }
+    sendJson(res, 200, out);
+  }
+
+  // ───────────────────────────── node protocol ─────────────────────────────
+
+  private enroll(body: { code?: string; name?: string }): { nodeId: string; token: string } {
+    if (typeof body.code !== 'string' || typeof body.name !== 'string' || !body.name.trim()) throw new HttpError(400, 'invalid_request');
+    const now = Date.now();
+    return this.store.tx(() => {
+      const row = this.store.get<{ tenant_id: string; created_by: string }>(
+        'SELECT tenant_id, created_by FROM enrollment_codes WHERE hash = ? AND used_at IS NULL AND expires_at > ?',
+        sha256(body.code!), now);
+      if (!row) throw new HttpError(401, 'invalid_enrollment_code');
+      this.store.run('UPDATE enrollment_codes SET used_at = ? WHERE hash = ?', now, sha256(body.code!));
+      const nodeId = randomUUID();
+      this.store.run('INSERT INTO nodes (id, tenant_id, name, created_at) VALUES (?,?,?,?)', nodeId, row.tenant_id, body.name!.trim(), now);
+      const token = newToken('fnd');
+      this.store.run('INSERT INTO tokens (hash, kind, tenant_id, subject_id) VALUES (?,?,?,?)', sha256(token), 'node', row.tenant_id, nodeId);
+      this.audit(row.tenant_id, `user:${row.created_by}`, 'node.enroll', nodeId, { name: body.name });
+      return { nodeId, token };
+    });
+  }
+
+  private hello(node: NodeRow, body: NodeHello): { nodeId: string } {
+    const caps = sanitizeCapabilities(body.capabilities);
+    const reported = new Map((Array.isArray(body.sessions) ? body.sessions : []).map((s) => [String(s.sessionId), s.state]));
+    const now = Date.now();
+    this.store.tx(() => {
+      this.store.run('UPDATE nodes SET capabilities = ?, online = 1, last_seen_at = ? WHERE id = ?', JSON.stringify(caps), now, node.id);
+      // Reconcile what the Hub believes runs on this node with what the node actually holds.
+      const mine = this.store.all<SessionRow>(
+        `SELECT * FROM sessions WHERE node_id = ? AND state IN ('running','resuming','disconnected','paused')`, node.id);
+      for (const s of mine) {
+        const r = reported.get(s.id);
+        reported.delete(s.id);
+        if (r) {
+          if (s.state === 'disconnected' || s.state === 'resuming') {
+            this.updateSession(s.id, { state: r === 'paused' ? 'paused' : 'running', disconnected_at: null });
+            this.hubEvent(s, 'reconnected', { nodeId: node.id, state: r });
+          }
+          continue;
+        }
+        const pendingStart = this.store.get<{ id: number }>(
+          `SELECT id FROM commands WHERE node_id = ? AND session_id = ? AND acked = 0 AND json_extract(payload,'$.type') = 'start'`,
+          node.id, s.id);
+        if (pendingStart) {
+          this.updateSession(s.id, { state: 'assigned', disconnected_at: null });
+          continue;
+        }
+        this.markTerminal(s, 'lost', 'node_no_longer_holds_session');
+      }
+      // Sessions the node still runs but the Hub already gave up on: stop them (no duplicate work).
+      for (const [sessionId] of reported) {
+        const s = this.store.get<SessionRow>('SELECT * FROM sessions WHERE id = ? AND tenant_id = ?', sessionId, node.tenant_id);
+        if (s && isTerminal(s.state)) this.enqueue(node.id, { type: 'cancel', sessionId });
+      }
+    });
+    this.schedule();
+    return { nodeId: node.id };
+  }
+
+  private async pollCommands(node: NodeRow, url: URL, res: http.ServerResponse): Promise<void> {
+    if (!this.touchNode(node.id)) throw new HttpError(409, 'hello_required');
+    const wait = Math.min(Math.max(Number(url.searchParams.get('wait') ?? 0) || 0, 0), this.opts.maxPollWaitMs);
+    let cmds = this.pendingCommands(node.id);
+    if (cmds.length === 0 && wait > 0) {
+      await this.waitFor(`node:${node.id}`, wait);
+      cmds = this.pendingCommands(node.id);
+    }
+    if (!this.touchNode(node.id)) throw new HttpError(409, 'hello_required');
+    sendJson(res, 200, { commands: cmds });
+  }
+
+  private pendingCommands(nodeId: string) {
+    return this.store
+      .all<{ id: number; payload: string }>('SELECT id, payload FROM commands WHERE node_id = ? AND acked = 0 ORDER BY id LIMIT 100', nodeId)
+      .map((c) => ({ id: c.id, ...JSON.parse(c.payload) }));
+  }
+
+  /** Returns false when the Hub had marked the node offline: it must re-hello so we can reconcile. */
+  private touchNode(nodeId: string): boolean {
+    const n = this.store.get<{ online: number }>('SELECT online FROM nodes WHERE id = ?', nodeId);
+    if (!n || n.online === 0) return false;
+    this.store.run('UPDATE nodes SET last_seen_at = ? WHERE id = ?', Date.now(), nodeId);
+    return true;
+  }
+
+  private ackCommands(node: NodeRow, body: { ids?: unknown }): { acked: number } {
+    const ids = Array.isArray(body.ids) ? body.ids.filter((x): x is number => Number.isInteger(x)) : [];
+    let acked = 0;
+    for (const id of ids) acked += Number(this.store.run('UPDATE commands SET acked = 1 WHERE id = ? AND node_id = ?', id, node.id).changes);
+    return { acked };
+  }
+
+  private ingestEvents(node: NodeRow, body: { events?: AgentEvent[] }): { accepted: number } {
+    const events = Array.isArray(body.events) ? body.events.slice(0, 500) : [];
+    let accepted = 0;
+    const touched = new Set<string>();
+    this.store.tx(() => {
+      for (const e of events) {
+        if (this.applyNodeEvent(node, e)) {
+          accepted++;
+          touched.add(e.sessionId);
+        }
+      }
+    });
+    for (const id of touched) this.bus.emit(`session:${id}`);
+    this.schedule();
+    return { accepted };
+  }
+
+  private applyNodeEvent(node: NodeRow, e: AgentEvent): boolean {
+    if (!e || typeof e.sessionId !== 'string' || !Number.isInteger(e.seq) || e.seq < 1) return false;
+    const s = this.store.get<SessionRow>('SELECT * FROM sessions WHERE id = ? AND tenant_id = ?', e.sessionId, node.tenant_id);
+    if (!s) return false;
+    if (s.node_id !== node.id) {
+      // Least privilege: a node may only report on sessions currently assigned to it.
+      this.audit(node.tenant_id, `node:${node.id}`, 'event.rejected_foreign_session', s.id, { type: e.type });
+      return false;
+    }
+    const data = e.data && typeof e.data === 'object' ? e.data : {};
+    const ins = this.store.run(
+      'INSERT OR IGNORE INTO events (tenant_id, session_id, seq, source, type, data, ts) VALUES (?,?,?,?,?,?,?)',
+      s.tenant_id, s.id, e.seq, `node:${node.id}`, String(e.type), JSON.stringify(data), Number(e.ts) || Date.now());
+    if (Number(ins.changes) === 0) return false; // duplicate delivery (retry after timeout / reconnect)
+
+    if (e.type === 'state') this.onNodeState(s, data);
+    else if (e.type === 'quota') this.onQuotaSignal(s.account_id, sanitizeSignal(data), `node:${node.id}`);
+    else if (e.type === 'usage' && s.mode === 'node_subscription') {
+      this.store.run('INSERT INTO usage (account_id, session_id, input_tokens, output_tokens, cost_usd, ts) VALUES (?,?,?,?,NULL,?)',
+        s.account_id, s.id, toInt(data.inputTokens), toInt(data.outputTokens), Date.now());
+    }
+    return true;
+  }
+
+  private onNodeState(s: SessionRow, d: Record<string, unknown>): void {
+    const st = String(d.state);
+    if (isTerminal(s.state)) {
+      if (s.state === 'lost' && st === 'completed') {
+        // `lost` was only the Hub's inference; the node finished the work while unreachable.
+        // (A late cancelled/failed is usually our own zombie cancel or revoked token: keep `lost`.)
+        this.updateSession(s.id, { state: 'completed', summary: typeof d.summary === 'string' ? d.summary.slice(0, 4000) : null, error: null });
+        this.hubEvent(s, 'late_result_accepted', { state: st });
+      } else if ((st === 'running' || st === 'paused') && s.node_id) {
+        // Zombie: the Hub already gave up on it; stop it rather than risk duplicate work.
+        this.enqueue(s.node_id, { type: 'cancel', sessionId: s.id });
+      }
+      return;
+    }
+    switch (st) {
+      case 'running':
+        this.updateSession(s.id, { state: 'running', pause_reason: null, disconnected_at: null });
+        if (s.desired === 'cancelled') this.enqueue(s.node_id!, { type: 'cancel', sessionId: s.id });
+        else if (s.desired === 'paused') this.enqueue(s.node_id!, { type: 'pause', sessionId: s.id, reason: 'user' });
+        break;
+      case 'paused':
+        this.updateSession(s.id, {
+          state: 'paused',
+          pause_reason: d.reason === 'quota' ? 'quota' : 'user',
+          checkpoint: d.checkpoint === undefined ? s.checkpoint : JSON.stringify(d.checkpoint),
+        });
+        this.revokeGatewayTokens(s.id);
+        if (s.desired === 'cancelled') this.enqueue(s.node_id!, { type: 'cancel', sessionId: s.id });
+        break;
+      case 'completed':
+      case 'failed':
+      case 'cancelled':
+        this.updateSession(s.id, {
+          state: st,
+          summary: typeof d.summary === 'string' ? d.summary.slice(0, 4000) : null,
+          error: typeof d.error === 'string' ? d.error.slice(0, 1000) : null,
+        });
+        this.revokeGatewayTokens(s.id);
+        break;
+      case 'rejected': {
+        const rejected: string[] = JSON.parse(s.rejected_by);
+        rejected.push(s.node_id!);
+        this.updateSession(s.id, { state: 'queued', node_id: null, rejected_by: JSON.stringify(rejected) });
+        this.revokeGatewayTokens(s.id);
+        this.hubEvent(s, 'rejected_by_node', { nodeId: s.node_id, reason: String(d.reason ?? 'unknown') });
+        break;
+      }
+    }
+  }
+
+  // ───────────────────────────── quota ─────────────────────────────
+
+  onQuotaSignal(accountId: string, signal: QuotaSignal, reporter: string): void {
+    const a = this.store.get<AccountRow>('SELECT * FROM accounts WHERE id = ?', accountId);
+    if (!a) return;
+    const now = Date.now();
+    const before = quotaOf(a);
+    const next = applySignal(before, signal, JSON.parse(a.policy) as QuotaPolicy, now);
+    this.store.run('UPDATE accounts SET quota_status = ?, quota_reset_at = ?, quota_source = ?, quota_updated_at = ? WHERE id = ?',
+      next.status, next.resetAt, next.source, now, accountId);
+    this.store.run('INSERT INTO quota_signals (account_id, kind, reset_at, source, reporter, raw, ts) VALUES (?,?,?,?,?,?,?)',
+      accountId, signal.kind, next.resetAt, next.source ?? signal.source, reporter, signal.raw?.slice(0, 300) ?? null, now);
+    if (isAvailable(before, now) && !isAvailable(next, now)) {
+      // Quota is per account: pause every active session on it, on every node.
+      const active = this.store.all<SessionRow>(`SELECT * FROM sessions WHERE account_id = ? AND state IN ${ACTIVE} AND desired = 'running'`, accountId);
+      for (const s of active) if (s.node_id) this.enqueue(s.node_id, { type: 'pause', sessionId: s.id, reason: 'quota' });
+      this.audit(a.tenant_id, reporter, 'quota.exhausted', accountId, { resetAt: next.resetAt, source: next.source });
+    }
+  }
+
+  // ───────────────────────────── scheduler & timers ─────────────────────────────
+
+  private tickSafe(): void {
+    try {
+      this.tick();
+    } catch (err) {
+      console.error('[hub] tick failed', err);
+    }
+  }
+
+  tick(): void {
+    const now = Date.now();
+    this.store.tx(() => {
+      for (const n of this.store.all<NodeRow>('SELECT * FROM nodes WHERE online = 1 AND last_seen_at < ?', now - this.opts.nodeTimeoutMs)) {
+        this.store.run('UPDATE nodes SET online = 0 WHERE id = ?', n.id);
+        for (const s of this.store.all<SessionRow>(`SELECT * FROM sessions WHERE node_id = ? AND state IN ${ACTIVE}`, n.id)) {
+          this.updateSession(s.id, { state: 'disconnected', disconnected_at: now });
+          this.hubEvent(s, 'disconnected', { nodeId: n.id });
+        }
+      }
+      for (const s of this.store.all<SessionRow>(`SELECT * FROM sessions WHERE state = 'disconnected' AND disconnected_at < ?`, now - this.opts.lostAfterMs)) {
+        this.markTerminal(s, 'lost', 'node_disconnected');
+      }
+      for (const a of this.store.all<AccountRow>(`SELECT * FROM accounts WHERE quota_status = 'exhausted' AND quota_reset_at IS NOT NULL AND quota_reset_at <= ?`, now)) {
+        this.store.run(`UPDATE accounts SET quota_status = 'available', quota_reset_at = NULL, quota_source = 'reset_elapsed', quota_updated_at = ? WHERE id = ?`, now, a.id);
+        this.store.run('INSERT INTO quota_signals (account_id, kind, reset_at, source, reporter, raw, ts) VALUES (?,?,?,?,?,?,?)',
+          a.id, 'available', null, 'reset_elapsed', 'hub', null, now);
+      }
+    });
+    this.schedule();
+  }
+
+  schedule(): void {
+    this.store.tx(() => {
+      const now = Date.now();
+      // 1) Resume paused sessions that want to run (quota pauses resume automatically; user pauses do not).
+      for (const s of this.store.all<SessionRow>(`SELECT * FROM sessions WHERE state = 'paused' AND desired = 'running' AND node_id IS NOT NULL ORDER BY updated_at`)) {
+        const a = this.account(s.account_id);
+        const node = this.store.get<NodeRow>('SELECT * FROM nodes WHERE id = ?', s.node_id!);
+        if (!node || node.online === 0 || !isAvailable(quotaOf(a), now)) continue;
+        if (!this.accountHasCapacity(a) || !this.nodeHasCapacity(node)) continue;
+        const gatewayToken = s.mode === 'hub_api' ? this.issueGatewayToken(s) : undefined;
+        this.updateSession(s.id, { state: 'resuming' });
+        this.enqueue(node.id, { type: 'resume', sessionId: s.id, gatewayToken });
+        this.hubEvent(s, 'resume_requested', { nodeId: node.id });
+      }
+      // 2) Place queued sessions. A session never changes account (no silent account switching).
+      for (const s of this.store.all<SessionRow>(`SELECT * FROM sessions WHERE state = 'queued' AND desired = 'running' ORDER BY created_at`)) {
+        const a = this.account(s.account_id);
+        if (!isAvailable(quotaOf(a), now) || !this.accountHasCapacity(a)) continue;
+        const spec = JSON.parse(s.spec) as SessionSpec;
+        const candidates = this.eligibleNodes(s, a, spec, true);
+        if (candidates.length === 0) {
+          if (JSON.parse(s.rejected_by).length > 0 && this.eligibleNodes(s, a, spec, false).length === 0) {
+            this.markTerminal(s, 'failed', 'no_eligible_node_after_policy_rejections');
+          }
+          continue;
+        }
+        const node = candidates.sort((x, y) => this.nodeLoad(x.id) - this.nodeLoad(y.id))[0]!;
+        const binding = this.store.get<{ local_ref: string }>('SELECT local_ref FROM account_bindings WHERE account_id = ? AND node_id = ?', a.id, node.id);
+        const gatewayToken = s.mode === 'hub_api' ? this.issueGatewayToken(s) : undefined;
+        this.updateSession(s.id, { state: 'assigned', node_id: node.id });
+        this.enqueue(node.id, {
+          type: 'start',
+          assignment: {
+            sessionId: s.id, mode: s.mode, provider: a.provider, accountId: a.id,
+            localRef: binding?.local_ref, gatewayToken, spec,
+            checkpoint: s.checkpoint ? JSON.parse(s.checkpoint) : undefined,
+          },
+        });
+        this.hubEvent(s, 'assigned', { nodeId: node.id });
+      }
+    });
+  }
+
+  private eligibleNodes(s: SessionRow, a: AccountRow, spec: SessionSpec, requireLive: boolean): NodeRow[] {
+    const rejected = new Set<string>(JSON.parse(s.rejected_by));
+    return this.store.all<NodeRow>('SELECT * FROM nodes WHERE tenant_id = ?', s.tenant_id).filter((n) => {
+      if (rejected.has(n.id)) return false;
+      const caps = parseCaps(n.capabilities);
+      if (!caps.modes.includes(s.mode) || !caps.agents.includes(spec.agent)) return false;
+      if (s.mode === 'node_subscription') {
+        const b = this.store.get<{ local_ref: string }>('SELECT local_ref FROM account_bindings WHERE account_id = ? AND node_id = ?', a.id, n.id);
+        if (!b || !caps.localAccounts.some((l) => l.localRef === b.local_ref && l.provider === a.provider)) return false;
+      }
+      if (!requireLive) return true;
+      return n.online === 1 && this.nodeHasCapacity(n);
+    });
+  }
+
+  private nodeLoad(nodeId: string): number {
+    return this.store.get<{ c: number }>(`SELECT COUNT(*) AS c FROM sessions WHERE node_id = ? AND state IN ${ACTIVE}`, nodeId)!.c;
+  }
+
+  private nodeHasCapacity(n: NodeRow): boolean {
+    return this.nodeLoad(n.id) < parseCaps(n.capabilities).maxConcurrency;
+  }
+
+  private accountHasCapacity(a: AccountRow): boolean {
+    const policy = JSON.parse(a.policy) as QuotaPolicy;
+    const c = this.store.get<{ c: number }>(`SELECT COUNT(*) AS c FROM sessions WHERE account_id = ? AND state IN ('assigned','running','resuming','disconnected')`, a.id)!.c;
+    return c < policy.maxConcurrentSessions;
+  }
+
+  private issueGatewayToken(s: SessionRow): string {
+    this.revokeGatewayTokens(s.id);
+    const token = newToken('fgw');
+    this.store.run('INSERT INTO tokens (hash, kind, tenant_id, subject_id, scope, expires_at) VALUES (?,?,?,?,?,?)',
+      sha256(token), 'gateway', s.tenant_id, s.id, s.account_id, Date.now() + 12 * 3_600_000);
+    return token;
+  }
+
+  private revokeGatewayTokens(sessionId: string): void {
+    this.store.run(`UPDATE tokens SET revoked = 1 WHERE kind = 'gateway' AND subject_id = ?`, sessionId);
+  }
+
+  private enqueue(nodeId: string, payload: NodeCommandPayload): void {
+    const sessionId = 'sessionId' in payload ? payload.sessionId : payload.assignment.sessionId;
+    this.store.run('INSERT INTO commands (node_id, session_id, payload, created_at) VALUES (?,?,?,?)', nodeId, sessionId, JSON.stringify(payload), Date.now());
+    queueMicrotask(() => this.bus.emit(`node:${nodeId}`));
+  }
+
+  private waitFor(event: string, ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        this.bus.off(event, done);
+        this.bus.off('shutdown', done);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      this.bus.on(event, done);
+      this.bus.on('shutdown', done);
+    });
+  }
+
+  // ───────────────────────────── hub_api gateway (mode B) ─────────────────────────────
+
+  private async gateway(req: http.IncomingMessage, res: http.ServerResponse, url: URL): Promise<void> {
+    const m = url.pathname.match(/^\/gateway\/([a-z0-9_-]+)(\/.*)$/);
+    if (!m) throw new HttpError(404, 'not_found');
+    const [, provider, rest] = m as unknown as [string, string, string];
+    const tok = this.authToken(req, 'gateway');
+    const s = this.store.get<SessionRow>('SELECT * FROM sessions WHERE id = ? AND tenant_id = ?', tok.subject_id, tok.tenant_id);
+    if (!s || s.mode !== 'hub_api' || s.desired !== 'running' || !['assigned', 'running', 'resuming', 'disconnected'].includes(s.state)) {
+      throw new HttpError(403, 'session_not_active');
+    }
+    const a = this.account(s.account_id);
+    if (a.provider !== provider || tok.scope !== a.id || !a.secret_enc) throw new HttpError(403, 'account_scope_violation');
+    const upstream = this.opts.upstreams[provider];
+    if (!upstream) throw new HttpError(502, 'no_upstream_for_provider');
+
+    const policy = JSON.parse(a.policy) as QuotaPolicy;
+    const now = Date.now();
+    const isMessages = rest.startsWith('/v1/messages') && !rest.includes('count_tokens');
+    if (policy.budgetUsd !== undefined && a.spent_usd >= policy.budgetUsd) {
+      this.onQuotaSignal(a.id, { kind: 'exhausted', resetAt: null, source: 'hub_budget' }, 'gateway');
+      return quota429(res, null, 'budget_exceeded');
+    }
+    if (!isAvailable(quotaOf(a), now)) return quota429(res, a.quota_reset_at, 'quota_exhausted');
+    if (isMessages) {
+      for (const w of policy.windows) {
+        if (!w.maxRequests) continue;
+        const rows = this.store.all<{ ts: number }>('SELECT ts FROM usage WHERE account_id = ? AND ts > ? ORDER BY ts', a.id, now - w.durationMs);
+        if (rows.length >= w.maxRequests) {
+          const resetAt = rows[0]!.ts + w.durationMs;
+          this.onQuotaSignal(a.id, { kind: 'exhausted', resetAt, source: 'hub_window', raw: `window ${w.name}` }, 'gateway');
+          return quota429(res, resetAt, `window_${w.name}`);
+        }
+      }
+    }
+
+    const body = req.method === 'GET' || req.method === 'HEAD' ? undefined : await readRaw(req);
+    const headers: Record<string, string> = {};
+    for (const h of ['content-type', 'accept', 'anthropic-version', 'anthropic-beta']) {
+      const v = req.headers[h];
+      if (typeof v === 'string') headers[h] = v;
+    }
+    headers['x-api-key'] = decryptSecret(this.opts.masterKey, a.secret_enc, a.id);
+
+    let up: Response;
+    try {
+      up = await fetch(upstream + rest + url.search, { method: req.method, headers, body });
+    } catch {
+      throw new HttpError(502, 'upstream_unreachable');
+    }
+    const outHeaders: Record<string, string> = {};
+    up.headers.forEach((v, k) => {
+      if (k === 'content-type' || k === 'retry-after' || k === 'request-id' || k.startsWith('anthropic-ratelimit')) outHeaders[k] = v;
+    });
+    if (up.status === 429) {
+      const text = await up.text();
+      this.onQuotaSignal(a.id, parseRateLimit(429, up.headers, text, now)!, 'gateway');
+      res.writeHead(429, outHeaders);
+      res.end(text);
+      return;
+    }
+    res.writeHead(up.status, outHeaders);
+    let captured = '';
+    const decoder = new TextDecoder();
+    if (up.body) {
+      for await (const chunk of up.body as unknown as AsyncIterable<Uint8Array>) {
+        res.write(chunk);
+        if (captured.length < 4_000_000) captured += decoder.decode(chunk, { stream: true });
+      }
+    }
+    res.end();
+    if (up.ok && isMessages) {
+      const u = extractUsage(up.headers.get('content-type') ?? '', captured);
+      const price = policy.priceUsdPerMTok;
+      const cost = price ? (u.input * price.input + u.output * price.output) / 1e6 : null;
+      this.store.run('INSERT INTO usage (account_id, session_id, input_tokens, output_tokens, cost_usd, ts) VALUES (?,?,?,?,?,?)',
+        a.id, s.id, u.input, u.output, cost, Date.now());
+      if (cost) this.store.run('UPDATE accounts SET spent_usd = spent_usd + ? WHERE id = ?', cost, a.id);
+    }
+  }
+
+  // ───────────────────────────── service API (exposed via MCP tools) ─────────────────────────────
+
+  listNodes(ctx: HubCtx) {
+    return this.store.all<NodeRow>('SELECT * FROM nodes WHERE tenant_id = ? ORDER BY name', ctx.tenantId).map((n) => ({
+      id: n.id, name: n.name, online: n.online === 1, lastSeenAt: n.last_seen_at,
+      capabilities: parseCaps(n.capabilities), activeSessions: this.nodeLoad(n.id),
+    }));
+  }
+
+  createEnrollmentCode(ctx: HubCtx) {
+    requireOwner(ctx);
+    const code = randomBytes(12).toString('base64url');
+    const expiresAt = Date.now() + 15 * 60_000;
+    this.store.run('INSERT INTO enrollment_codes (hash, tenant_id, created_by, expires_at) VALUES (?,?,?,?)', sha256(code), ctx.tenantId, ctx.userId, expiresAt);
+    this.audit(ctx.tenantId, `user:${ctx.userId}`, 'enrollment_code.create', null, {});
+    return { code, expiresAt };
+  }
+
+  registerAccount(ctx: HubCtx, args: { provider?: string; mode?: string; label?: string; secret?: string; policy?: Partial<QuotaPolicy> }) {
+    requireOwner(ctx);
+    const mode = args.mode as ExecutionMode;
+    if (!EXECUTION_MODES.includes(mode)) throw new ToolError('invalid_mode');
+    if (!args.provider || !/^[a-z0-9_-]+$/.test(args.provider)) throw new ToolError('invalid_provider');
+    if (!args.label) throw new ToolError('invalid_label');
+    const policy = normalizePolicy(mode, args.policy);
+    const id = randomUUID();
+    let secretEnc: string | null = null;
+    if (mode === 'node_subscription') {
+      if (args.secret !== undefined) {
+        throw new ToolError('secret_not_allowed', 'Subscription credentials stay on the node; the Hub never stores them.');
+      }
+    } else {
+      if (!args.secret) throw new ToolError('secret_required', 'hub_api accounts need an API credential.');
+      secretEnc = encryptSecret(this.opts.masterKey, args.secret, id);
+    }
+    this.store.run(
+      'INSERT INTO accounts (id, tenant_id, provider, mode, scope, owner_user_id, label, secret_enc, policy, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)',
+      id, ctx.tenantId, args.provider, mode, mode === 'node_subscription' ? 'personal' : 'tenant',
+      mode === 'node_subscription' ? ctx.userId : null, args.label, secretEnc, JSON.stringify(policy), Date.now());
+    this.audit(ctx.tenantId, `user:${ctx.userId}`, 'account.register', id, { provider: args.provider, mode });
+    return this.accountView(this.account(id));
+  }
+
+  bindAccount(ctx: HubCtx, args: { accountId?: string; nodeId?: string; localRef?: string }) {
+    requireOwner(ctx);
+    const a = this.accountFor(ctx, String(args.accountId));
+    if (a.mode !== 'node_subscription') throw new ToolError('invalid_mode', 'Only node_subscription accounts are bound to nodes.');
+    const node = this.store.get<NodeRow>('SELECT * FROM nodes WHERE id = ? AND tenant_id = ?', String(args.nodeId), ctx.tenantId);
+    if (!node) throw new ToolError('not_found', 'node not found');
+    if (!args.localRef) throw new ToolError('invalid_local_ref');
+    this.store.run('INSERT OR REPLACE INTO account_bindings (account_id, node_id, local_ref) VALUES (?,?,?)', a.id, node.id, args.localRef);
+    this.audit(ctx.tenantId, `user:${ctx.userId}`, 'account.bind', a.id, { nodeId: node.id, localRef: args.localRef });
+    this.schedule();
+    return { accountId: a.id, nodeId: node.id, localRef: args.localRef };
+  }
+
+  listAccounts(ctx: HubCtx) {
+    return this.store.all<AccountRow>('SELECT * FROM accounts WHERE tenant_id = ? ORDER BY created_at', ctx.tenantId).map((a) => this.accountView(a));
+  }
+
+  resetQuota(ctx: HubCtx, args: { accountId?: string }) {
+    requireOwner(ctx);
+    const a = this.accountFor(ctx, String(args.accountId));
+    this.onQuotaSignal(a.id, { kind: 'available', source: 'manual' }, `user:${ctx.userId}`);
+    this.schedule();
+    return this.accountView(this.account(a.id));
+  }
+
+  createSession(ctx: HubCtx, args: { accountId?: string; spec?: Partial<SessionSpec> }) {
+    const a = this.accountFor(ctx, String(args.accountId));
+    if (a.scope === 'personal' && a.owner_user_id !== ctx.userId) {
+      throw new ToolError('account_scope_violation', 'Personal subscription accounts can only be used by their owner.');
+    }
+    const spec = validateSpec(args.spec);
+    const id = randomUUID();
+    const now = Date.now();
+    this.store.run(
+      `INSERT INTO sessions (id, tenant_id, created_by, account_id, mode, state, desired, spec, created_at, updated_at) VALUES (?,?,?,?,?,'queued','running',?,?,?)`,
+      id, ctx.tenantId, ctx.userId, a.id, a.mode, JSON.stringify(spec), now, now);
+    this.audit(ctx.tenantId, `user:${ctx.userId}`, 'session.create', id, { accountId: a.id, agent: spec.agent });
+    const s = this.session(id);
+    this.hubEvent(s, 'created', { accountId: a.id });
+    this.schedule();
+    return this.sessionView(this.session(id));
+  }
+
+  getSession(ctx: HubCtx, args: { sessionId?: string }) {
+    return this.sessionView(this.sessionFor(ctx, String(args.sessionId)));
+  }
+
+  listSessions(ctx: HubCtx, args: { state?: string }) {
+    const rows = args.state
+      ? this.store.all<SessionRow>('SELECT * FROM sessions WHERE tenant_id = ? AND state = ? ORDER BY created_at', ctx.tenantId, args.state)
+      : this.store.all<SessionRow>('SELECT * FROM sessions WHERE tenant_id = ? ORDER BY created_at', ctx.tenantId);
+    return rows.map((s) => this.sessionView(s));
+  }
+
+  /** Live IN_PROGRESS stream for PWA/orchestrators: cursor-based, optional long-poll. */
+  async sessionEvents(ctx: HubCtx, args: { sessionId?: string; after?: number; limit?: number; waitMs?: number }) {
+    const s = this.sessionFor(ctx, String(args.sessionId));
+    const after = Number(args.after ?? 0) || 0;
+    const limit = Math.min(Math.max(Number(args.limit ?? 200) || 200, 1), 1000);
+    const query = () => this.store.all<{ id: number; seq: number | null; source: string; type: string; data: string; ts: number }>(
+      'SELECT id, seq, source, type, data, ts FROM events WHERE session_id = ? AND tenant_id = ? AND id > ? ORDER BY id LIMIT ?',
+      s.id, ctx.tenantId, after, limit);
+    let rows = query();
+    const waitMs = Math.min(Number(args.waitMs ?? 0) || 0, 25_000);
+    if (rows.length === 0 && waitMs > 0) {
+      await this.waitFor(`session:${s.id}`, waitMs);
+      rows = query();
+    }
+    return {
+      session: this.sessionView(this.session(s.id)),
+      events: rows.map((r) => ({ ...r, data: JSON.parse(r.data) })),
+      cursor: rows.length ? rows[rows.length - 1]!.id : after,
+    };
+  }
+
+  pauseSession(ctx: HubCtx, args: { sessionId?: string }) {
+    const s = this.sessionFor(ctx, String(args.sessionId));
+    if (isTerminal(s.state)) throw new ToolError('invalid_state', `session is ${s.state}`);
+    this.updateSession(s.id, { desired: 'paused' });
+    if (s.state === 'queued') this.updateSession(s.id, { state: 'paused', pause_reason: 'user' });
+    else if (s.node_id && ['assigned', 'running', 'resuming'].includes(s.state)) this.enqueue(s.node_id, { type: 'pause', sessionId: s.id, reason: 'user' });
+    else if (s.state === 'paused') this.updateSession(s.id, { pause_reason: 'user' });
+    this.audit(ctx.tenantId, `user:${ctx.userId}`, 'session.pause', s.id, {});
+    return this.sessionView(this.session(s.id));
+  }
+
+  resumeSession(ctx: HubCtx, args: { sessionId?: string }) {
+    const s = this.sessionFor(ctx, String(args.sessionId));
+    if (isTerminal(s.state)) throw new ToolError('invalid_state', `session is ${s.state}`);
+    this.updateSession(s.id, { desired: 'running' });
+    if (s.state === 'paused' && !s.node_id) this.updateSession(s.id, { state: 'queued', pause_reason: null });
+    this.audit(ctx.tenantId, `user:${ctx.userId}`, 'session.resume', s.id, {});
+    this.schedule();
+    return this.sessionView(this.session(s.id));
+  }
+
+  cancelSession(ctx: HubCtx, args: { sessionId?: string }) {
+    const s = this.sessionFor(ctx, String(args.sessionId));
+    if (isTerminal(s.state)) return this.sessionView(s);
+    this.updateSession(s.id, { desired: 'cancelled' });
+    if (!s.node_id || s.state === 'queued') this.markTerminal(s, 'cancelled', 'cancelled_before_start');
+    else this.enqueue(s.node_id, { type: 'cancel', sessionId: s.id });
+    this.audit(ctx.tenantId, `user:${ctx.userId}`, 'session.cancel', s.id, {});
+    return this.sessionView(this.session(s.id));
+  }
+
+  // ───────────────────────────── helpers ─────────────────────────────
+
+  private account(id: string): AccountRow {
+    const a = this.store.get<AccountRow>('SELECT * FROM accounts WHERE id = ?', id);
+    if (!a) throw new ToolError('not_found', 'account not found');
+    return a;
+  }
+
+  private accountFor(ctx: HubCtx, id: string): AccountRow {
+    const a = this.store.get<AccountRow>('SELECT * FROM accounts WHERE id = ? AND tenant_id = ?', id, ctx.tenantId);
+    if (!a) throw new ToolError('not_found', 'account not found');
+    return a;
+  }
+
+  private session(id: string): SessionRow {
+    return this.store.get<SessionRow>('SELECT * FROM sessions WHERE id = ?', id)!;
+  }
+
+  private sessionFor(ctx: HubCtx, id: string): SessionRow {
+    const s = this.store.get<SessionRow>('SELECT * FROM sessions WHERE id = ? AND tenant_id = ?', id, ctx.tenantId);
+    if (!s) throw new ToolError('not_found', 'session not found');
+    return s;
+  }
+
+  private updateSession(id: string, fields: Record<string, string | number | null>): void {
+    const keys = Object.keys(fields);
+    const sets = keys.map((k) => `${k} = ?`).join(', ');
+    this.store.run(`UPDATE sessions SET ${sets}, updated_at = ? WHERE id = ?`, ...keys.map((k) => fields[k]!), Date.now(), id);
+    this.bus.emit(`session:${id}`);
+  }
+
+  private markTerminal(s: SessionRow, state: 'lost' | 'failed' | 'cancelled', error: string): void {
+    this.updateSession(s.id, { state, error, desired: state === 'cancelled' ? 'cancelled' : s.desired });
+    this.revokeGatewayTokens(s.id);
+    this.hubEvent(s, state, { reason: error });
+  }
+
+  private hubEvent(s: SessionRow, type: string, data: Record<string, unknown>): void {
+    this.store.run('INSERT INTO events (tenant_id, session_id, seq, source, type, data, ts) VALUES (?,?,NULL,?,?,?,?)',
+      s.tenant_id, s.id, 'hub', type, JSON.stringify(data), Date.now());
+    this.bus.emit(`session:${s.id}`);
+  }
+
+  private audit(tenantId: string | null, actor: string, action: string, target: string | null, data: Record<string, unknown>): void {
+    this.store.run('INSERT INTO audit (tenant_id, actor, action, target, data, ts) VALUES (?,?,?,?,?,?)',
+      tenantId, actor, action, target, JSON.stringify(data), Date.now());
+  }
+
+  private accountView(a: AccountRow) {
+    const now = Date.now();
+    const q = quotaOf(a);
+    const active = this.store.get<{ c: number }>(`SELECT COUNT(*) AS c FROM sessions WHERE account_id = ? AND state IN ${ACTIVE}`, a.id)!.c;
+    // Deliberately no secret, not even masked: the credential is write-only.
+    return {
+      id: a.id, provider: a.provider, mode: a.mode, scope: a.scope, ownerUserId: a.owner_user_id, label: a.label,
+      policy: JSON.parse(a.policy) as QuotaPolicy,
+      quota: { status: q.status, available: isAvailable(q, now), resetAt: q.resetAt, source: q.source },
+      spentUsd: a.spent_usd, activeSessions: active,
+    };
+  }
+
+  private sessionView(s: SessionRow) {
+    const latest = this.store.get<{ data: string }>(`SELECT data FROM events WHERE session_id = ? AND type = 'progress' ORDER BY id DESC LIMIT 1`, s.id);
+    return {
+      id: s.id, accountId: s.account_id, mode: s.mode, nodeId: s.node_id, state: s.state, desired: s.desired,
+      phase: phaseOf(s.state), pauseReason: s.pause_reason, spec: JSON.parse(s.spec) as SessionSpec,
+      latestProgress: latest ? JSON.parse(latest.data) : null, summary: s.summary, error: s.error,
+      createdBy: s.created_by, createdAt: s.created_at, updatedAt: s.updated_at,
+    };
+  }
+}
+
+// ───────────────────────────── pure helpers ─────────────────────────────
+
+function requireOwner(ctx: HubCtx): void {
+  if (ctx.role !== 'owner') throw new ToolError('forbidden', 'owner role required');
+}
+
+function quotaOf(a: AccountRow): QuotaState {
+  return { status: a.quota_status, resetAt: a.quota_reset_at, source: a.quota_source };
+}
+
+function phaseOf(state: SessionState): string {
+  switch (state) {
+    case 'queued': return 'QUEUED';
+    case 'assigned': case 'running': case 'resuming': return 'IN_PROGRESS';
+    case 'paused': return 'PAUSED';
+    case 'disconnected': return 'DEGRADED';
+    default: return state.toUpperCase();
+  }
+}
+
+function parseCaps(raw: string): NodeCapabilities {
+  try {
+    return { ...EMPTY_CAPS, ...JSON.parse(raw) };
+  } catch {
+    return EMPTY_CAPS;
+  }
+}
+
+function sanitizeCapabilities(c: Partial<NodeCapabilities> | undefined): NodeCapabilities {
+  const strs = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string').slice(0, 50) : []);
+  return {
+    agents: strs(c?.agents),
+    modes: strs(c?.modes).filter((m): m is ExecutionMode => EXECUTION_MODES.includes(m as ExecutionMode)),
+    localAccounts: Array.isArray(c?.localAccounts)
+      ? c!.localAccounts.filter((l) => typeof l?.localRef === 'string' && typeof l?.provider === 'string').slice(0, 50)
+          .map((l) => ({ localRef: l.localRef, provider: l.provider }))
+      : [],
+    maxConcurrency: Math.min(Math.max(toInt(c?.maxConcurrency), 0), 64),
+  };
+}
+
+const NODE_SIGNAL_SOURCES: QuotaSource[] = ['reset_header', 'retry_after', 'body_text', 'policy_fallback'];
+
+/** Nodes may report exhaustion (never availability) with a bounded reset time. */
+function sanitizeSignal(d: Record<string, unknown>): QuotaSignal {
+  const now = Date.now();
+  const maxAhead = 31 * 24 * 3_600_000;
+  const source = NODE_SIGNAL_SOURCES.includes(d.source as QuotaSource) ? (d.source as QuotaSource) : 'policy_fallback';
+  const sig: QuotaSignal = { kind: 'exhausted', source, raw: typeof d.raw === 'string' ? d.raw.slice(0, 300) : undefined };
+  if (typeof d.resetAt === 'number' && d.resetAt > now - 60_000 && d.resetAt < now + maxAhead) sig.resetAt = d.resetAt;
+  else if (typeof d.retryAfterMs === 'number' && d.retryAfterMs >= 0 && d.retryAfterMs < maxAhead) sig.retryAfterMs = d.retryAfterMs;
+  if (sig.resetAt === undefined && sig.retryAfterMs === undefined) sig.source = 'policy_fallback';
+  return sig;
+}
+
+function normalizePolicy(mode: ExecutionMode, p: Partial<QuotaPolicy> | undefined): QuotaPolicy {
+  const windows = Array.isArray(p?.windows)
+    ? p!.windows.filter((w) => typeof w?.name === 'string' && Number(w?.durationMs) > 0)
+        .map((w) => ({ name: w.name, durationMs: Number(w.durationMs), ...(w.maxRequests ? { maxRequests: Number(w.maxRequests) } : {}) }))
+    : [];
+  const policy: QuotaPolicy = {
+    windows,
+    fallbackCooldownMs: Number(p?.fallbackCooldownMs) > 0 ? Number(p!.fallbackCooldownMs) : 15 * 60_000,
+    maxConcurrentSessions: Number(p?.maxConcurrentSessions) > 0 ? Number(p!.maxConcurrentSessions) : mode === 'node_subscription' ? 2 : 8,
+  };
+  if (mode === 'node_subscription' && policy.maxConcurrentSessions > SUBSCRIPTION_MAX_CONCURRENCY) {
+    throw new ToolError('policy_violation', `Subscription accounts are capped at ${SUBSCRIPTION_MAX_CONCURRENCY} concurrent sessions.`);
+  }
+  if (mode === 'hub_api') {
+    if (p?.budgetUsd !== undefined) policy.budgetUsd = Number(p.budgetUsd);
+    if (p?.priceUsdPerMTok) policy.priceUsdPerMTok = { input: Number(p.priceUsdPerMTok.input), output: Number(p.priceUsdPerMTok.output) };
+  } else if (p?.budgetUsd !== undefined) {
+    throw new ToolError('policy_violation', 'Budgets apply to hub_api accounts; subscriptions have provider-side limits.');
+  }
+  return policy;
+}
+
+function validateSpec(raw: Partial<SessionSpec> | undefined): SessionSpec {
+  if (!raw || typeof raw !== 'object') throw new ToolError('invalid_spec');
+  const { agent, workspace, prompt } = raw;
+  if (typeof agent !== 'string' || !agent) throw new ToolError('invalid_spec', 'agent required');
+  if (typeof workspace !== 'string' || !workspace.startsWith('/')) throw new ToolError('invalid_spec', 'absolute workspace path required');
+  if (typeof prompt !== 'string' || !prompt) throw new ToolError('invalid_spec', 'prompt required');
+  const spec: SessionSpec = { agent, workspace, prompt };
+  if (raw.model !== undefined) spec.model = String(raw.model);
+  if (raw.steps !== undefined) {
+    if (!Number.isInteger(raw.steps) || raw.steps < 1 || raw.steps > 10_000) throw new ToolError('invalid_spec', 'steps out of range');
+    spec.steps = raw.steps;
+  }
+  if (raw.stepDelayMs !== undefined) spec.stepDelayMs = Math.min(Math.max(Number(raw.stepDelayMs) || 0, 0), 60_000);
+  return spec;
+}
+
+function toInt(v: unknown): number {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.trunc(n) : 0;
+}
+
+function quota429(res: http.ServerResponse, resetAt: number | null, reason: string): void {
+  const headers: Record<string, string> = {};
+  if (resetAt !== null) {
+    headers['retry-after'] = String(Math.max(0, Math.ceil((resetAt - Date.now()) / 1000)));
+    headers['x-fleet-quota-reset'] = new Date(resetAt).toISOString();
+  }
+  sendJson(res, 429, { type: 'error', error: { type: 'rate_limit_error', message: `fleet quota: ${reason}` } }, headers);
+}
+
+/** Usage from a Messages API response: JSON body or SSE stream (message_start / message_delta). */
+export function extractUsage(contentType: string, body: string): { input: number; output: number } {
+  if (contentType.includes('application/json')) {
+    try {
+      const j = JSON.parse(body);
+      return { input: toInt(j?.usage?.input_tokens), output: toInt(j?.usage?.output_tokens) };
+    } catch {
+      return { input: 0, output: 0 };
+    }
+  }
+  let input = 0;
+  let output = 0;
+  for (const line of body.split('\n')) {
+    if (!line.startsWith('data:')) continue;
+    try {
+      const ev = JSON.parse(line.slice(5).trim());
+      if (ev.type === 'message_start') input = toInt(ev.message?.usage?.input_tokens);
+      if (ev.type === 'message_delta' && ev.usage?.output_tokens !== undefined) output = toInt(ev.usage.output_tokens);
+    } catch {
+      /* ignore keep-alives / partial lines */
+    }
+  }
+  return { input, output };
+}

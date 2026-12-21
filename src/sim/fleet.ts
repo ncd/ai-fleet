@@ -1,0 +1,218 @@
+import { mkdtempSync, readFileSync, rmSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { Hub, type HubOptions } from '../hub/hub.ts';
+import { NodeAgent, type LocalAccount } from '../agent/agent.ts';
+import { ScriptedDriver } from '../agent/drivers/scripted.ts';
+import type { LocalPolicy } from '../agent/policy.ts';
+import { McpClient } from '../shared/mcp.ts';
+import { sleep } from '../shared/http.ts';
+import type { ExecutionMode, QuotaPolicy, SessionSpec } from '../shared/types.ts';
+import { FakeProvider, type ResetSignal } from './fake-provider.ts';
+
+export const TEST_TIMINGS = {
+  hub: { tickMs: 20, nodeTimeoutMs: 400, lostAfterMs: 1500, maxPollWaitMs: 150 },
+  agent: { pollWaitMs: 100, retryMs: 50, flushMs: 20 },
+  driverRetryMs: 50,
+};
+
+export interface NodeSetup {
+  name: string;
+  policy?: Partial<LocalPolicy>;
+  /** mode A: whether this node has its own login for the main account (default true). */
+  loggedIn?: boolean;
+  /** mode A: additional personal logins on this node (localRef → provider-side account key). */
+  extraLogins?: Record<string, string>;
+}
+
+export interface FleetOptions {
+  mode: ExecutionMode;
+  nodes?: NodeSetup[];
+  quota?: Partial<QuotaPolicy>;
+  provider?: { windowMs?: number; maxRequests?: number; resetSignal?: ResetSignal };
+}
+
+export class Fleet {
+  mode: ExecutionMode;
+  provider = new FakeProvider();
+  hub!: Hub;
+  hubUrl = '';
+  owner!: McpClient;
+  ownerToken = '';
+  tenantId = '';
+  userId = '';
+  accountId = '';
+  /** Provider-side account key; quota at the provider is tracked per this key. */
+  providerAccount = 'acct-main';
+  apiKey = '';
+  agents = new Map<string, NodeAgent>();
+  nodeIds = new Map<string, string>();
+  /** Human steps needed to get this fleet working (for the A/B setup-complexity comparison). */
+  setupSteps: string[] = [];
+  readonly dir: string;
+  readonly workspaceRoot: string;
+  private hubPort = 0;
+  private hubOpts!: HubOptions;
+
+  constructor(mode: ExecutionMode) {
+    this.mode = mode;
+    this.dir = mkdtempSync(path.join(tmpdir(), 'ai-fleet-'));
+    this.workspaceRoot = path.join(this.dir, 'ws');
+  }
+
+  get dbPath(): string {
+    return path.join(this.dir, 'hub.db');
+  }
+
+  spec(overrides: Partial<SessionSpec> = {}): SessionSpec {
+    return { agent: 'scripted', workspace: path.join(this.workspaceRoot, 'repo'), prompt: 'do the thing', steps: 3, ...overrides };
+  }
+
+  async startHub(): Promise<void> {
+    this.hub = new Hub({ ...this.hubOpts, port: this.hubPort });
+    this.hubUrl = await this.hub.start();
+    this.hubPort = Number(new URL(this.hubUrl).port);
+  }
+
+  async stopHub(): Promise<void> {
+    await this.hub.stop();
+  }
+
+  /** Stop the Hub process, keep its database, start a new process on the same port. */
+  async restartHub(downMs = 0): Promise<void> {
+    await this.stopHub();
+    if (downMs) await sleep(downMs);
+    await this.startHub();
+  }
+
+  async addNode(n: NodeSetup): Promise<NodeAgent> {
+    const { code } = await this.owner.call<{ code: string }>('fleet_enrollment_code_create');
+    const { nodeId, token } = await NodeAgent.enroll(this.hubUrl, code, n.name);
+    this.setupSteps.push(`${n.name}: install + enroll agent`);
+    const localAccounts: Record<string, LocalAccount> = {};
+    if (this.mode === 'node_subscription' && n.loggedIn !== false) {
+      // The owner logs in on this machine; the resulting credential exists only on this node.
+      const credential = `sub-${n.name}-${randomBytes(8).toString('hex')}`;
+      this.provider.addCredential(credential, this.providerAccount);
+      localAccounts['claude-main'] = { provider: 'anthropic', baseUrl: this.provider.url, token: credential };
+      this.setupSteps.push(`${n.name}: interactive provider login by the account owner`);
+    }
+    for (const [localRef, providerAccount] of Object.entries(n.extraLogins ?? {})) {
+      const credential = `sub-${n.name}-${localRef}-${randomBytes(8).toString('hex')}`;
+      this.provider.addCredential(credential, providerAccount);
+      localAccounts[localRef] = { provider: 'anthropic', baseUrl: this.provider.url, token: credential };
+    }
+    const agent = new NodeAgent({
+      hubUrl: this.hubUrl,
+      token,
+      name: n.name,
+      drivers: { scripted: new ScriptedDriver({ retryMs: TEST_TIMINGS.driverRetryMs }) },
+      localAccounts,
+      policy: {
+        allowedModes: [this.mode],
+        agents: ['scripted'],
+        workspaceRoots: [this.workspaceRoot],
+        maxConcurrency: 2,
+        ...n.policy,
+      },
+      ...TEST_TIMINGS.agent,
+    });
+    await agent.start();
+    this.agents.set(n.name, agent);
+    this.nodeIds.set(n.name, nodeId);
+    if (this.mode === 'node_subscription' && n.loggedIn !== false && this.accountId) {
+      await this.owner.call('account_bind_node', { accountId: this.accountId, nodeId, localRef: 'claude-main' });
+      this.setupSteps.push(`${n.name}: bind account to node`);
+    }
+    return agent;
+  }
+
+  agent(name: string): NodeAgent {
+    return this.agents.get(name)!;
+  }
+
+  async waitFor<T>(fn: () => T | Promise<T>, what: string, timeoutMs = 10_000): Promise<NonNullable<T>> {
+    const start = Date.now();
+    for (;;) {
+      const v = await fn();
+      if (v) return v as NonNullable<T>;
+      if (Date.now() - start > timeoutMs) throw new Error(`timeout waiting for: ${what}`);
+      await sleep(15);
+    }
+  }
+
+  async session(id: string): Promise<any> {
+    return this.owner.call('session_get', { sessionId: id });
+  }
+
+  async waitState(id: string, states: string | string[], timeoutMs = 10_000): Promise<any> {
+    const want = Array.isArray(states) ? states : [states];
+    return this.waitFor(async () => {
+      const s = await this.session(id);
+      return want.includes(s.state) ? s : null;
+    }, `session ${id.slice(0, 8)} → ${want.join('|')}`, timeoutMs);
+  }
+
+  async events(id: string): Promise<any[]> {
+    const r = await this.owner.call('session_events', { sessionId: id, limit: 1000 });
+    return r.events;
+  }
+
+  hubDbContains(needle: string): boolean {
+    const files = [this.dbPath, `${this.dbPath}-wal`].filter(existsSync);
+    return files.some((f) => readFileSync(f).includes(Buffer.from(needle)));
+  }
+
+  async teardown(): Promise<void> {
+    for (const a of this.agents.values()) await a.stop().catch(() => {});
+    await this.hub.stop().catch(() => {});
+    await this.provider.stop();
+    rmSync(this.dir, { recursive: true, force: true });
+  }
+
+  static async create(o: FleetOptions): Promise<Fleet> {
+    const f = new Fleet(o.mode);
+    await f.provider.start();
+    f.provider.addAccount(f.providerAccount, {
+      windowMs: o.provider?.windowMs ?? 60_000,
+      maxRequests: o.provider?.maxRequests ?? 10_000,
+      resetSignal: o.provider?.resetSignal,
+    });
+    f.hubOpts = {
+      dbPath: f.dbPath,
+      masterKey: randomBytes(32),
+      upstreams: { anthropic: f.provider.url },
+      ...TEST_TIMINGS.hub,
+    };
+    await f.startHub();
+    const boot = f.hub.bootstrapTenant('home', 'owner@example.com');
+    f.tenantId = boot.tenantId;
+    f.userId = boot.userId;
+    f.ownerToken = boot.token;
+    f.owner = new McpClient(`${f.hubUrl}/mcp`, boot.token);
+    f.setupSteps.push('hub: deploy + bootstrap owner');
+
+    const policy = { fallbackCooldownMs: 300, maxConcurrentSessions: 2, ...o.quota };
+    if (o.mode === 'node_subscription') {
+      const acc = await f.owner.call('account_register', { provider: 'anthropic', mode: 'node_subscription', label: 'Claude Max (owner)', policy });
+      f.accountId = acc.id;
+      f.setupSteps.push('hub: register subscription account (metadata only)');
+    } else {
+      f.apiKey = `sk-ant-api-${randomBytes(16).toString('hex')}`;
+      f.provider.addCredential(f.apiKey, f.providerAccount);
+      const acc = await f.owner.call('account_register', {
+        provider: 'anthropic', mode: 'hub_api', label: 'Team API key', secret: f.apiKey,
+        policy: { priceUsdPerMTok: { input: 3, output: 15 }, ...policy },
+      });
+      f.accountId = acc.id;
+      f.setupSteps.push('hub: store API key once (encrypted)');
+    }
+    for (const n of o.nodes ?? [{ name: 'node-1' }]) await f.addNode(n);
+    await f.waitFor(async () => {
+      const nodes = await f.owner.call<any[]>('fleet_nodes_list');
+      return nodes.length === f.agents.size && nodes.every((n) => n.online && n.capabilities.modes.length > 0);
+    }, 'all nodes online');
+    return f;
+  }
+}

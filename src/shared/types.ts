@@ -1,0 +1,135 @@
+/**
+ * Contracts shared by the Hub and the Native Node Agent.
+ *
+ * Execution modes (see docs/ab-evaluation.md):
+ *  - node_subscription (A): the node uses its owner's own provider login. The Hub never sees it.
+ *  - hub_api           (B): the Hub holds an API credential and proxies model calls via its gateway.
+ * Everything else (agent, drivers, MCP, task lifecycle) is identical for both modes.
+ */
+
+export type ExecutionMode = 'node_subscription' | 'hub_api';
+export const EXECUTION_MODES: readonly ExecutionMode[] = ['node_subscription', 'hub_api'];
+
+export type SessionState =
+  | 'queued'
+  | 'assigned'
+  | 'running'
+  | 'paused'
+  | 'resuming'
+  | 'disconnected'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'lost';
+
+export const TERMINAL_STATES: readonly SessionState[] = ['completed', 'failed', 'cancelled', 'lost'];
+export const isTerminal = (s: SessionState): boolean => TERMINAL_STATES.includes(s);
+
+/** What the user (or orchestrator) wants; the Hub reconciles actual state towards it. */
+export type DesiredState = 'running' | 'paused' | 'cancelled';
+export type PauseReason = 'user' | 'quota';
+
+export interface SessionSpec {
+  /** Driver id on the node, e.g. "scripted" or "claude-code". */
+  agent: string;
+  /** Absolute path on the node; must be inside the node's local policy roots. */
+  workspace: string;
+  prompt: string;
+  model?: string;
+  /** Scripted driver only: number of model calls and delay between them. */
+  steps?: number;
+  stepDelayMs?: number;
+}
+
+export type QuotaSource =
+  | 'reset_header'
+  | 'retry_after'
+  | 'body_text'
+  | 'policy_fallback'
+  | 'hub_window'
+  | 'hub_budget'
+  | 'manual'
+  | 'reset_elapsed';
+
+export interface QuotaSignal {
+  kind: 'exhausted' | 'available';
+  /** Epoch ms. `null` means "no automatic reset" (e.g. budget exhausted). Omitted means unknown. */
+  resetAt?: number | null;
+  retryAfterMs?: number;
+  source: QuotaSource;
+  raw?: string;
+}
+
+/** Quota windows are configuration, never hardcoded (no fixed "5 hours"). */
+export interface QuotaWindow {
+  name: string;
+  durationMs: number;
+  /** Hub-enforced request cap; only enforceable when the Hub sees the traffic (hub_api). */
+  maxRequests?: number;
+}
+
+export interface QuotaPolicy {
+  windows: QuotaWindow[];
+  /** Cool-down used when the provider gives no reset signal at all. */
+  fallbackCooldownMs: number;
+  maxConcurrentSessions: number;
+  /** hub_api only. */
+  budgetUsd?: number;
+  priceUsdPerMTok?: { input: number; output: number };
+}
+
+/** How a driver reaches the model. Resolved on the node, per session, by execution mode. */
+export interface ModelAccess {
+  baseUrl: string;
+  headers: Record<string, string>;
+  /** Env vars for CLI drivers (e.g. ANTHROPIC_BASE_URL for hub_api). Empty for node_subscription. */
+  env: Record<string, string>;
+  /** True when model traffic goes through the Hub (so a Hub partition stalls the session). */
+  viaHub: boolean;
+}
+
+export interface SessionAssignment {
+  sessionId: string;
+  mode: ExecutionMode;
+  provider: string;
+  accountId: string;
+  /** node_subscription: which local login on the node to use. */
+  localRef?: string;
+  /** hub_api: short-lived, session-scoped token for the Hub gateway. Never a provider key. */
+  gatewayToken?: string;
+  spec: SessionSpec;
+  checkpoint?: unknown;
+}
+
+export type NodeCommandPayload =
+  | { type: 'start'; assignment: SessionAssignment }
+  | { type: 'pause'; sessionId: string; reason: PauseReason }
+  | { type: 'resume'; sessionId: string; gatewayToken?: string }
+  | { type: 'cancel'; sessionId: string };
+
+export type NodeCommand = NodeCommandPayload & { id: number };
+
+export type AgentEventType = 'state' | 'progress' | 'quota' | 'usage' | 'result';
+
+export interface AgentEvent {
+  sessionId: string;
+  /** Monotonic per session, assigned by the node. (sessionId, seq) is the idempotency key. */
+  seq: number;
+  type: AgentEventType;
+  data: Record<string, unknown>;
+  ts: number;
+}
+
+export interface NodeHello {
+  name: string;
+  capabilities: NodeCapabilities;
+  /** Sessions the node still holds; the Hub reconciles against these after reconnects/restarts. */
+  sessions: { sessionId: string; state: 'running' | 'paused' }[];
+}
+
+export interface NodeCapabilities {
+  agents: string[];
+  modes: ExecutionMode[];
+  localAccounts: { localRef: string; provider: string }[];
+  maxConcurrency: number;
+}

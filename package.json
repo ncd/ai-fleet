@@ -1,0 +1,14 @@
+{
+  "name": "ai-fleet",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "AI Fleet prototype: Hub, Native Node Agent, MCP, A/B execution modes",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "test": "node --disable-warning=ExperimentalWarning --test --test-reporter=spec \"test/**/*.test.ts\"",
+    "ab-eval": "node --disable-warning=ExperimentalWarning scripts/ab-eval.ts",
+    "hub": "node --disable-warning=ExperimentalWarning src/hub/main.ts",
+    "agent": "node --disable-warning=ExperimentalWarning src/agent/main.ts"
+  }
+}

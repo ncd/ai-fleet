@@ -1,0 +1,30 @@
+# 11. Technical Limitations
+
+Kept apart from [provider-terms.md](provider-terms.md): this file lists what is *technically*
+possible or reliable, not what is permitted.
+
+## 11.1 Provider-side
+
+| # | Limitation | Affects | Consequence / mitigation |
+|---|-----------|---------|--------------------------|
+| T1 | Subscriptions have **no documented API for the remaining quota**. The only signals are what the CLI prints when a limit is hit (sometimes including a reset time) | A | Quota is reactive. Parse CLI output (`looksRateLimited`, body-text reset parsing); fall back to the account's configured cool-down; cap concurrency |
+| T2 | CLI output formats are not stable contracts (stream-json fields, limit messages) | A | Parsers are isolated in the driver with unit tests; capture real fixtures in the next spike; unknown shapes fall back to `policy_fallback` |
+| T3 | Subscription limits combine several windows (e.g. a session window plus a weekly cap), and the exact sizes change | A | `QuotaPolicy.windows[]` is configuration; provider-stated resets always win over guesses (`applySignal`) |
+| T4 | API rate limits are documented through response headers: `retry-after`, `anthropic-ratelimit-*-reset` (RFC 3339), OpenAI `x-ratelimit-reset-*` (durations) | B | Parsed in `parseRateLimit`. Windows enforced by the Hub reduce how often the provider returns 429 |
+| T5 | Token-based limits (ITPM/OTPM) are not request-based | B | The prototype's Hub windows count requests only; add token windows using the metered usage |
+| T6 | Streaming responses carry usage in SSE events (`message_start`, `message_delta`) | B | The gateway tees the stream and parses usage after completion (unit-tested); cost uses per-account configured prices |
+| T7 | A headless CLI turn (`claude -p`) can't be paused mid-turn | A, B | Pause = interrupt + `--resume <native session id>`. The in-flight turn is lost and redone. The scripted driver pauses only at step boundaries |
+
+## 11.2 Prototype-side (current implementation)
+
+| # | Limitation | Planned fix |
+|---|-----------|-------------|
+| L1 | The provider is simulated; the real Claude Code driver is unit-tested only; there is no Codex driver | Real-CLI spike (needs owner approval: it uses subscription quota) |
+| L2 | Agent outbox and sessions are in memory: a node *process* restart drops unsent events, and the Hub marks that node's sessions `lost` | Persist outbox + native session ids locally |
+| L3 | Transport is HTTP long-poll with no TLS of its own | Bind to the Tailscale IP (WireGuard encryption) or use `tailscale serve` for HTTPS; WSS later if needed |
+| L4 | Auth: bootstrap user tokens; nodes use bearer tokens (hashed at rest); no Google OIDC; no Ed25519 device keys | Per the v0.1 security design |
+| L5 | SQLite single writer; one Hub process; no HA | Enough for tens of nodes. Postgres + standby only if Mode B must be highly available |
+| L6 | Quota pauses for *other* sessions on an exhausted account take effect at their next step boundary, not instantly | Acceptable; real CLIs get an interrupt |
+| L7 | `node_subscription` usage reporting depends on what the CLI emits | Report "unknown" honestly; no cost estimate for subscriptions |
+| L8 | Approvals, scoped orchestrator tokens and the PWA are not implemented | Gaps G3, G4, G6 in architecture-review.md |
+| L9 | No typecheck runs: the project has no dependencies, and `tsc` would be a new devDependency | Add `typescript` + `@types/node` (needs approval) |

@@ -1,0 +1,64 @@
+/**
+ * Native Node Agent entry point: `npm run agent -- <config.json>`
+ *
+ * {
+ *   "hubUrl": "http://100.x.y.z:7700",
+ *   "name": "desktop",
+ *   "tokenFile": "~/.config/ai-fleet/node.token",
+ *   "enrollCode": "<one-time code, first run only>",
+ *   "policy": { "allowedModes": ["node_subscription"], "agents": ["claude-code"],
+ *               "workspaceRoots": ["/Users/me/Workspace"], "maxConcurrency": 2 },
+ *   "localAccounts": { "claude-main": { "provider": "anthropic" } }
+ * }
+ * `localAccounts` only names logins that already exist on this machine (e.g. `claude login`);
+ * it never contains their credentials. The policy file is local and cannot be changed by the Hub.
+ */
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import path from 'node:path';
+import { NodeAgent, type LocalAccount } from './agent.ts';
+import { ClaudeCodeDriver } from './drivers/claude-code.ts';
+import { ScriptedDriver } from './drivers/scripted.ts';
+import type { LocalPolicy } from './policy.ts';
+
+interface AgentConfig {
+  hubUrl: string;
+  name: string;
+  tokenFile: string;
+  enrollCode?: string;
+  policy: LocalPolicy;
+  localAccounts?: Record<string, LocalAccount>;
+}
+
+const expand = (p: string) => (p.startsWith('~/') ? path.join(homedir(), p.slice(2)) : p);
+const configPath = process.argv[2];
+if (!configPath) {
+  console.error('usage: npm run agent -- <config.json>');
+  process.exit(2);
+}
+const cfg = JSON.parse(readFileSync(configPath, 'utf8')) as AgentConfig;
+const tokenFile = expand(cfg.tokenFile);
+
+if (!existsSync(tokenFile)) {
+  if (!cfg.enrollCode) throw new Error(`no token at ${tokenFile} and no enrollCode in config`);
+  const { nodeId, token } = await NodeAgent.enroll(cfg.hubUrl, cfg.enrollCode, cfg.name);
+  mkdirSync(path.dirname(tokenFile), { recursive: true, mode: 0o700 });
+  writeFileSync(tokenFile, token, { mode: 0o600 });
+  console.log(`[agent] enrolled as ${nodeId}; token stored at ${tokenFile}`);
+}
+
+const agent = new NodeAgent({
+  hubUrl: cfg.hubUrl,
+  token: readFileSync(tokenFile, 'utf8').trim(),
+  name: cfg.name,
+  policy: cfg.policy,
+  localAccounts: cfg.localAccounts,
+  drivers: { 'claude-code': new ClaudeCodeDriver(), scripted: new ScriptedDriver() },
+});
+await agent.start();
+console.log(`[agent] ${cfg.name} connected to ${cfg.hubUrl}; node MCP at ${agent.mcpUrl}`);
+for (const sig of ['SIGINT', 'SIGTERM'] as const) {
+  process.on(sig, () => {
+    agent.stop().finally(() => process.exit(0));
+  });
+}
