@@ -55,8 +55,13 @@ await step(1, 'Docker node registered and online in the PWA', async () => {
 
 let sessionId = '';
 await step(2, 'Dispatch Hello World (Python) from the PWA to docker-1', async () => {
-  await ev(`document.querySelector('[data-live="new-task"]').click(); return true`);
-  await waitEval(`return !!document.getElementById('nt-form')`, 'new task dialog');
+  // Manual dispatch lives under Sessions → Advanced (O8.0); the top bar is Orchestrate.
+  await ev(`location.hash = '#/tasks'; return true`);
+  await waitEval(`return !!document.querySelector('[data-live="advanced-run"]')`, 'Sessions → Advanced');
+  await ev(`document.querySelector('[data-live="advanced-run"]').click(); return true`);
+  await waitEval(`return !!document.getElementById('nt-form')`, 'manual session dialog');
+  const driver = await ev(`return document.querySelector('#nt-form [name=agent]').value`);
+  if (driver !== 'script-runner') throw new Error(`driver ${driver}`);
   const nodeName = await ev(`const s = document.querySelector('#nt-form [name=nodeId]'); return s.options[s.selectedIndex].text`);
   if (!nodeName.startsWith('docker-1')) throw new Error(`target ${nodeName}`);
   await ev(`document.querySelector('[data-live="nt-submit"]').click(); return true`);

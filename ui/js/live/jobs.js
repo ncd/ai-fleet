@@ -83,10 +83,7 @@ export const jobsView = {
         <div class="meta">${esc(counts)} · ${rel(j.createdAt)}</div></div><div class="right">${pill(j.status)}</div></a>`;
     }).join('') || '<div class="card-pad muted">No jobs yet. Start one with Orchestrate.</div>',
   },
-  onClick(el, ctx) {
-    if (el.dataset.live === 'orchestrate') orchestrateModal();
-    if (el.dataset.live === 'orch-submit') submitOrchestrate(ctx);
-  },
+  // Orchestrate / orch-submit are handled app-wide (the top-bar button opens the same dialog).
 };
 
 export const jobView = {
@@ -153,24 +150,24 @@ export const jobView = {
   },
 };
 
-function orchestrateModal() {
+export function orchestrateModal() {
   document.getElementById('overlay').innerHTML = `<div class="overlay" data-live="modal-backdrop"><div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="or-title">
     <div class="modal-head"><h2 id="or-title">Orchestrate <span class="mode-badge live" style="margin-left:6px">LIVE</span></h2><button class="btn ghost icon-only" data-live="modal-close" aria-label="Close">${icon('x')}</button></div>
     <form id="or-form" class="modal-body" onsubmit="return false">
       <div class="field"><label>Goal</label><textarea class="input" name="goal" rows="5" required placeholder="What should be done? The orchestrator decides how and where."></textarea></div>
-      <div class="field" style="max-width:220px"><label>Max tasks</label><input class="input" name="maxTasks" type="number" min="1" max="200" value="20"></div>
       <div class="notice neutral">${icon('shield', 'sm')}<span>An AI CLI (Claude Code) on an AI-capable node becomes the orchestrator. It uses <b>your node's subscription login</b> and a job-scoped token — never your owner token. It waits if no AI node is available.</span></div>
       <div class="notice crit" id="or-error" hidden></div>
     </form>
     <div class="modal-foot"><button class="btn" data-live="modal-close">Cancel</button><button class="btn primary" data-live="orch-submit">${icon('branch', 'sm')}Start</button></div></div></div>`;
 }
 
-async function submitOrchestrate(ctx) {
+export async function submitOrchestrate(ctx) {
   const form = document.getElementById('or-form');
   if (!form.reportValidity()) return;
   const fd = new FormData(form);
   try {
-    const r = await ctx.call('orchestrate', { goal: String(fd.get('goal')), maxTasks: Number(fd.get('maxTasks')) || 20 });
+    // Only the goal: the orchestrator decides decomposition, nodes and drivers (product direction).
+    const r = await ctx.call('orchestrate', { goal: String(fd.get('goal')) });
     document.getElementById('overlay').innerHTML = '';
     await ctx.refresh();
     location.hash = `#/jobs/${r.job.id}`;

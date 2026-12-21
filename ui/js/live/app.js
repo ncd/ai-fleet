@@ -2,7 +2,8 @@
 // Screens grow with the backend milestones (R2/R3); anything not backed by the Hub is not shown.
 import { call, token, signIn, AuthError } from './client.js';
 import { esc, icon, rel, statePill, modeBadge } from '../ui.js';
-import { views, newTaskModal, submitNewTask } from './views.js';
+import { views, manualSessionModal, submitManualSession } from './views.js';
+import { orchestrateModal, submitOrchestrate } from './jobs.js';
 import { inboxCount } from './inbox.js';
 
 const $ = (id) => document.getElementById(id);
@@ -17,9 +18,15 @@ function chrome() {
   badge.textContent = `LIVE · ${location.host}`;
   badge.title = 'Connected to a real Hub. Everything shown comes from real nodes and sessions.';
   document.querySelector('.search-btn')?.setAttribute('hidden', '');
-  // Live dispatch: the top-bar button opens the real New task dialog.
+  // LIVE top bar: Orchestrate (goal only). Manual sessions live under Sessions → Advanced.
   const nb = document.querySelector('.topbar [data-action="new-session"]');
-  if (nb && !nb.dataset.live) { nb.dataset.live = 'new-task'; nb.removeAttribute('data-action'); }
+  if (nb && !nb.dataset.live) {
+    nb.dataset.live = 'orchestrate';
+    nb.removeAttribute('data-action');
+    nb.setAttribute('aria-label', 'Orchestrate');
+    nb.title = 'Orchestrate: give a goal; the orchestrator plans and dispatches the work';
+    nb.innerHTML = `${icon('branch', 'sm')}<span class="hide-m">Orchestrate</span>`;
+  }
   $('demo').hidden = true;
   const sec = location.hash.replace(/^#\/?/, '').split('/')[0];
   const waiting = inboxCount(state);
@@ -135,8 +142,10 @@ function start() {
 document.addEventListener('click', (e) => {
   const el = e.target.closest('[data-live]');
   if (!el) return;
-  if (el.dataset.live === 'new-task') return newTaskModal({ state });
-  if (el.dataset.live === 'nt-submit') return submitNewTask({ call, state });
+  if (el.dataset.live === 'orchestrate') return orchestrateModal();
+  if (el.dataset.live === 'orch-submit') return submitOrchestrate({ call, state, refresh: poll });
+  if (el.dataset.live === 'advanced-run') return manualSessionModal({ state });
+  if (el.dataset.live === 'nt-submit') return submitManualSession({ call, state });
   if (el.dataset.live === 'modal-close' || (el.dataset.live === 'modal-backdrop' && e.target === el)) { document.getElementById('overlay').innerHTML = ''; return; }
   if (el.dataset.live === 'signout') {
     token.clear();

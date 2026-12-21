@@ -85,7 +85,8 @@ export const views = [
   {
     route: /^tasks$/,
     title: () => [{ label: 'Sessions' }],
-    render: () => `<div class="page-head"><div class="grow"><h1>Sessions</h1><p>Every execution attempt on this Hub, newest first. Orchestrated work is grouped under Jobs.</p></div></div>
+    render: () => `<div class="page-head"><div class="grow"><h1>Sessions</h1><p>Every execution attempt on this Hub, newest first. Orchestrated work is grouped under Jobs.</p></div>
+      <button class="btn" data-live="advanced-run" title="Advanced: run one session on a node you pick">${icon('sliders', 'sm')}Advanced: run manually</button></div>
       <section class="card"><div class="card-list" data-region="list"></div></section>`,
     regions: { list: ({ state }) => [...state.sessions].reverse().map((s) => sessionRow(state, s)).join('') || empty('No tasks yet.') },
   },
@@ -153,33 +154,74 @@ function activityLine(e) {
   }
 }
 
-function newTaskModal(ctx) {
+/** Drivers an online node offers, with their kind (ai | execution) from the capability registry. */
+function nodeDrivers(state, n) {
+  const caps = (state.caps ?? []).find((c) => c.nodeId === n.id);
+  return n.capabilities.agents.map((name) => ({ name, kind: caps?.drivers.find((d) => d.name === name)?.kind ?? (name === 'script-runner' ? 'execution' : 'ai') }));
+}
+
+/** Accounts usable for a driver on a node: the built-in local account for execution drivers; AI accounts bound to that node otherwise. */
+function accountsFor(state, nodeId, kind) {
+  if (kind === 'execution') return state.accounts.filter((a) => a.provider === 'local' && a.scope === 'tenant');
+  return state.accounts.filter((a) => a.provider !== 'local' && (a.logins ?? []).some((l) => l.nodeId === nodeId));
+}
+
+/**
+ * Sessions → Advanced: run ONE session by hand (debugging). Orchestrated work goes through
+ * Orchestrate instead. Only nodes that offer the chosen driver are listed; the driver comes from
+ * each node's capabilities, never a fixed value.
+ */
+function manualSessionModal(ctx) {
   const online = ctx.state.nodes.filter((n) => n.online && n.capabilities.agents.length);
-  if (!online.length) return alertModal('No online node can take a task right now.');
-  const local = ctx.state.accounts.find((a) => a.provider === 'local') ?? ctx.state.accounts[0];
+  if (!online.length) return alertModal('No online node can run a session right now.');
+  const drivers = [...new Set(online.flatMap((n) => n.capabilities.agents))].sort();
   const o = document.getElementById('overlay');
   o.innerHTML = `<div class="overlay" data-live="modal-backdrop"><div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="nt-title">
-    <div class="modal-head"><h2 id="nt-title">New task <span class="mode-badge live" style="margin-left:6px">LIVE</span></h2><button class="btn ghost icon-only" data-live="modal-close" aria-label="Close">${icon('x')}</button></div>
+    <div class="modal-head"><h2 id="nt-title">Run a session manually <span class="mode-badge live" style="margin-left:6px">LIVE</span></h2><button class="btn ghost icon-only" data-live="modal-close" aria-label="Close">${icon('x')}</button></div>
     <form id="nt-form" class="modal-body">
-      <div class="grid cols-2">
-        <div class="field"><label>Node</label><select class="input" name="nodeId">${online.map((n) => `<option value="${esc(n.id)}" ${n.name.startsWith('docker') ? 'selected' : ''}>${esc(n.name)} · ${esc(n.capabilities.agents.join(', '))}</option>`).join('')}</select></div>
-        <div class="field"><label>Account</label><select class="input" name="accountId">${ctx.state.accounts.map((a) => `<option value="${esc(a.id)}" ${a.id === local?.id ? 'selected' : ''}>${esc(a.label)}${a.provider === 'local' ? ' · no AI' : ''}</option>`).join('')}</select></div>
-        <div class="field"><label>Driver</label><select class="input" name="agent"><option value="script-runner">script-runner (no AI)</option></select><span class="hint">Real execution on the node. AI drivers need a node with that driver and login.</span></div>
-        <div class="field"><label>Workspace (relative to the node's root)</label><input class="input" name="workspace" value="${esc(TEMPLATES.hello.workspace)}" pattern="[A-Za-z0-9._\\-]+(/[A-Za-z0-9._\\-]+)*" required></div>
+      <div class="notice neutral">${icon('sliders', 'sm')}<span><b>Advanced.</b> One session on a node you pick, outside any job. For real work use <b>Orchestrate</b>: the orchestrator decides nodes and drivers.</span></div>
+      <div class="grid cols-2 mt-s">
+        <div class="field"><label>Driver</label><select class="input" name="agent">${drivers.map((d) => `<option value="${esc(d)}" ${d === 'script-runner' ? 'selected' : ''}>${esc(d)}</option>`).join('')}</select><span class="hint" data-nt="kind"></span></div>
+        <div class="field"><label>Node <span class="faint">— only nodes that offer this driver</span></label><select class="input" name="nodeId"></select></div>
+        <div class="field"><label>Account</label><select class="input" name="accountId"></select><span class="hint" data-nt="account-hint"></span></div>
+        <div class="field"><label>Workspace (relative to the node's root)</label><input class="input" name="workspace" pattern="[A-Za-z0-9._\\-]+(/[A-Za-z0-9._\\-]+)*" required></div>
       </div>
-      <div class="field"><label>Task script <span class="faint">— template: ${esc(TEMPLATES.hello.label)}</span></label><textarea class="input mono" name="prompt" rows="7" required>${esc(TEMPLATES.hello.script)}</textarea></div>
+      <div class="field"><label data-nt="prompt-label">Task script</label><textarea class="input mono" name="prompt" rows="7" required></textarea></div>
       <label class="row" style="gap:8px"><input type="checkbox" name="interactive" checked> <span><b>Interactive</b> <span class="muted small">— wait for follow-up instructions after each turn</span></span></label>
-      <div class="notice neutral">${icon('shield', 'sm')}<span>Runs as a real session on the selected node. The node's local policy decides what is allowed (e.g. only <code>python3</code> in its workspace).</span></div>
+      <div class="notice warn" data-nt="ai-note" hidden>${icon('alert', 'sm')}<span>An AI driver runs the real CLI on that node with its own login and <b>uses its subscription quota</b>.</span></div>
       <div class="notice crit" id="nt-error" hidden></div>
     </form>
-    <div class="modal-foot"><button class="btn" data-live="modal-close">Cancel</button><button class="btn primary" data-live="nt-submit">${icon('send', 'sm')}Dispatch</button></div></div></div>`;
+    <div class="modal-foot"><button class="btn" data-live="modal-close">Cancel</button><button class="btn primary" data-live="nt-submit">${icon('send', 'sm')}Run session</button></div></div></div>`;
+  const form = document.getElementById('nt-form');
+  const refresh = (driverChanged) => {
+    const agent = form.agent.value;
+    const nodes = online.filter((n) => n.capabilities.agents.includes(agent));
+    const keep = form.nodeId.value;
+    const pick = nodes.find((n) => n.id === keep) ?? nodes.find((n) => n.name.startsWith('docker')) ?? nodes[0];
+    form.nodeId.innerHTML = nodes.map((n) => `<option value="${esc(n.id)}" ${n === pick ? 'selected' : ''}>${esc(n.name)} · ${esc(n.capabilities.agents.join(', '))}</option>`).join('');
+    const kind = nodeDrivers(ctx.state, pick).find((d) => d.name === agent)?.kind ?? 'ai';
+    const accounts = accountsFor(ctx.state, pick.id, kind);
+    form.accountId.innerHTML = accounts.map((a) => `<option value="${esc(a.id)}">${esc(a.label)}${a.provider === 'local' ? ' · no AI' : ''}</option>`).join('');
+    form.querySelector('[data-nt="kind"]').textContent = kind === 'execution' ? 'Runs real processes, no AI.' : 'AI driver: uses an AI account set up on that node.';
+    form.querySelector('[data-nt="account-hint"]').textContent = accounts.length ? '' : (kind === 'execution' ? 'No local account.' : 'No AI account is set up on this node.');
+    form.querySelector('[data-nt="ai-note"]').hidden = kind !== 'ai';
+    form.querySelector('[data-nt="prompt-label"]').textContent = kind === 'execution' ? `Task script — template: ${TEMPLATES.hello.label}` : 'Prompt for the AI';
+    if (driverChanged) {
+      form.workspace.value = kind === 'execution' ? TEMPLATES.hello.workspace : `manual/${agent}`;
+      form.prompt.value = kind === 'execution' ? TEMPLATES.hello.script : '';
+    }
+    document.querySelector('[data-live="nt-submit"]').disabled = !accounts.length;
+  };
+  form.agent.addEventListener('change', () => refresh(true));
+  form.nodeId.addEventListener('change', () => refresh(false));
+  refresh(true);
 }
 
 function alertModal(text) {
   document.getElementById('overlay').innerHTML = `<div class="overlay" data-live="modal-backdrop"><div class="modal"><div class="modal-body"><p>${esc(text)}</p></div><div class="modal-foot"><button class="btn" data-live="modal-close">OK</button></div></div></div>`;
 }
 
-async function submitNewTask(ctx) {
+async function submitManualSession(ctx) {
   const form = document.getElementById('nt-form');
   if (!form.reportValidity()) return;
   const fd = new FormData(form);
@@ -419,4 +461,4 @@ nodeDetail.mount = (root, ctx) => {
   nodeDetail.unmount = () => { stopped = true; };
 };
 
-export { newTaskModal, submitNewTask };
+export { manualSessionModal, submitManualSession };
