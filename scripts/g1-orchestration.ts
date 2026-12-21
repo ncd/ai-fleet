@@ -3,7 +3,7 @@
  * "sum 1..4"; the actual Python runs on the Docker node; events, result, report and the LIVE PWA
  * are verified. Uses real subscription quota (a few orchestrator turns). Never an API key.
  *
- *   npm run g1 -- --dry-run                                   # same flow, FAKE orchestrator CLI, no quota
+ *   npm run g1 -- --dry-run [--simulate-cli leak-tools|no-tools-field]   # FAKE CLI, no quota
  *   FLEET_REAL_AI=1 npm run g1 -- --approved [--model <m>] [--profile ~/.claude-personal] [--keep]
  *
  * The real run refuses without BOTH FLEET_REAL_AI=1 and --approved, refuses the ~/.claude profile,
@@ -77,7 +77,9 @@ async function main() {
 
   // Orchestrator CLI: the real `claude` (subscription login in the profile) or the fake one.
   const claude = dry
-    ? { bin: process.execPath, binArgs: [path.join(root, 'test/fixtures/fake-orchestrator.mjs'), 'pipeline'] }
+    ? { bin: process.execPath, binArgs: [path.join(root, 'test/fixtures/fake-orchestrator.mjs'), 'pipeline',
+      // Dry run only: --simulate-cli leak-tools | no-tools-field exercises the fail-closed guard.
+      ...(opt('simulate-cli') ? [`--${opt('simulate-cli')}`, '--delay-calls-ms=1500'] : [])] }
     : { bin: execFileSync('/bin/zsh', ['-c', 'whence -p claude'], { encoding: 'utf8' }).trim(), binArgs: [] as string[] };
   log(`${dry ? 'DRY RUN (fake orchestrator CLI, no quota)' : 'REAL RUN (Claude Code on the Claude Max subscription)'} · profile ${dry ? '(unused)' : profile}${model ? ` · model ${model}` : ''}`);
 
@@ -87,6 +89,9 @@ async function main() {
   writeFileSync(path.join(dir, 'hub', 'owner.token'), boot.token, { mode: 0o600 });
   const owner = new McpClient(`${hubUrl}/mcp`, boot.token);
   log(`Hub ${hubUrl} (loopback only) · PWA ${hubUrl}/app/`);
+  // Evidence is written whatever happens (also when a guard stops the run), never with secrets.
+  const evidence: Record<string, unknown> = { mode: dry ? 'dry-run' : 'real', model: model ?? 'default', at: new Date().toISOString() };
+  let aborted: string | null = null;
 
   try {
     // ── Mac node: orchestrator only (claude-code driver, no execution commands) ──
@@ -170,17 +175,29 @@ async function main() {
     const pwa = await pwaCheck(`${hubUrl}/app/#/jobs/${job.id}`, boot.token, path.join(evidenceDir, 'pwa-job.png'), final?.title ?? null);
     check('LIVE PWA shows the job: Mac as orchestrator, the Docker task, the final report', pwa.ok, pwa.detail);
 
-    writeFileSync(path.join(evidenceDir, 'g1.json'), JSON.stringify({
-      mode: dry ? 'dry-run' : 'real', model: model ?? 'default', at: new Date().toISOString(), jobId: job.id, checks,
+    Object.assign(evidence, {
+      jobId: job.id,
       orchestrator: { status: done.status, attempts: done.attempts, summary: done.summary, node: 'mac-orchestrator', authTurns: auth.map((e: any) => ({ apiKeySource: e.data.apiKeySource, model: e.data.model, tools: e.data.tools })) },
       tasks: work.map((t) => ({ key: t.key, kind: t.kind, status: t.status, node: t.session?.nodeId === dock.id ? 'g1-docker' : t.session?.nodeId ?? null, summary: t.summary })),
       report: final ? { title: final.title, body: final.body } : null, quota: quota ?? null,
-    }, null, 2), { mode: 0o600 });
+    });
     const failed = checks.filter((c) => !c.ok).length;
     log(`${checks.length - failed}/${checks.length} checks passed · evidence: ${path.relative(root, evidenceDir)}/`);
     process.exitCode = failed ? 1 : 0;
     if (keep) { log(`--keep: running; PWA ${hubUrl}/app/ (token in .fleet-g1/hub/owner.token) · Ctrl+C to stop`); await new Promise(() => {}); }
+  } catch (err) {
+    aborted = (err as Error).message;
+    throw err;
   } finally {
+    // Partial evidence on a stop: what was checked, and the orchestrator's error if it failed.
+    const jobs = await owner.call<any[]>('job_list', {}).catch(() => []);
+    if (!evidence.jobId && jobs[0]) {
+      const o = jobs[0].orchestratorTaskId ? await owner.call<any>('task_get', { taskId: jobs[0].orchestratorTaskId }).catch(() => null) : null;
+      Object.assign(evidence, { jobId: jobs[0].id, orchestrator: o ? { status: o.status, attempts: o.attempts, error: o.error, summary: o.summary } : null });
+    }
+    const text = JSON.stringify({ ...evidence, checks, ...(aborted ? { aborted } : {}) }, null, 2);
+    if (!text.includes(boot.token) && !text.includes('fjb_')) writeFileSync(path.join(evidenceDir, 'g1.json'), text, { mode: 0o600 });
+    else log('evidence withheld: it would have contained a token');
     await hub.stop().catch(() => {});
   }
 }
@@ -223,9 +240,17 @@ async function pwaCheck(url: string, token: string, shot: string, reportTitle: s
   }
 }
 
+/** Bounded cleanup: SIGTERM the agent, SIGKILL it after 10 s, remove the Docker node, then exit. */
 async function cleanup() {
-  for (const p of procs) p.kill('SIGTERM');
+  await Promise.all(procs.map((p) => new Promise<void>((resolve) => {
+    if (p.exitCode !== null || p.signalCode !== null) return resolve();
+    const killer = setTimeout(() => { log('agent did not stop within 10 s: SIGKILL'); p.kill('SIGKILL'); }, 10_000);
+    p.once('exit', () => { clearTimeout(killer); resolve(); });
+    p.kill('SIGTERM');
+  })));
   removeNode('g1-docker');
+  log('cleanup done (agent stopped, Docker node removed)');
 }
 process.on('SIGINT', () => { cleanup().finally(() => process.exit(130)); });
-main().catch((err) => { console.error(`[g1] ${err.message}`); process.exitCode = 1; }).finally(cleanup);
+main().catch((err) => { console.error(`[g1] ${err.message}`); process.exitCode = 1; })
+  .finally(() => cleanup().finally(() => process.exit(process.exitCode ?? 0)));

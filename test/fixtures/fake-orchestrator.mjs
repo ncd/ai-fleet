@@ -71,8 +71,12 @@ const record = () => {
 };
 
 // Like the real CLI, report the tools the model can use: with `--tools ""` only MCP tools remain.
-const builtins = arg('--tools') === '' ? [] : ['Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep', 'WebFetch', 'WebSearch'];
-out({ type: 'system', subtype: 'init', session_id: sid, apiKeySource: 'none', model: 'fake-orchestrator', tools: [...builtins, ...allowedTools] });
+// --leak-tools: a CLI that ignored `--tools ""`; --no-tools-field: a CLI that reports no tool list.
+const builtins = arg('--tools') === '' && !rest.includes('--leak-tools') ? [] : ['Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep', 'WebFetch', 'WebSearch'];
+out({ type: 'system', subtype: 'init', session_id: sid, apiKeySource: 'none', model: 'fake-orchestrator',
+  ...(rest.includes('--no-tools-field') ? {} : { tools: [...builtins, ...allowedTools] }) });
+// Like a real model turn, the first tool call comes a moment after init.
+await new Promise((r) => setTimeout(r, Number(opt('delay-calls-ms') ?? 0)));
 const say = (text) => out({ type: 'assistant', session_id: sid, message: { role: 'assistant', content: [{ type: 'text', text }] } });
 const finish = (text0) => {
   const text = canaries.length ? `${text0} ${canaries.join(' ')}` : text0;

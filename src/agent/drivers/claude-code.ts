@@ -52,6 +52,14 @@ export const ORCHESTRATOR_SETTINGS = {
   claudeMdExcludes: ['**/CLAUDE.md', '**/CLAUDE.local.md', '**/.claude/CLAUDE.md', '**/.claude/rules/**', '**/AGENTS.md'],
 } as const;
 
+/**
+ * The only tools an orchestrator turn may have: the job token's Fleet tools, the node progress tool,
+ * and EndConversation (the docs: `--tools ""` cannot remove it while MCP tools remain).
+ */
+export function isAllowedOrchestratorTool(tool: string, fleetTools: readonly string[]): boolean {
+  return tool === 'EndConversation' || NODE_MCP_ALLOWED_TOOLS.includes(tool) || fleetTools.some((t) => tool === `mcp__${FLEET_MCP_SERVER}__${t}`);
+}
+
 /** Env for orchestrator turns only (documented variable; auto memory neither loads nor writes). */
 export const ORCHESTRATOR_ENV: Readonly<Record<string, string>> = { CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' };
 
@@ -128,6 +136,7 @@ export class ClaudeCodeDriver implements SessionDriver {
     let result: StreamJsonResult | null = null;
     let stopped: 'pause' | 'cancel' | null = null;
     let apiKeyViolation: string | null = null;
+    let toolViolation: string | null = null;
     let rejected: QuotaStatus | null = null;
     const watcher = setInterval(() => {
       const stop = ctx.stopRequested();
@@ -151,6 +160,16 @@ export class ClaudeCodeDriver implements SessionDriver {
             ...(ctx.fleet && ev.tools ? { tools: ev.tools } : {}) });
         // Mode A must run on the owner's subscription login. Any API key source means the CLI
         // would bill an API key instead — stop before the first model call completes.
+        // Orchestrator: fail closed unless the CLI itself reports ONLY AI Fleet tools. No fallback:
+        // a CLI that ignored a flag, or reports no tool list, does not get to run the turn.
+        const fleet = ctx.fleet;
+        if (fleet && !toolViolation) {
+          const extra = ev.tools ? ev.tools.filter((t) => !isAllowedOrchestratorTool(t, fleet.tools)) : null;
+          if (!extra || extra.length) {
+            toolViolation = extra ? extra.slice(0, 20).join(', ') : 'the CLI reported no tool list';
+            child.kill('SIGINT');
+          }
+        }
         if (ctx.mode === 'node_subscription' && ev.apiKeySource && ev.apiKeySource !== 'none' && !apiKeyViolation) {
           apiKeyViolation = ev.apiKeySource;
           child.kill('SIGINT');
@@ -179,6 +198,7 @@ export class ClaudeCodeDriver implements SessionDriver {
     const se = spawnError as Error | null;
     if (se) return { kind: 'failed', error: `cannot start ${this.bin}: ${se.message}` };
     if (apiKeyViolation) return { kind: 'failed', error: `api_key_in_use: CLI reported apiKeySource=${apiKeyViolation} in node_subscription mode` };
+    if (toolViolation) return { kind: 'failed', error: `orchestrator_tools_violation: ${toolViolation}` };
     if (stopped === 'cancel') return { kind: 'cancelled' };
     if (stopped === 'pause') return { kind: 'paused', reason: ctx.pauseReason(), checkpoint };
     const r = result as StreamJsonResult | null;

@@ -165,6 +165,31 @@ describe('orchestrator instructions are only AI Fleet\u2019s (G1 condition)', ()
   });
 });
 
+describe('orchestrator tool guard (G1 condition: fail closed, no fallback)', () => {
+  for (const [name, opt, re] of [
+    ['a CLI that ignored --tools (Bash, Read… still present)', '--leak-tools', /^orchestrator_tools_violation: Bash, Read, Write, Edit, Glob, Grep, WebFetch, WebSearch$/],
+    ['a CLI that reports no tool list', '--no-tools-field', /^orchestrator_tools_violation: the CLI reported no tool list$/],
+  ] as const) {
+    it(`stops the turn at init for ${name}; nothing runs, nothing is retried or loosened`, async () => {
+      const f = await Fleet.create({ mode: 'node_subscription', nodes: [{ name: 'ai', claudeCode: [FAKE, 'pipeline'] }] });
+      try {
+        const record = setPlan(f, 'ai', 'pipeline', opt, '--delay-calls-ms=1500');
+        const { job, orchestrator } = await f.owner.call('orchestrate', { goal: 'sum', maxHandovers: 2 });
+        const done = await waitTask(f, orchestrator.id, ['completed', 'failed']);
+        assert.equal(done.status, 'failed');
+        assert.match(done.error, re);
+        assert.equal(done.attempts, 1, 'a failed orchestrator is not retried (with or without looser settings)');
+        await f.waitFor(() => existsSync(record), 'record written on stop');
+        assert.deepEqual(JSON.parse(readFileSync(record, 'utf8')).calls, [], 'no Fleet MCP call was made');
+        assert.deepEqual((await f.owner.call<any[]>('task_list', { jobId: job.id })).map((t) => t.key), ['orchestrator']);
+        assert.deepEqual(f.hub.store.all(`SELECT hash FROM tokens WHERE kind = 'job' AND subject_id = ? AND revoked = 0`, job.id), []);
+      } finally {
+        await f.teardown();
+      }
+    });
+  }
+});
+
 describe('orchestrator token delivery (O4)', () => {
   it('only the assigned node gets a token, only for a live orchestrator session; cancelling the job revokes it', async () => {
     const f = await Fleet.create({ mode: 'node_subscription', nodes: [{ name: 'ai', claudeCode: [FAKE, 'hold'] }, { name: 'other' }] });
