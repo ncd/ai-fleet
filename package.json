@@ -14,7 +14,9 @@
     "ab-eval": "node --disable-warning=ExperimentalWarning scripts/ab-eval.ts",
     "hub": "node --disable-warning=ExperimentalWarning src/hub/main.ts",
     "agent": "node --disable-warning=ExperimentalWarning src/agent/main.ts",
-    "ui": "node --disable-warning=ExperimentalWarning scripts/serve-ui.ts"
+    "ui": "node --disable-warning=ExperimentalWarning scripts/serve-ui.ts",
+    "test:docker": "FLEET_DOCKER_E2E=1 node --disable-warning=ExperimentalWarning --test --test-reporter=spec test/docker-node.test.ts",
+    "docker:build": "node --disable-warning=ExperimentalWarning scripts/docker-node.ts build"
   },
   "devDependencies": {
     "@types/node": "26.6.12",

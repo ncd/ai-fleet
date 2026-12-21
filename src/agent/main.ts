@@ -20,6 +20,7 @@ import path from 'node:path';
 import { NodeAgent, type LocalAccount } from './agent.ts';
 import { ClaudeCodeDriver } from './drivers/claude-code.ts';
 import { ScriptedDriver } from './drivers/scripted.ts';
+import { ScriptRunnerDriver } from './drivers/script-runner.ts';
 import type { LocalPolicy } from './policy.ts';
 
 interface AgentConfig {
@@ -40,6 +41,10 @@ if (!configPath) {
   process.exit(2);
 }
 const cfg = JSON.parse(readFileSync(configPath, 'utf8')) as AgentConfig;
+// Environment overrides (used by the Docker image; one image, many nodes). Never credentials.
+if (process.env.FLEET_HUB_URL) cfg.hubUrl = process.env.FLEET_HUB_URL;
+if (process.env.FLEET_NODE_NAME) cfg.name = process.env.FLEET_NODE_NAME;
+if (process.env.FLEET_ENROLL_CODE) cfg.enrollCode = process.env.FLEET_ENROLL_CODE;
 const tokenFile = expand(cfg.tokenFile);
 
 if (!existsSync(tokenFile)) {
@@ -57,7 +62,11 @@ const agent = new NodeAgent({
   policy: cfg.policy,
   localAccounts: cfg.localAccounts,
   stateDir: expand(cfg.stateDir ?? `~/.local/state/ai-fleet/${cfg.name}`),
-  drivers: { 'claude-code': new ClaudeCodeDriver(), scripted: new ScriptedDriver() },
+  drivers: {
+    'claude-code': new ClaudeCodeDriver(),
+    scripted: new ScriptedDriver(),
+    'script-runner': new ScriptRunnerDriver({ allowedCommands: cfg.policy.commands ?? [] }),
+  },
 });
 await agent.start();
 console.log(`[agent] ${cfg.name} connected to ${cfg.hubUrl}; node MCP at ${agent.mcpUrl}`);

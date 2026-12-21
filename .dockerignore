@@ -1,0 +1,6 @@
+# Build context allowlist: the image needs package.json, src/agent, src/shared and docker/.
+*
+!package.json
+!src/agent/**
+!src/shared/**
+!docker/node-agent/agent.json

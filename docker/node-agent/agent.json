@@ -1,0 +1,14 @@
+{
+  "hubUrl": "http://host.docker.internal:7700",
+  "name": "docker-1",
+  "tokenFile": "/identity/node.token",
+  "stateDir": "/state",
+  "policy": {
+    "allowedModes": ["node_subscription"],
+    "agents": ["script-runner"],
+    "commands": ["python3"],
+    "workspaceRoots": ["/work"],
+    "maxConcurrency": 2
+  },
+  "localAccounts": { "local-runner": { "provider": "local" } }
+}
