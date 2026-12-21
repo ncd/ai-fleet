@@ -52,7 +52,7 @@ export function toast(text, icon = 'check') {
 // ───────── session actions ─────────
 export function pauseSession(id) {
   const s = session(id);
-  if (!s || !['running', 'assigned', 'resuming', 'awaiting_approval'].includes(s.state)) return;
+  if (!s || !['running', 'assigned', 'resuming', 'awaiting_approval', 'awaiting_answer'].includes(s.state)) return;
   s.desired = 'paused';
   s.state = 'pausing';
   s.transitionAt = Date.now() + 900;
@@ -138,12 +138,15 @@ export function decideApproval(id, decision, comment = '') {
   const s = session(a.sessionId);
   if (s) {
     log(s, 'approval', `${decision === 'approved' ? 'Approved' : 'Denied'} by you: ${a.title}${comment ? ` — "${comment}"` : ''}`);
-    if (s.state === 'awaiting_approval') {
+    if (s.state === 'awaiting_approval' || s.state === 'awaiting_answer') {
       s.state = 'running';
       if (decision === 'approved' && a.kind === 'git_push') log(s, 'tool', 'Bash git push origin release/v0.3');
       if (decision === 'denied') log(s, 'assistant', 'Understood — continuing without that step and noting it in the report.');
     }
-    if (decision === 'approved' && a.kind === 'session_spawn') spawnChildren(s);
+    if (a.kind === 'session_spawn' && a.pendingTask) {
+      if (decision === 'approved') spawnChild(s, a.pendingTask);
+      else log(s, 'assistant', `OK — running "${a.pendingTask.title}" on a subscription node later instead of the API key.`);
+    } else if (decision === 'approved' && a.kind === 'session_spawn') spawnChildren(s);
   }
   activity(decision === 'approved' ? 'check' : 'x', `${decision === 'approved' ? 'Approved' : 'Denied'}: ${a.title}`, `#/sessions/${a.sessionId}`);
   toast(decision === 'approved' ? 'Approved — agent continues' : 'Denied — agent notified', decision === 'approved' ? 'check' : 'x');
@@ -159,7 +162,7 @@ function spawnChildren(parent) {
       state: 'assigned', role: 'worker', parentId: parent.id, interactive: false, pauseReason: null, desired: 'running',
       progress: 0, step: 0, total: 6, tokens: { input: 0, output: 0, cacheRead: 0 }, costUsd: 0, startedAt: now,
       logs: [{ ts: now, kind: 'system', text: 'assigned to build-vm · Anthropic API (B · hub gateway token)' }],
-      reports: [], queuedInstructions: [], scriptKey: 'tests', scriptPos: 0, events: 1,
+      reports: [], queuedInstructions: [], scriptKey: 'tests', scriptPos: 0, events: 1, subagents: [],
       transitionAt: now + 1600, transitionTo: { state: 'running' },
     });
     log(parent, 'tool', `mcp__fleet-hub__session_create "${title}" → build-vm`);
@@ -177,7 +180,7 @@ export function createSession(form) {
     role: 'standalone', parentId: null, interactive: form.interactive, pauseReason: null, desired: 'running',
     progress: 0, step: 0, total: 8 + Math.floor(Math.random() * 6), tokens: { input: 0, output: 0, cacheRead: 0 },
     costUsd: acc.mode === 'hub_api' ? 0 : null, startedAt: now, logs: [], reports: [], queuedInstructions: [],
-    scriptKey: 'generic', scriptPos: 0, events: 0, prompt: form.prompt,
+    scriptKey: 'generic', scriptPos: 0, events: 0, prompt: form.prompt, subagents: [],
     transitionAt: available ? now + 1800 : null, transitionTo: available ? { state: 'running' } : null,
   };
   const n = node(form.nodeId);
@@ -223,6 +226,9 @@ export function setNodeOnline(id, online) {
       s.state = 'disconnected';
       log(s, 'error', `node ${n.name} stopped responding · session disconnected (Mode A keeps working locally; events replay on reconnect)`);
     }
+    if (online && s.state === 'lost' && s.handedOffTo) {
+      log(s, 'system', `node ${n.name} reconnected · this orchestrator was already handed off → Hub sent cancel (no duplicate orchestration)`);
+    }
     if (online && s.state === 'disconnected') {
       s.state = 'running';
       log(s, 'system', `node ${n.name} reconnected · events replayed (seq deduplicated) · session running`);
@@ -267,4 +273,207 @@ export function setTheme(theme) {
   if (theme === 'system') document.documentElement.removeAttribute('data-theme');
   else document.documentElement.setAttribute('data-theme', theme);
   emit();
+}
+
+// ───────── orchestrated tasks (default dispatch) ─────────
+// Hub rule, no AI: where does the ORCHESTRATOR itself run? Everything else is the orchestrator's call.
+const liveOn = (nodeId) => state.sessions.filter((s) => s.nodeId === nodeId && ['running', 'assigned', 'resuming', 'pausing', 'awaiting_approval'].includes(s.state)).length;
+const headroom = (acc) => 1 - Math.max(...acc.windows.filter((w) => w.key !== 'rpm').map((w) => w.util));
+
+export function placeSession(allowedAccountIds, opts = {}) {
+  const best = placementOptions(allowedAccountIds, opts)[0];
+  if (!best) return null;
+  const why = `${best.account.mode === 'hub_api' ? 'only allowed account with headroom' : 'subscription first'} · ${best.account.label} ${Math.round(best.headroom * 100)}% headroom · ${best.node.name} ${best.free} free slot${best.free === 1 ? '' : 's'}`;
+  return { ...best, why };
+}
+
+export function placementOptions(allowedAccountIds, { provider = 'anthropic', excludeNode } = {}) {
+  const options = [];
+  for (const n of state.nodes) {
+    if (!n.online || n.draining || n.revoked || n.id === excludeNode) continue;
+    const load = liveOn(n.id);
+    if (load >= n.policy.maxConcurrency) continue;
+    const accs = [
+      ...n.logins.map((l) => account(l.accountId)),
+      ...(n.policy.allowedModes.includes('hub_api') ? state.accounts.filter((a) => a.mode === 'hub_api') : []),
+    ];
+    for (const acc of accs) {
+      if (!acc || acc.provider !== provider || !allowedAccountIds.includes(acc.id) || !accountAvailable(acc)) continue;
+      options.push({ node: n, account: acc, load, free: n.policy.maxConcurrency - load, headroom: headroom(acc) });
+    }
+  }
+  // Subscriptions before the paid API key, then most quota headroom, then least loaded node.
+  options.sort((a, b) => (a.account.mode === 'hub_api') - (b.account.mode === 'hub_api') || b.headroom - a.headroom || a.load - b.load);
+  return options;
+}
+
+export function createTask(form) {
+  const now = Date.now();
+  const id = `s-${Math.random().toString(36).slice(2, 8)}`;
+  const place = placeSession(form.allowed);
+  const s = {
+    id, title: form.prompt.length > 64 ? `${form.prompt.slice(0, 61)}…` : form.prompt, projectId: form.projectId,
+    nodeId: place?.node.id ?? null, accountId: place?.account.id ?? form.allowed[0], mode: place?.account.mode ?? 'node_subscription',
+    agent: 'claude-code', model: 'Opus 5.5', state: place ? 'assigned' : 'queued', role: 'orchestrator', parentId: null,
+    interactive: form.interactive, pauseReason: null, desired: 'running', progress: 0, step: 0, total: 12,
+    tokens: { input: 0, output: 0, cacheRead: 0 }, costUsd: place?.account.mode === 'hub_api' ? 0 : null, startedAt: now,
+    logs: [], reports: [], queuedInstructions: [], scriptKey: 'orchestrate', scriptPos: 0, events: 0, prompt: form.prompt,
+    orch: { tick: 0, phase: 'planning', allowed: form.allowed, maxParallel: form.maxParallel, askBeforeApi: form.askBeforeApi },
+    orchestration: { orphanPolicy: 'continue', autoHandoff: 'same-account', checkpointAt: now }, subagents: [],
+    transitionAt: place ? now + 1500 : null, transitionTo: place ? { state: 'running' } : null,
+  };
+  log(s, 'user', form.prompt);
+  log(s, 'system', place
+    ? `Hub placed the orchestrator on ${place.node.name} (${place.why}). The orchestrator decides the plan, nodes and models.`
+    : 'No allowed account has quota right now — orchestrator queued until one resets (no account switching).');
+  log(s, 'system', `Constraints: accounts ${form.allowed.map((a) => account(a).label).join(', ')} · max ${form.maxParallel} in parallel · ${form.askBeforeApi ? 'ask before using the API key' : 'API allowed without asking'}`);
+  state.sessions.unshift(s);
+  activity('branch', `New task "${s.title}" — orchestrator ${place ? `on ${place.node.name}` : 'queued'}`, `#/sessions/${id}`);
+  emit();
+  return id;
+}
+
+/** Child session chosen by the orchestrator (simulated decision; the real one comes from the AI). */
+export function spawnChild(parent, task) {
+  const now = Date.now();
+  const allowed = task.forceApi ? ['acc-api'] : parent.orch.allowed;
+  const place = placeSession(allowed, { provider: 'anthropic' });
+  const id = `s-${Math.random().toString(36).slice(2, 8)}`;
+  const s = {
+    id, title: task.title, projectId: parent.projectId, nodeId: place?.node.id ?? null, accountId: place?.account.id ?? allowed[0],
+    mode: place?.account.mode ?? 'node_subscription', agent: 'claude-code', model: task.model, state: place ? 'assigned' : 'queued',
+    role: 'worker', parentId: parent.id, interactive: false, pauseReason: null, desired: 'running', progress: 0, step: 0, total: task.steps,
+    tokens: { input: 0, output: 0, cacheRead: 0 }, costUsd: place?.account.mode === 'hub_api' ? 0 : null, startedAt: now,
+    logs: [], reports: [], queuedInstructions: [], scriptKey: task.script, scriptPos: 0, events: 0, subagents: [],
+    transitionAt: place ? now + 1600 : null, transitionTo: place ? { state: 'running' } : null,
+  };
+  log(s, 'system', place ? `started by orchestrator on ${place.node.name} · ${place.account.label} (${place.account.mode === 'hub_api' ? 'B · gateway token' : 'A · local login'})` : 'queued: no allowed account/node free');
+  state.sessions.unshift(s);
+  log(parent, 'tool', `mcp__fleet-hub__session_create "${task.title}" model=${task.model}${place ? ` → ${place.node.name}` : ' → queued'}`);
+  log(parent, 'assistant', `Chose ${task.model} for "${task.title}": ${task.why}${place ? `; ${place.node.name} because ${place.why}` : ''}.`);
+  return s;
+}
+
+
+// ───────── human-in-the-loop requests (permission + AskUserQuestion) ─────────
+// Mirrors Claude Code's deferred tool calls: the session stops at the tool call, and resumes with
+// --resume once you answer (allow + updatedInput, or deny + message the model reads).
+function resumeAfterRequest(s, kind, text) {
+  log(s, 'user', text);
+  log(s, 'system', `Resumed with --resume · deferred ${kind} resolved`);
+  if (s.state === 'awaiting_approval' || s.state === 'awaiting_answer') {
+    s.state = 'resuming';
+    s.progress = Math.min(s.progress, 0.9);
+    s.transitionAt = Date.now() + 1200;
+    s.transitionTo = { state: 'running' };
+  }
+}
+
+/** Send a reply instead of approving: the action does not run; the agent reads your message and adapts. */
+export function replyToRequest(id, text) {
+  const a = byId(state.approvals, id);
+  const t = text.trim();
+  if (!a || a.status !== 'pending' || !t) return;
+  a.status = 'replied';
+  a.decidedAt = Date.now();
+  a.comment = t;
+  const s = session(a.sessionId);
+  if (s) {
+    resumeAfterRequest(s, 'permission (deny + message)', `Reply instead of approval: "${t}"`);
+    s.followUp = t;
+    if (s.orch) s.orch.waitingApproval = false;
+  }
+  activity('message', `Replied to: ${a.title}`, `#/sessions/${a.sessionId}`);
+  toast('Reply sent — the agent adapts instead of running it', 'message');
+  emit();
+}
+
+/** Answer an AskUserQuestion request. answers: { [question]: string } (multi-select joined with ", "). */
+export function answerQuestion(id, answers, response = '') {
+  const a = byId(state.approvals, id);
+  if (!a || a.status !== 'pending') return;
+  a.status = 'answered';
+  a.decidedAt = Date.now();
+  a.answers = answers;
+  a.comment = response;
+  const s = session(a.sessionId);
+  if (s) {
+    const summary = Object.entries(answers).map(([q, v]) => `${a.questions.find((x) => x.question === q)?.header ?? q}: ${v}`).join(' · ');
+    resumeAfterRequest(s, 'AskUserQuestion (allow + updatedInput.answers)', `Answered — ${summary}${response ? ` · note: "${response}"` : ''}`);
+    s.afterAnswer = { requestId: id, answers };
+  }
+  activity('check', `Answered: ${a.title}`, `#/sessions/${a.sessionId}`);
+  toast('Answers sent — session resumes', 'check');
+  emit();
+}
+
+
+// ───────── orchestrator resilience ─────────
+export const HANDOFF_GRACE_MS = 25_000; // demo value; production default e.g. 10 minutes
+
+export function orchestratorHealth(root) {
+  const n = node(root.nodeId);
+  if (root.handedOffTo) return { status: 'handed_off', label: 'handed off', cls: 'neutral' };
+  if (['completed', 'failed', 'cancelled', 'lost'].includes(root.state)) return { status: 'ended', label: root.state, cls: 'neutral' };
+  if (!n?.online || root.state === 'disconnected') return { status: 'unreachable', label: 'unreachable', cls: 'crit', since: n?.lastSeen ?? Date.now() };
+  if (root.state === 'paused') return { status: 'paused', label: root.pauseReason === 'quota' ? 'paused · quota' : 'paused', cls: 'warn' };
+  if (['awaiting_answer', 'awaiting_approval', 'awaiting_input'].includes(root.state)) return { status: 'waiting', label: 'waiting for you', cls: 'accent' };
+  return { status: 'healthy', label: 'healthy', cls: 'good' };
+}
+
+/** Where could the orchestrator continue? Same account on another node first (allowed automatically). */
+export function handoffTargets(root) {
+  const allowed = root.orch?.allowed ?? state.accounts.filter((a) => a.provider === 'anthropic' && a.mode === 'node_subscription').map((a) => a.id);
+  return placementOptions([...new Set([...allowed, root.accountId])], { excludeNode: root.nodeId })
+    .map((o) => ({ ...o, sameAccount: o.account.id === root.accountId }))
+    .sort((a, b) => b.sameAccount - a.sameAccount);
+}
+
+export function handoffBrief(root) {
+  const kids = children(root.id);
+  const pendingReq = state.approvals.filter((a) => a.sessionId === root.id && a.status === 'pending');
+  const plan = [...root.reports].reverse().find((r) => r.title === 'Plan');
+  return [
+    `Goal: ${root.prompt ?? root.title}`,
+    root.orch ? `Constraints: ${root.orch.allowed.map((a) => account(a).label).join(', ')} · max ${root.orch.maxParallel} parallel` : 'Constraints: as originally set',
+    plan ? `Plan: ${plan.body.split('\n')[0]}…` : 'Plan: from the latest checkpoint',
+    `Children: ${kids.map((k) => `${k.title} (${k.state}, ${node(k.nodeId)?.name ?? 'queued'})`).join('; ') || 'none'}`,
+    `Pending requests: ${pendingReq.map((a) => a.title).join('; ') || 'none'}`,
+    `Last checkpoint: ${root.orchestration?.checkpointAt ? new Date(root.orchestration.checkpointAt).toLocaleTimeString() : 'n/a'}`,
+  ].join('\n');
+}
+
+export function handoffOrchestrator(rootId, target, { auto = false } = {}) {
+  const root = session(rootId);
+  if (!root || root.handedOffTo) return null;
+  const now = Date.now();
+  const from = node(root.nodeId);
+  const id = `s-${Math.random().toString(36).slice(2, 8)}`;
+  const brief = handoffBrief(root);
+  const next = {
+    ...root, id, nodeId: target.node.id, accountId: target.account.id, mode: target.account.mode,
+    state: 'assigned', desired: 'running', pauseReason: null, startedAt: now, endedAt: undefined,
+    logs: [], reports: [{ ts: now, kind: 'interim', title: 'Handoff brief', body: brief }], queuedInstructions: [], subagents: [], events: 0, scriptPos: 0,
+    orch: root.orch ? { ...root.orch, phase: root.orch.phase === 'planning' ? 'planning' : 'running', tick: 99 } : { tick: 99, phase: 'running', queue: [], allowed: [target.account.id], maxParallel: 3, askBeforeApi: true, adopted: true },
+    orchestration: { ...(root.orchestration ?? {}), checkpointAt: now, handoffFrom: root.id },
+    handedOffTo: undefined, handoffFrom: root.id,
+    transitionAt: now + 1500, transitionTo: { state: 'running' },
+  };
+  log(next, 'system', `${auto ? 'Automatic' : 'Manual'} handoff from ${from?.name ?? '?'} → ${target.node.name} · ${target.account.label}${target.sameAccount ? ' (same account)' : ' (account chosen by you)'}`);
+  log(next, 'tool', 'mcp__fleet-hub__orchestration_brief {} → goal, constraints, plan, children, pending requests');
+  log(next, 'assistant', `Picked up the task from the Hub checkpoint: ${children(root.id).length} child session(s), continuing from there.`);
+  for (const k of children(root.id)) {
+    k.parentId = id;
+    log(k, 'system', `orchestrator handed off: ${from?.name} → ${target.node.name}. This session kept running.`);
+  }
+  for (const a of state.approvals.filter((x) => x.sessionId === root.id && x.status === 'pending')) a.sessionId = id;
+  root.handedOffTo = id;
+  root.state = 'lost';
+  root.endedAt = now;
+  log(root, 'system', `Handed off to ${target.node.name} (${id}). If ${from?.name} comes back, the Hub stops this copy.`);
+  state.sessions.unshift(next);
+  activity('branch', `${auto ? 'Auto-handoff' : 'Handoff'}: "${root.title}" orchestrator ${from?.name} → ${target.node.name}`, `#/sessions/${id}`);
+  toast(`Orchestrator ${auto ? 'automatically ' : ''}moved to ${target.node.name}`, 'branch');
+  emit();
+  return id;
 }

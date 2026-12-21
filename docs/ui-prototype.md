@@ -15,14 +15,14 @@ through the CLI, and the UI shows the exact commands.
 |---|---|---|---|
 | Fleet Dashboard | `#/` | "Is everything OK, and what needs me?" | Attention queue (approvals, quota, offline nodes), live sessions, node health, quota headroom, activity feed |
 | Sessions | `#/sessions` | "What is running where?" | Filter by state/node/account/project; open a session; dispatch a new session |
-| Session Detail | `#/sessions/:id` | "What is this agent doing right now?" | Live log, progress + interim reports, **send instruction**, pause/resume/cancel/close, child sessions (orchestrator tree), usage & quota, event stream |
-| Approval Inbox | `#/approvals` | "What is waiting for my decision?" | Approve/deny with comment, risk + context preview, history |
+| Session Detail | `#/sessions/:id` | "What is this task doing right now, and where?" | Live log, progress + interim reports, **send instruction**, pause/resume/cancel/close, **orchestrator card** (node, health, checkpoint, hand off), **participants by node** (sessions, subagents, background commands, ETA), inline requests |
+| Inbox | `#/approvals` | "What is waiting for me?" | Permission requests (approve / deny / **reply instead**), questions with choices (single/multi-select, Other), blocking vs non-blocking, history |
 | Nodes | `#/nodes`, `#/nodes/:id` | "Are my machines healthy and what may they run?" | CPU/memory/disk with thresholds, sessions per node, local logins, **read-only local policy**, drain/revoke, add node (CLI enrollment) |
 | Projects & Reports | `#/projects`, `#/projects/:id`, `#/reports/:id` | "What got done, and at what cost?" | Busy time per day by subscription, weekday×hour heatmap, model share, efficiency tiles, final/interim reports |
 | Accounts & Quota | `#/accounts`, `#/accounts/:id` | "How much quota do I have and what are the rules?" | Per-account windows (5h / 7d from the CLI's `rate_limit_event`, request/budget windows for hub_api), reset countdowns, policy editor, register account (mode A without a secret, mode B with a write-only key) |
 | CLI | `#/cli` | "How do I operate a node?" | `fleet-agent` and `fleet` command reference |
 
-Global: ⌘K command palette, "New session" dispatch, theme (system/light/dark), a demo control
+Global: ⌘K command palette, "New task" dispatch (**orchestrator decides** by default; pin manually as an option), theme (system/light/dark), a demo control
 panel to trigger events (quota exhaustion, node disconnect, approval request, simulation speed).
 
 ## 13.2 Domain mapping (reuses the backend vocabulary)
@@ -74,7 +74,7 @@ mode A accounts have no secret field.
 - **Security note for the real integration:** views build HTML strings, and every dynamic value
   goes through `esc()` (including log text, which will come from agents and is untrusted). Keep
   that rule when the mock data is replaced, or switch the log console to `textContent`.
-- **Verified (2026-12-21):** 20 click-through interaction checks in headless Chrome (pause/resume,
+- **Verified (2026-12-21, revision 2):** 26 click-through checks incl. questions, reply-instead, orchestrator-led tasks, participants, manual and automatic orchestrator handoff. Revision 1: 20 click-through interaction checks in headless Chrome (pause/resume,
   instructions, approvals incl. high-risk confirmation, dispatch to an exhausted account → queued,
   quota exhaustion/reset, node disconnect, cancel, drain/revoke, policy save, palette, theme, all
   routes), 2 consecutive runs, no JS errors. No horizontal overflow at 390 px (device emulation)

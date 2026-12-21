@@ -1,6 +1,7 @@
 import { state, node, account } from '../store.js';
 import { esc, icon, rel, dur, pct, meter, sparkline, modeBadge, isLive, isOpen, codeBlock } from '../ui.js';
 import { sessionRow } from './dashboard.js';
+import { agentsOnNode, agentRow, liveAgentCount } from '../work.js';
 
 const KIND_ICON = { laptop: 'monitor', desktop: 'monitor', vm: 'nodes' };
 
@@ -16,7 +17,7 @@ function nodeCard(n) {
   const running = sessions.filter(isLive).length;
   return `<a class="card link" href="#/nodes/${n.id}" style="display:block">
     <div class="card-head" style="align-items:flex-start"><div class="grow"><div class="row"><h2>${esc(n.name)}</h2>${n.hostsHub ? '<span class="pill accent">hub</span>' : ''}</div>
-      <div class="sub">${esc(n.os)} · ${sessions.length} session${sessions.length === 1 ? '' : 's'}${running ? ` · ${running} working` : ''}</div></div>${statusPill(n)}</div>
+      <div class="sub">${esc(n.os)} · ${sessions.length} session${sessions.length === 1 ? '' : 's'}${n.online ? ` · ${liveAgentCount(n.id)} agent${liveAgentCount(n.id) === 1 ? '' : 's'} running` : ''}</div></div>${statusPill(n)}</div>
     <div class="card-body">
       ${n.online ? meter('CPU', n.cpu) + meter('Memory', n.mem) + meter('Disk', n.disk) : `<p class="muted small">Last seen ${rel(n.lastSeen)}. ${sessions.filter((s) => s.state === 'disconnected').length} session(s) disconnected; they continue locally (mode A) and replay events on reconnect.</p>${meter('Disk', n.disk, { suffix: ' <span class="faint">(last known)</span>' })}`}
       <div class="row wrap mt" style="gap:6px">${n.agents.map((a) => `<span class="pill outline">${icon('terminal')}${esc(a.id)}</span>`).join('')}${n.policy.allowedModes.map((m) => modeBadge(m)).join('')}</div>
@@ -43,6 +44,7 @@ export const nodeDetail = {
     <div class="split mt">
       <div class="stack">
         <section class="card"><div class="card-head"><h2>Health</h2><span class="small muted">last 40 samples</span></div><div class="card-body" data-region="health"></div></section>
+        <section class="card"><div class="card-head"><div class="grow"><h2>Agents on this node</h2><div class="sub">Sessions, their subagents and background commands running here at the same time</div></div></div><div class="card-body" style="padding-top:6px" data-region="agents"></div></section>
         <section class="card"><div class="card-head"><h2>Sessions on this node</h2></div><div class="card-list" data-region="sessions"></div></section>
       </div>
       <div class="stack">
@@ -66,6 +68,12 @@ export const nodeDetail = {
         <div>${meter('Memory', n.mem)}<div class="mt-s">${sparkline(n.memHist, { label: 'Memory', color: n.mem >= 0.9 ? '--critical' : '--running' })}</div></div></div>
         <div class="mt">${meter('Disk', n.disk)}</div>
         ${n.disk >= 0.85 ? `<div class="notice warn mt-s">${icon('alert', 'sm')}<span>Disk is ${pct(n.disk)} full. <a href="#/sessions/s-disk"><u>See the storage report</u></a>.</span></div>` : ''}`;
+    },
+    agents: (id) => {
+      const rows = agentsOnNode(id);
+      const max = node(id).policy.maxConcurrency;
+      const sessionsLive = state.sessions.filter((s) => s.nodeId === id && isLive(s)).length;
+      return rows.length ? `<p class="small muted" style="margin:0 0 6px">${sessionsLive}/${max} session slots used (local policy) · subagents run inside their session's slot</p>${rows.map((r) => agentRow(r)).join('')}` : '<p class="muted small">Nothing running here right now.</p>';
     },
     sessions: (id) => {
       const list = state.sessions.filter((s) => s.nodeId === id);

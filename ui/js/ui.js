@@ -88,6 +88,7 @@ export function statePill(s) {
     cancelling: ['neutral', 'x', 'Cancelling…'],
     awaiting_input: ['accent', 'message', 'Waiting for you'],
     awaiting_approval: ['warn', 'shield', 'Needs approval'],
+    awaiting_answer: ['accent', 'message', 'Question for you'],
     queued: ['neutral', 'clock', 'Queued'],
     disconnected: ['serious', 'wifiOff', 'Disconnected'],
     completed: ['good', 'check', 'Done'],
@@ -104,7 +105,7 @@ export function statePill(s) {
   return `<span class="pill ${cls}">${icon(ic)}${label}</span>`;
 }
 
-export const isLive = (s) => ['running', 'assigned', 'resuming', 'pausing', 'awaiting_approval', 'cancelling'].includes(s.state);
+export const isLive = (s) => ['running', 'assigned', 'resuming', 'pausing', 'awaiting_approval', 'awaiting_answer', 'cancelling'].includes(s.state);
 export const isOpen = (s) => !['completed', 'failed', 'cancelled', 'lost'].includes(s.state);
 
 export function modeBadge(mode, long = false) {

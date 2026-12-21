@@ -25,6 +25,7 @@ steps and read the results from any device.
 | 11 | [technical-limitations.md](technical-limitations.md) | Provider and prototype technical limits |
 | 12 | [sprint-mvp-validation.md](sprint-mvp-validation.md) | Approved MVP validation sprint (V0–V6) |
 | 13 | [ui-prototype.md](ui-prototype.md) | Clickable PWA prototype (mock data): structure, design system, approach |
+| 14 | [orchestration-and-human-input.md](orchestration-and-human-input.md) | Orchestrator-led dispatch, participants, orchestrator failure/handoff, approvals vs replies vs questions |
 
 ## Five decisions that shape everything
 

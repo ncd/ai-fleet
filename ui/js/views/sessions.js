@@ -1,6 +1,9 @@
 import { state, session, node, account, project, children, subscribe, emit } from '../store.js';
 import { esc, icon, rel, dur, clock, pct, tok, usd, statePill, modeBadge, progressBar, isOpen } from '../ui.js';
 import { sessionRow } from './dashboard.js';
+import { requestCard, reconcile } from '../requests.js';
+import { participantsPanel, rootOf, short } from '../work.js';
+import { orchestratorHealth, handoffTargets } from '../store.js';
 
 // ───────── list ─────────
 const FILTERS = [
@@ -9,7 +12,7 @@ const FILTERS = [
 const match = {
   all: () => true,
   live: (s) => ['running', 'resuming', 'assigned', 'pausing', 'cancelling'].includes(s.state),
-  attention: (s) => ['awaiting_input', 'awaiting_approval', 'disconnected', 'failed'].includes(s.state),
+  attention: (s) => ['awaiting_input', 'awaiting_approval', 'awaiting_answer', 'disconnected', 'failed'].includes(s.state),
   paused: (s) => ['paused', 'queued'].includes(s.state),
   done: (s) => ['completed', 'failed', 'cancelled', 'lost'].includes(s.state),
 };
@@ -54,6 +57,7 @@ function explain(s) {
     case 'queued': return `<div class="notice neutral">${icon('clock', 'sm')}<span><b>Queued.</b> Waiting for ${esc(acc.label)} quota (no automatic account switching).</span></div>`;
     case 'disconnected': return `<div class="notice crit">${icon('wifiOff', 'sm')}<span><b>${esc(n?.name)} is unreachable</b> since ${rel(n?.lastSeen ?? Date.now())}. In mode A the agent keeps working locally; events replay without duplicates when it reconnects.</span></div>`;
     case 'awaiting_input': return `<div class="notice info">${icon('message', 'sm')}<span><b>Turn complete — waiting for you.</b> Read the report, then send an instruction to continue, or close the session.</span></div>`;
+    case 'awaiting_answer': return `<div class="notice info">${icon('message', 'sm')}<span><b>The agent asked you a question</b> and stopped until you answer (deferred tool call). Pick an option below — it resumes with <code>--resume</code>.</span></div>`;
     case 'awaiting_approval': return `<div class="notice warn">${icon('shield', 'sm')}<span><b>Waiting for your approval</b> before the next step. Decide below or in the <a href="#/approvals"><u>Approval inbox</u></a>.</span></div>`;
     case 'failed': return `<div class="notice crit">${icon('alert', 'sm')}<span><b>Failed.</b> ${esc(s.error ?? '')}</span></div>`;
     default: return '';
@@ -62,7 +66,7 @@ function explain(s) {
 
 function actions(s) {
   const b = [];
-  if (['running', 'assigned', 'resuming', 'awaiting_approval'].includes(s.state)) b.push(`<button class="btn" data-action="session.pause" data-id="${s.id}">${icon('pause', 'sm')}Pause</button>`);
+  if (['running', 'assigned', 'resuming', 'awaiting_approval', 'awaiting_answer'].includes(s.state)) b.push(`<button class="btn" data-action="session.pause" data-id="${s.id}">${icon('pause', 'sm')}Pause</button>`);
   if (s.state === 'paused') b.push(`<button class="btn primary" data-action="session.resume" data-id="${s.id}">${icon('play', 'sm')}Resume</button>`);
   if (s.state === 'awaiting_input') b.push(`<button class="btn" data-action="session.close" data-id="${s.id}">${icon('check', 'sm')}Close session</button>`);
   if (isOpen(s) && !['cancelling'].includes(s.state)) b.push(`<button class="btn danger" data-action="session.cancel" data-id="${s.id}">${icon('stop', 'sm')}Cancel</button>`);
@@ -82,10 +86,12 @@ export const sessionDetail = {
     if (!s) return `<div class="empty">Session not found. <a href="#/sessions"><u>Back to sessions</u></a></div>`;
     return `
       <div data-region="head"></div>
-      <div data-region="approvals" class="stack mt"></div>
+      <div id="sess-requests" class="stack mt"></div>
       <div class="split mt">
         <div class="stack">
           <section class="card card-pad" data-region="progress"></section>
+          <div data-region="orch"></div>
+          <div data-region="participants"></div>
           <section class="card">
             <div class="card-head"><h2>Live log</h2><span class="small muted" data-region="logmeta"></span></div>
             <div class="card-body">
@@ -112,7 +118,7 @@ export const sessionDetail = {
       const n = node(s.nodeId);
       const acc = account(s.accountId);
       return `<div class="page-head" style="margin-bottom:0"><div class="grow">
-          <div class="row wrap" style="gap:10px"><h1 class="truncate">${esc(s.title)}</h1>${statePill(s)}${s.interactive ? '<span class="pill outline">interactive</span>' : ''}${s.role === 'orchestrator' ? `<span class="pill outline">${icon('branch')}orchestrator</span>` : ''}</div>
+          <div class="row wrap" style="gap:10px"><h1 class="truncate">${esc(s.title)}</h1>${statePill(s)}${s.interactive ? '<span class="pill outline">interactive</span>' : ''}${s.role === 'orchestrator' ? `<span class="pill accent">${icon('branch')}orchestrator · ${esc(n?.name ?? 'unplaced')}</span>` : ''}</div>
           <p class="row wrap" style="gap:0"><a href="#/nodes/${n?.id ?? ''}"><u>${esc(n?.name ?? 'unassigned')}</u></a><span class="chip-sep"></span><a href="#/accounts/${acc.id}"><u>${esc(acc.label)}</u></a><span class="chip-sep"></span>${modeBadge(s.mode, true)}<span class="chip-sep"></span>${esc(s.agent)} · ${esc(s.model)}<span class="chip-sep"></span><a href="#/projects/${s.projectId}"><u>${esc(project(s.projectId)?.name)}</u></a><span class="chip-sep"></span>started ${rel(s.startedAt)}</p>
         </div><div class="row wrap">${actions(s)}</div></div>`;
     },
@@ -124,6 +130,37 @@ export const sessionDetail = {
         <div class="mt-s">${progressBar(s.progress, s.state === 'paused' || s.state === 'queued' ? 'warn' : s.state === 'failed' ? 'crit' : s.state === 'completed' ? 'good' : '')}</div>
         ${latest ? `<p class="mt-s small"><span class="muted">Latest:</span> ${esc(latest.text)}</p>` : ''}
         ${explain(s) ? `<div class="mt-s">${explain(s)}</div>` : ''}`;
+    },
+    participants: (id) => participantsPanel(session(id)),
+    orch: (id) => {
+      const s = session(id);
+      const root = rootOf(s);
+      if (root.role !== 'orchestrator') return '';
+      const h = orchestratorHealth(root);
+      const n = node(root.nodeId);
+      const acc = account(root.accountId);
+      const o = root.orchestration ?? {};
+      const isRoot = root.id === s.id;
+      if (!isRoot) {
+        return `<section class="card card-pad"><div class="row wrap"><span class="pill outline">${icon('branch')}part of a task</span><span class="grow">Orchestrated by <a href="#/sessions/${root.id}"><u>${esc(root.title)}</u></a> on <b>${esc(n?.name ?? '?')}</b></span><span class="pill ${h.cls}">${esc(h.label)}</span></div>
+          ${h.status === 'unreachable' ? `<p class="small muted mt-s">The orchestrator is unreachable, but this session keeps running on its own node. Its results are stored in the Hub for whoever orchestrates next.</p>` : ''}</section>`;
+      }
+      const targets = h.status === 'unreachable' || h.status === 'healthy' || h.status === 'paused' ? handoffTargets(root) : [];
+      const same = targets.find((t) => t.sameAccount);
+      const banner = h.status === 'unreachable'
+        ? `<div class="notice crit mt-s">${icon('wifiOff', 'sm')}<span><b>Orchestrator unreachable</b> since ${rel(h.since)}. Child sessions keep running (policy: continue). ${same ? `Automatic handoff to <b>${esc(same.node.name)}</b> (same account) after the grace period.` : 'No other node has the same account online — handing off to another account needs your decision.'}</span></div>`
+        : h.status === 'handed_off' ? `<div class="notice neutral mt-s">${icon('branch', 'sm')}<span>This orchestrator was handed off. <a href="#/sessions/${root.handedOffTo}"><u>Open the new orchestrator</u></a>.</span></div>` : '';
+      return `<section class="card"><div class="card-head"><div class="grow"><h2>Orchestrator</h2><div class="sub">Plans and coordinates; child sessions run independently on their nodes</div></div><span class="pill ${h.cls}">${esc(h.label)}</span></div>
+        <div class="card-body">
+          <div class="grid cols-3 keep-2 small" style="gap:10px">
+            <div><div class="muted">Runs on</div><b><a href="#/nodes/${n?.id ?? ''}"><u>${esc(n?.name ?? '—')}</u></a></b> <span class="muted">${esc(root.model)}</span></div>
+            <div><div class="muted">Account</div><b>${esc(acc.label)}</b> ${modeBadge(acc.mode)}</div>
+            <div><div class="muted">Last checkpoint to Hub</div><b>${o.checkpointAt ? rel(o.checkpointAt) : '—'}</b> <span class="muted">plan + decisions</span></div>
+          </div>
+          <div class="small muted mt-s">If it fails: children <b>${o.orphanPolicy === 'pause' ? 'pause' : 'keep running'}</b> · automatic handoff only to <b>the same account on another node</b> · another account needs you${root.handoffFrom ? ` · <a href="#/sessions/${root.handoffFrom}"><u>handed off from previous orchestrator</u></a>` : ''}</div>
+          ${banner}
+          ${!root.handedOffTo && !['completed', 'failed', 'cancelled', 'lost'].includes(root.state) ? `<div class="row mt-s"><button class="btn sm ${h.status === 'unreachable' ? 'primary' : ''}" data-action="orch.handoff" data-id="${root.id}" ${targets.length ? '' : 'disabled title="No other eligible node online"'}>${icon('branch', 'sm')}Hand off…</button><span class="tiny faint">${targets.length} possible target${targets.length === 1 ? '' : 's'}</span></div>` : ''}
+        </div></section>`;
     },
     logmeta: (id) => {
       const s = session(id);
@@ -138,14 +175,8 @@ export const sessionDetail = {
       if (!isOpen(s)) return 'This session has ended. Start a new session to continue the work.';
       if (s.state === 'awaiting_input') return 'Delivered immediately: starts a new turn with --resume (same conversation).';
       if (s.state === 'paused') return 'Delivered when the session resumes.';
+      if (s.state === 'awaiting_answer' || s.state === 'awaiting_approval') return 'Answer the request above first; a message here is delivered after it resumes.';
       return 'Delivered after the current turn finishes (no mid-turn interruption). ⌘/Ctrl + Enter to send.';
-    },
-    approvals: (id) => {
-      const list = state.approvals.filter((a) => a.sessionId === id && a.status === 'pending');
-      if (!list.length) return '';
-      return list.map((a) => `<section class="card card-pad" style="border-color:var(--warning)"><div class="row wrap"><span class="pill ${a.risk === 'high' ? 'crit' : 'warn'}">${icon('shield')}${a.risk} risk</span><b class="grow">${esc(a.title)}</b><span class="small muted">${rel(a.requestedAt)}</span></div>
-        ${a.detail ? `<div class="code-block mt-s">${esc(a.detail)}</div>` : ''}
-        <div class="row wrap mt-s"><input class="input grow" style="min-width:180px" data-comment-for="${a.id}" placeholder="Comment (optional)"><button class="btn good solid" data-action="approval.approve" data-id="${a.id}">${icon('check', 'sm')}Approve</button><button class="btn danger" data-action="approval.deny" data-id="${a.id}">${icon('x', 'sm')}Deny</button></div></section>`).join('');
     },
     reports: (id) => {
       const s = session(id);
@@ -158,12 +189,11 @@ export const sessionDetail = {
     },
     tree: (id) => {
       const s = session(id);
-      const kids = children(id);
+      // Children are shown in Participants (grouped by node); here only the link up to the parent.
       const parent = s.parentId ? session(s.parentId) : null;
-      if (!kids.length && !parent) return '';
-      return `<section class="card"><div class="card-head"><h2>${parent ? 'Parent session' : `Child sessions (${kids.length})`}</h2></div><div class="card-body stack tight">
-        ${parent ? `<a class="child" href="#/sessions/${parent.id}">${statePill(parent)}<span class="truncate">${esc(parent.title)}</span></a>` : ''}
-        ${kids.map((k) => `<a class="child" href="#/sessions/${k.id}">${statePill(k)}<span class="truncate grow">${esc(k.title)}</span><span class="faint small">${esc(node(k.nodeId)?.name ?? 'queued')}</span></a>`).join('')}</div></section>`;
+      if (!parent) return '';
+      return `<section class="card"><div class="card-head"><h2>Parent session</h2></div><div class="card-body stack tight">
+        <a class="child" href="#/sessions/${parent.id}">${statePill(parent)}<span class="truncate">${esc(parent.title)}</span></a></div></section>`;
     },
     details: (id) => {
       const s = session(id);
@@ -196,8 +226,13 @@ export const sessionDetail = {
     };
     paint();
     con.scrollTop = con.scrollHeight;
+    const reqs = root.querySelector('#sess-requests');
+    const paintReqs = () => reconcile(reqs, state.approvals.filter((a) => a.sessionId === id && a.status === 'pending'), (a) => requestCard(a, { showSession: false }));
+    paintReqs();
+    const unsubReqs = subscribe(paintReqs);
     const ta = root.querySelector('[data-form=instruction] textarea');
     ta?.addEventListener('input', () => { ta.style.height = 'auto'; ta.style.height = `${Math.min(160, ta.scrollHeight)}px`; });
-    return subscribe(paint);
+    const unsub = subscribe(paint);
+    return () => { unsub(); unsubReqs(); };
   },
 };

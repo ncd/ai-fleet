@@ -58,6 +58,12 @@ export const SCRIPTS = {
     ['assistant', 'macbook scan finished: caches 21.4 GB, Docker images 16.8 GB, DerivedData 9.1 GB.'],
     ['progress', 'Report ready — waiting for your decision on what to delete'],
   ],
+  orchestrate: [
+    ['tool', 'mcp__fleet-hub__fleet_nodes_list {}'],
+    ['tool', 'mcp__fleet-hub__accounts_list {}'],
+    ['tool', 'mcp__fleet-hub__session_events {"waitMs":20000}'],
+    ['assistant', 'Children are progressing; checking interim reports before the next step.'],
+  ],
   generic: [
     ['tool', 'Read README.md'],
     ['assistant', 'Reviewing the current structure before making changes.'],
@@ -162,16 +168,28 @@ export function seed(now = Date.now()) {
   const S = (o) => ({
     interactive: false, parentId: null, role: 'standalone', pauseReason: null, desired: 'running',
     progress: 0, step: 0, total: 10, tokens: { input: 0, output: 0, cacheRead: 0 }, costUsd: null,
-    logs: [], reports: [], queuedInstructions: [], scriptKey: 'generic', scriptPos: 0, events: 0, ...o,
+    logs: [], reports: [], queuedInstructions: [], scriptKey: 'generic', scriptPos: 0, events: 0, subagents: [], ...o,
   });
+  const sub = (id, title, kind, startAgo, progress, activity, extra = {}) => ({ id, title, kind, startedAt: now - startAgo, progress, activity,
+    state: progress >= 1 ? 'completed' : 'running', endedAt: progress >= 1 ? now - Math.round(startAgo / 3) : undefined, model: kind === 'subagent' ? 'Haiku 5.5' : undefined, ...extra });
 
   const sessions = [
     S({ id: 's-release', title: 'Release prep: v0.3 checklist', projectId: 'p-fleet', nodeId: 'n-macbook', accountId: 'acc-claude-personal', mode: 'node_subscription',
       agent: 'claude-code', model: 'Opus 5.5', state: 'running', role: 'orchestrator', interactive: true, progress: 0.46, step: 6, total: 13,
-      startedAt: now - 52 * M, scriptKey: 'release', tokens: { input: 412_000, output: 61_300, cacheRead: 9_800_000 } }),
+      startedAt: now - 52 * M, scriptKey: 'release', tokens: { input: 412_000, output: 61_300, cacheRead: 9_800_000 },
+      orchestration: { orphanPolicy: 'continue', autoHandoff: 'same-account', checkpointAt: now - 3 * M },
+      subagents: [
+        sub('sa-todo', 'Explore: find TODO(v0.3) markers', 'subagent', 6 * M, 0.62, 'Grep "TODO(v0.3)" src/ docs/'),
+        sub('sa-review', 'Review changelog draft for accuracy', 'subagent', 14 * M, 1, 'Reviewed 54 lines; 2 fixes suggested'),
+        sub('bg-build', 'Build watcher', 'background', 30 * M, 0.5, 'npm run build -- --watch', { endless: true }),
+      ] }),
     S({ id: 's-tests', title: 'Run full test suite on Linux', projectId: 'p-fleet', nodeId: 'n-build', accountId: 'acc-api', mode: 'hub_api',
       agent: 'claude-code', model: 'Sonnet 5.5', state: 'running', role: 'worker', parentId: 's-release', progress: 0.72, step: 29, total: 40,
-      startedAt: now - 18 * M, scriptKey: 'tests', costUsd: 0.84, tokens: { input: 96_000, output: 12_800, cacheRead: 1_400_000 } }),
+      startedAt: now - 18 * M, scriptKey: 'tests', costUsd: 0.84, tokens: { input: 96_000, output: 12_800, cacheRead: 1_400_000 },
+      subagents: [
+        sub('bg-tests', 'Test suite', 'background', 9 * M, 0.72, 'npm test -- --test-concurrency=4'),
+        sub('sa-logs', 'Analyze slow scenario logs', 'subagent', 4 * M, 0.35, 'Reading node_lost timings'),
+      ] }),
     S({ id: 's-changelog', title: 'Update CHANGELOG and docs', projectId: 'p-fleet', nodeId: 'n-main', accountId: 'acc-claude-personal', mode: 'node_subscription',
       agent: 'claude-code', model: 'Haiku 5.5', state: 'awaiting_approval', role: 'worker', parentId: 's-release', progress: 0.9, step: 9, total: 10,
       startedAt: now - 21 * M, tokens: { input: 38_000, output: 9_100, cacheRead: 410_000 } }),
@@ -180,10 +198,11 @@ export function seed(now = Date.now()) {
       startedAt: now - 33 * M, tokens: { input: 51_000, output: 7_400, cacheRead: 690_000 } }),
     S({ id: 's-garden', title: 'Add watering reminders (local notifications)', projectId: 'p-garden', nodeId: 'n-macbook', accountId: 'acc-codex', mode: 'node_subscription',
       agent: 'codex', model: 'GPT-5.5 Codex', state: 'running', interactive: true, progress: 0.33, step: 4, total: 12,
-      startedAt: now - 27 * M, scriptKey: 'garden', tokens: { input: 120_000, output: 22_000, cacheRead: 0 } }),
+      startedAt: now - 27 * M, scriptKey: 'garden', tokens: { input: 120_000, output: 22_000, cacheRead: 0 },
+      subagents: [sub('sa-dst', 'Write DST edge-case tests', 'subagent', 7 * M, 0.4, 'Edit schedule.test.ts', { model: 'GPT-5.5 Codex mini' })] }),
     S({ id: 's-disk', title: 'Investigate disk usage on main and macbook', projectId: 'p-homelab', nodeId: 'n-main', accountId: 'acc-claude-personal', mode: 'node_subscription',
-      agent: 'claude-code', model: 'Opus 5.5', state: 'awaiting_input', role: 'orchestrator', interactive: true, progress: 1, step: 5, total: 5,
-      startedAt: now - 44 * M, scriptKey: 'disk', tokens: { input: 201_000, output: 18_400, cacheRead: 3_100_000 } }),
+      agent: 'claude-code', model: 'Opus 5.5', state: 'awaiting_answer', role: 'orchestrator', interactive: true, progress: 0.8, step: 4, total: 5,
+      startedAt: now - 44 * M, scriptKey: 'disk', orchestration: { orphanPolicy: 'continue', autoHandoff: 'same-account', checkpointAt: now - 6 * M }, tokens: { input: 201_000, output: 18_400, cacheRead: 3_100_000 } }),
     S({ id: 's-macscan', title: 'Mac storage scan', projectId: 'p-homelab', nodeId: 'n-macbook', accountId: 'acc-claude-personal', mode: 'node_subscription',
       agent: 'claude-code', model: 'Haiku 5.5', state: 'completed', role: 'worker', parentId: 's-disk', progress: 1, step: 4, total: 4,
       startedAt: now - 40 * M, endedAt: now - 31 * M, tokens: { input: 22_000, output: 3_900, cacheRead: 180_000 } }),
@@ -230,6 +249,7 @@ export function seed(now = Date.now()) {
   }
   const add = (id, ...entries) => sessions.find((s) => s.id === id).logs.push(...entries);
   add('s-changelog', { ts: now - 2 * M, kind: 'approval', text: 'Approval requested: git push origin release/v0.3 (waiting)' });
+  add('s-disk', { ts: now - 6 * M, kind: 'approval', text: 'AskUserQuestion deferred (2 questions) · session stopped until you answer · resumes with --resume' });
   add('s-winbuild', { ts: now - 6 * M, kind: 'quota', text: 'Claude Team 5-hour window exhausted (rate_limit_event status=rejected) · paused at step boundary · resumes at reset' });
   add('s-blogpost', { ts: now - 14 * M, kind: 'error', text: 'node studio stopped responding · session marked disconnected (lost after 10 min grace is disabled for interactive sessions)' });
   add('s-sqlite', { ts: now - 2 * H, kind: 'user', text: 'Paused by you' });
@@ -251,10 +271,19 @@ export function seed(now = Date.now()) {
     { id: 'ap-push', sessionId: 's-changelog', kind: 'git_push', risk: 'medium', title: 'Push branch release/v0.3 to origin',
       detail: '$ git push origin release/v0.3\n\n 3 commits · 4 files changed, 86 insertions(+), 12 deletions(-)\n CHANGELOG.md | 54 ++++++++\n docs/README.md | 18 ++--',
       requestedAt: now - 2 * M, requestedBy: 'Update CHANGELOG and docs', status: 'pending' },
-    { id: 'ap-cleanup', sessionId: 's-disk', kind: 'command', risk: 'high', title: 'Delete 38.2 GB of caches and unused Docker images on macbook',
-      detail: '$ rm -rf ~/Library/Caches/*\n$ docker image prune -a --filter "until=720h"\n\nEstimated reclaim: 38.2 GB · not reversible',
-      requestedAt: now - 6 * M, requestedBy: 'Investigate disk usage (orchestrator)', status: 'pending' },
-    { id: 'ap-spawn', sessionId: 's-release', kind: 'session_spawn', risk: 'low', title: 'Start 2 child sessions on build-vm (API key · est. $1.40)',
+    { id: 'q-cleanup', type: 'question', sessionId: 's-disk', kind: 'question', risk: 'low', title: 'What should I clean up?',
+      requestedAt: now - 6 * M, requestedBy: 'Investigate disk usage (orchestrator)', status: 'pending',
+      questions: [
+        { header: 'macbook', question: 'Which items should I delete on macbook?', multiSelect: true, options: [
+          { label: 'Caches', description: '~/Library/Caches · 21.4 GB · rebuilt automatically' },
+          { label: 'Docker images', description: 'unused for 30+ days · 16.8 GB' },
+          { label: 'Xcode DerivedData', description: '9.1 GB · rebuilt on next build' },
+          { label: 'iOS backups', description: '7.7 GB · not recoverable' } ] },
+        { header: 'main', question: 'Remove node_modules in inactive projects on main (41 GB)?', multiSelect: false, options: [
+          { label: 'Yes, untouched 30+ days', description: 'reinstall with npm ci when needed' },
+          { label: 'No', description: 'leave main as it is' } ] },
+      ] },
+    { id: 'ap-spawn', sessionId: 's-release', kind: 'session_spawn', risk: 'low', blocking: false, title: 'Start 2 child sessions on build-vm (API key · est. $1.40)',
       detail: 'Orchestrator wants to start:\n 1. "Lint + format check" — Sonnet 5.5, hub_api\n 2. "Bundle size report" — Haiku 5.5, hub_api\n\nBudget after: ~$13.80 / $50',
       requestedAt: now - 1 * M, requestedBy: 'Release prep (orchestrator)', status: 'pending' },
     { id: 'ap-dep', sessionId: 's-garden', kind: 'command', risk: 'low', title: 'Install dependency expo-notifications',
@@ -293,7 +322,7 @@ export function seed(now = Date.now()) {
     { ts: now - 1 * M, icon: 'approvals', text: 'Release prep requested approval to start 2 sessions on build-vm', href: '#/approvals' },
     { ts: now - 2 * M, icon: 'approvals', text: 'Update CHANGELOG requested approval: git push', href: '#/approvals' },
     { ts: now - 6 * M, icon: 'gauge', text: 'Claude Team 5-hour window exhausted · 1 session paused, 1 queued', href: '#/accounts/acc-claude-work' },
-    { ts: now - 9 * M, icon: 'report', text: 'Storage report ready — waiting for your reply', href: '#/sessions/s-disk' },
+    { ts: now - 6 * M, icon: 'message', text: 'Investigate disk usage asked you 2 questions', href: '#/approvals' },
     { ts: now - 14 * M, icon: 'wifiOff', text: 'studio went offline · 1 session disconnected', href: '#/nodes/n-studio' },
     { ts: now - 18 * M, icon: 'branch', text: 'Release prep started "Run full test suite on Linux" on build-vm', href: '#/sessions/s-tests' },
     { ts: now - 31 * M, icon: 'check', text: 'Mac storage scan completed on macbook', href: '#/sessions/s-macscan' },

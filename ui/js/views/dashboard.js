@@ -1,5 +1,6 @@
 import { state, node, account, children, pendingApprovals, accountAvailable } from '../store.js';
 import { esc, icon, rel, dur, pct, statePill, modeBadge, meter, progressBar, isLive, level, tok, usd } from '../ui.js';
+import { agentsOf } from '../work.js';
 
 export function sessionRow(s, { showNode = true } = {}) {
   const n = node(s.nodeId);
@@ -8,7 +9,7 @@ export function sessionRow(s, { showNode = true } = {}) {
   const prog = isLive(s) || s.state === 'paused' || s.state === 'disconnected';
   return `<a class="list-row" href="#/sessions/${s.id}">
     <div class="grow">
-      <div class="title-line"><span class="truncate">${esc(s.title)}</span>${s.role === 'orchestrator' ? `<span class="pill outline" title="Orchestrator: coordinates child sessions">${icon('branch')}${kids.length}</span>` : ''}</div>
+      <div class="title-line"><span class="truncate">${esc(s.title)}</span>${s.role === 'orchestrator' && !s.parentId ? (() => { const rows = agentsOf(s); const nodes = new Set(rows.map((r) => r.nodeId).filter(Boolean)).size; return `<span class="pill outline" title="Orchestrated task: nodes and agents taking part">${icon('branch')}${nodes} node${nodes === 1 ? '' : 's'} · ${rows.length} agents</span>`; })() : (s.subagents?.some((x) => x.state === 'running') ? `<span class="pill outline" title="Subagents / background commands running in this session">+${s.subagents.filter((x) => x.state === 'running').length} agents</span>` : '')}</div>
       <div class="meta">${showNode ? `<span>${esc(n?.name ?? 'unassigned')}</span><span class="chip-sep"></span>` : ''}<span>${esc(acc.label)}</span><span class="chip-sep"></span>${modeBadge(s.mode)}<span class="chip-sep"></span><span>${esc(s.model)}</span><span class="chip-sep"></span><span>${rel(s.startedAt)}</span></div>
     </div>
     <div class="right">${prog ? `<div class="progress-mini">${progressBar(s.progress, s.state === 'paused' ? 'warn' : '')}<div class="tiny muted num" style="margin-top:3px">step ${s.step}/${s.total}</div></div>` : ''}${statePill(s)}</div>
@@ -18,7 +19,9 @@ export function sessionRow(s, { showNode = true } = {}) {
 function attention() {
   const items = [];
   for (const a of pendingApprovals()) {
-    items.push({ ic: 'approvals', cls: a.risk === 'high' ? 'crit' : 'warn', title: a.title, sub: `${a.requestedBy} · ${rel(a.requestedAt)} · ${a.risk} risk`, href: '#/approvals' });
+    const q = a.type === 'question';
+    items.push({ ic: q ? 'message' : 'approvals', cls: q ? 'accent' : a.risk === 'high' ? 'crit' : 'warn', title: q ? `Question: ${a.title}` : a.title,
+      sub: `${a.requestedBy} · ${rel(a.requestedAt)} · ${q ? `${a.questions.length} question${a.questions.length > 1 ? 's' : ''} with choices` : `${a.risk} risk`}`, href: q ? `#/sessions/${a.sessionId}` : '#/approvals' });
   }
   for (const s of state.sessions.filter((x) => x.state === 'awaiting_input')) {
     items.push({ ic: 'message', cls: 'accent', title: `“${s.title}” is waiting for your reply`, sub: `${node(s.nodeId)?.name} · report ready`, href: `#/sessions/${s.id}` });
@@ -48,12 +51,12 @@ function stats() {
   return `
     <a class="card stat link" href="#/sessions"><div class="label">${icon('activity', 'sm')}Sessions working</div><div class="value num">${live.length}</div><div class="foot"><b>${open.length}</b> open · <b>${state.sessions.filter((s) => s.state === 'queued').length}</b> queued</div></a>
     <a class="card stat link" href="#/nodes"><div class="label">${icon('nodes', 'sm')}Nodes online</div><div class="value num">${online.length}<span class="muted" style="font-size:18px">/${state.nodes.length}</span></div><div class="foot">${state.nodes.filter((n) => !n.online).map((n) => `<b>${esc(n.name)}</b> offline`).join(', ') || 'all healthy'}</div></a>
-    <a class="card stat link" href="#/approvals"><div class="label">${icon('approvals', 'sm')}Pending approvals</div><div class="value num">${pending.length}</div><div class="foot">${pending.filter((a) => a.risk === 'high').length ? `<b>${pending.filter((a) => a.risk === 'high').length}</b> high risk` : 'none high risk'}</div></a>
+    <a class="card stat link" href="#/approvals"><div class="label">${icon('approvals', 'sm')}Waiting for you</div><div class="value num">${pending.length}</div><div class="foot">${pending.filter((a) => a.type === 'question').length} question(s) · ${pending.filter((a) => a.risk === 'high' && a.type !== 'question').length} high-risk approval(s)</div></a>
     <a class="card stat link" href="#/accounts"><div class="label">${icon('gauge', 'sm')}Claude Max · 5h window</div><div class="value num">${pct(w5.util)}</div><div class="foot">resets in <b>${dur(w5.resetsAt - Date.now())}</b> · API ${usd(api.spentUsd)} of ${usd(api.budgetUsd)} · ${tok(tokensToday)} tokens</div></a>`;
 }
 
 function liveSessions() {
-  const order = { awaiting_approval: 0, awaiting_input: 1, running: 2, resuming: 3, assigned: 3, pausing: 4, cancelling: 4, disconnected: 5, paused: 6, queued: 7 };
+  const order = { awaiting_approval: 0, awaiting_answer: 0, awaiting_input: 1, running: 2, resuming: 3, assigned: 3, pausing: 4, cancelling: 4, disconnected: 5, paused: 6, queued: 7 };
   const top = state.sessions.filter((s) => !s.parentId && order[s.state] !== undefined).sort((a, b) => order[a.state] - order[b.state]);
   return top.map((s) => {
     const kids = children(s.id);
