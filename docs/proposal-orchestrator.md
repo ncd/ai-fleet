@@ -1,6 +1,6 @@
 # 15. Proposal — CLI-based AI Orchestrator, capability-based execution, Mode B out of scope
 
-Date: 2026-12-21. Status: **revision 3 — approved; O0–O7 implemented on `feat/interaction-prototype` (see 15.8 and 15.11–15.14). Next: G1 (real CLI) needs owner approval.**
+Date: 2026-12-21. Status: **revision 3 — approved; O0–O7 implemented and approved on `feat/interaction-prototype` (see 15.8 and 15.11–15.15). G1 is prepared and validated by a dry run; **the real run waits for owner approval.**
 Branch: `feat/interaction-prototype` (head `b8277a9`). Nothing is merged to `main`, and nothing will be.
 
 ## 15.00 Owner decisions on revision 2 (approved with changes)
@@ -449,3 +449,64 @@ Each invariant below lists the mechanism that enforces it and the test that prov
   - a **Cancel job** button.
 - **Checked in headless Chrome** against a live Hub with in-process agents and the fake orchestrator. The orchestrator asked a question (the job page showed the notice), the owner answered, an execution task ran on the allowed node, and the final report appeared. No JS errors.
 - **The demo where the Mac orchestrates Docker with a real AI is G1.** It uses the real Claude CLI and subscription quota, so it needs owner approval.
+
+## 15.15 G1 preparation (owner conditions) — the real run has NOT happened
+
+**1. Orchestrator permissions (lockdown).** `ORCHESTRATOR_LOCKDOWN_ARGS` in `src/agent/drivers/claude-code.ts` is applied to every orchestrator turn. Flags are taken from https://code.claude.com/docs/en/cli-reference and were not probed on the CLI.
+
+| Flag | Effect |
+|---|---|
+| `--tools ""` | Removes **every built-in tool** from the model's context: Bash, Read, Write, Edit, Glob, Grep, WebFetch, WebSearch, Agent and others. `dontAsk` alone would still allow file reads and read-only Bash. |
+| `--permission-mode dontAsk` | Anything not pre-approved is denied. |
+| `--strict-mcp-config` + `--mcp-config <0600 file>` | Only our MCP servers load (`fleet`, `fleet-node`); none from the profile, project or plugins. |
+| `--allowedTools` | Pre-approves exactly `mcp__fleet__<JOB_TOKEN_TOOLS>` plus `mcp__fleet-node__session_report_progress`. |
+| `--disable-slash-commands` | Skills and commands are off. |
+| `--settings {"disableAllHooks":true,"autoMemoryEnabled":false,"disableSkillShellExecution":true}` | Hooks from the CLI profile do not run host commands. `--settings` outranks user and project settings; only managed settings rank higher, and the personal profile has none. |
+
+- **No credentials in the session.** The AI session gets only a job token. Owner tokens and provider credentials are never in its MCP config, argv or environment (the env is scrubbed and no `ANTHROPIC_*` variables are passed). The subscription login stays in the CLI profile.
+- **Evidence from the CLI itself.** The `init` event of every orchestrator turn lists the tools the model can actually use. The driver forwards these names in the per-turn `auth` progress event, and G1 checks that only AI Fleet tools appear. `EndConversation` is tolerated: the docs say `--tools ""` cannot remove it while MCP tools remain.
+- **Ordinary AI sessions are unaffected:** reasoning tasks that are not the orchestrator keep their normal tools (tested).
+- **Remaining for G1 to observe:**
+  - CLAUDE.md files from the profile (for example a global `CLAUDE.md`) still load into the orchestrator's context as instructions. This is not a side-effect path, but it may colour replies. `claudeMdExcludes` can exclude them if needed.
+  - If the installed CLI does not support one of these flags, the turn fails, or the tool-list check fails, and the run stops. Nothing degrades silently.
+
+**2. Handover fencing: what it does and does not guarantee.**
+- *Guaranteed:*
+  - Once an orchestrator attempt is declared **lost**, its job token is revoked and every Fleet MCP call it makes is refused. It can no longer create, cancel or retry tasks, answer or ask approvals, publish reports, or save checkpoints.
+  - Its zombie session is cancelled when the node returns.
+  - Normal execution tasks still never retry automatically after `lost` (I2).
+- ***Not* guaranteed:**
+  - MCP fencing only closes the AI Fleet channel. It does **not** stop arbitrary external side effects that a stale orchestrator could cause another way: local tools, network calls, or files on its own node.
+  - The lockdown above removes those channels for a correctly configured CLI. Fencing is a second layer, not a sandbox.
+  - Between the node going silent and the attempt becoming `lost` (the grace period), the old orchestrator still holds a valid token and could still act through the fleet.
+  - An external side effect that a task has already started on a node (for example a deploy) is not undone by fencing.
+
+**3. G1 procedure** (`scripts/g1-orchestration.ts`, `npm run g1`)
+- **Setup:**
+  - a loopback Hub with the LIVE PWA;
+  - **Mac node:** an agent process with only the `claude-code` driver, no execution commands, and the profile `~/.claude-personal`;
+  - **Docker node:** python3 only, least privilege, label `docker=true`;
+  - one AI account, `Claude Max (Mac)`, bound to the Mac;
+  - `orchestrate` with `allowedNodeIds=[docker]`, `allowedAccountIds=[that account]`, `maxTasks=4`, `maxHandovers=0`, and the goal "sum of 1..4 as a Python execution task on the Docker node, then a final report".
+- **Guards:**
+  - the real run requires `FLEET_REAL_AI=1` **and** `--approved`;
+  - the `~/.claude` profile is refused;
+  - the run stops before orchestrating unless the Mac's `claude auth status` shows an eligible `claude.ai` subscription login. That probe uses no quota.
+  - No API key is involved, and there is no account to switch to.
+- **Checks (12):**
+  1. verified subscription login;
+  2. Docker node has python3 and no AI;
+  3. the orchestrator ran on the Mac with the subscription account, in one attempt;
+  4. every turn reports `apiKeySource=none`;
+  5. the orchestrator saw only AI Fleet tools;
+  6. real Python ran on Docker and printed 10;
+  7. nothing ran outside the grant;
+  8. the orchestrator completed with the result;
+  9. a final report with the result exists;
+  10. no account switching;
+  11. job tokens were revoked and no token appears in any event;
+  12. the LIVE PWA job page shows the Mac orchestrator, the Docker task and the final report.
+
+  Evidence without secrets (JSON and a screenshot) goes to `.fleet-g1/evidence/`. Quota windows reported by the CLI are logged.
+- **Dry run** (`npm run g1 -- --dry-run`): the same flow with the fake orchestrator CLI instead of `claude`. **Result: 12/12 checks pass.** This validates the harness, the Docker dispatch, the report and the PWA path without any quota.
+- **Real run (after approval):** `FLEET_REAL_AI=1 npm run g1 -- --approved [--model <model>]`. The cost is a few orchestrator turns on the Claude Max subscription. By default the CLI uses the profile's model.

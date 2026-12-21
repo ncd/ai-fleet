@@ -13,6 +13,12 @@ const out = (o) => process.stdout.write(JSON.stringify(o) + '\n');
 // Stopped by the agent (cancel/pause): still write the record, so tests can see what was refused.
 process.on('SIGINT', () => { try { record(); } catch { /* not ready yet */ } process.exit(130); });
 
+// `auth status --json` (login probe; no model call): a Max subscription login.
+if (rest.includes('auth') && rest.includes('status')) {
+  process.stdout.write(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', subscriptionType: 'max', apiProvider: 'firstParty' }) + '\n');
+  process.exit(0);
+}
+
 const prompt = arg('-p') ?? '';
 const resumed = arg('--resume');
 const sid = resumed ?? `orch-${Math.random().toString(36).slice(2, 10)}`;
@@ -43,11 +49,14 @@ const record = () => {
   const token = fleet?.headers?.Authorization?.replace(/^Bearer /, '') ?? '';
   writeFileSync(file, JSON.stringify({
     plan, jobId, resumed: !!resumed, servers: Object.keys(config.mcpServers ?? {}), allowedTools, configPath,
+    argv: rest.filter((a) => !a.startsWith('--record=') && !a.startsWith('--hold-ms=')).map((a) => (a.length > 300 ? `${a.slice(0, 40)}…` : a)),
     tokenPrefix: token.slice(0, 4), tokenInArgv: !!token && process.argv.some((a) => a.includes(token)), calls,
   }));
 };
 
-out({ type: 'system', subtype: 'init', session_id: sid, apiKeySource: 'none', model: 'fake-orchestrator' });
+// Like the real CLI, report the tools the model can use: with `--tools ""` only MCP tools remain.
+const builtins = arg('--tools') === '' ? [] : ['Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep', 'WebFetch', 'WebSearch'];
+out({ type: 'system', subtype: 'init', session_id: sid, apiKeySource: 'none', model: 'fake-orchestrator', tools: [...builtins, ...allowedTools] });
 const say = (text) => out({ type: 'assistant', session_id: sid, message: { role: 'assistant', content: [{ type: 'text', text }] } });
 const finish = (text) => {
   record();
@@ -76,7 +85,9 @@ if (plan === 'pipeline') {
   const waited = await call('task_wait', { taskIds: [gen.id, sum.id], mode: 'all', timeoutMs: 30000 });
   const r = await call('task_result', { taskId: sum.id });
   say(`tasks finished: ${waited.done.map((t) => `${t.key}=${t.status}`).join(', ')}`);
-  finish(`orchestrated 2 tasks; ${r.summary?.replace(/^Output:\n/, '') ?? r.error}`);
+  const out = r.summary?.replace(/^Output:\n/, '') ?? r.error;
+  await call('report_publish', { jobId, kind: 'final', title: 'Sum of 1..4', body: `Result: ${out} (computed by task "sum" on node ${waited.done.find((t) => t.key === 'sum')?.session?.nodeId ?? '?'}).` });
+  finish(`orchestrated 2 tasks; ${out}`);
 } else if (plan === 'forbidden') {
   // An orchestrator trying to escalate: every one of these must fail.
   for (const [name, args] of [['session_create', {}], ['accounts_list', {}], ['account_register', { provider: 'x', mode: 'node_subscription', label: 'x' }],

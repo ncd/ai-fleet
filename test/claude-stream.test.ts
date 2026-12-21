@@ -73,6 +73,8 @@ describe('ClaudeCodeDriver end-to-end (fake CLI, no quota)', () => {
     const argv = JSON.parse(readFileSync(argsFile, 'utf8')) as string[];
     assert.equal(argv[argv.indexOf('-p') + 1], 'Now say goodbye');
     assert.equal(argv[argv.indexOf('--resume') + 1], 'session-0001');
+    // An ordinary AI session (not an orchestrator) keeps its normal tools: no orchestrator lockdown.
+    assert.ok(!argv.includes('--tools') && !argv.includes('--permission-mode'));
   });
 
   it('a CLI that cannot be started fails the session instead of crashing the agent; missing workspace is created', async () => {

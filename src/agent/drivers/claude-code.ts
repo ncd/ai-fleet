@@ -22,6 +22,20 @@ export const NODE_MCP_ALLOWED_TOOLS = [`mcp__${NODE_MCP_SERVER}__session_report_
 /** O4: the Hub's Fleet MCP server, given only to orchestrator sessions (job-scoped token). */
 export const FLEET_MCP_SERVER = 'fleet';
 
+/**
+ * G1 owner condition: an orchestrator gets ONLY the configured AI Fleet MCP tools. Every built-in
+ * tool is removed from its context (`--tools ""` — even `dontAsk` would still allow file reads and
+ * read-only Bash), anything not pre-approved is denied, other MCP servers are skipped
+ * (`--strict-mcp-config`), skills/commands are off, and hooks from the CLI profile do not run.
+ * Flags per https://code.claude.com/docs/en/cli-reference (verified against the docs, not the CLI).
+ */
+export const ORCHESTRATOR_LOCKDOWN_ARGS: readonly string[] = [
+  '--tools', '',
+  '--permission-mode', 'dontAsk',
+  '--disable-slash-commands',
+  '--settings', JSON.stringify({ disableAllHooks: true, autoMemoryEnabled: false, disableSkillShellExecution: true }),
+];
+
 export interface ClaudeCodeDriverOptions {
   bin?: string;
   /** Arguments placed before the CLI arguments (lets tests run a fake CLI under `node`). */
@@ -68,7 +82,10 @@ export class ClaudeCodeDriver implements SessionDriver {
         allowed.push(...ctx.fleet.tools.map((t) => `mcp__${FLEET_MCP_SERVER}__${t}`));
       }
       await writeFile(file, JSON.stringify({ mcpServers: servers }), { mode: 0o600 });
+      // Orchestrator: no local tools at all, only the AI Fleet MCP tools below (G1 condition).
+      if (ctx.fleet) args.push(...ORCHESTRATOR_LOCKDOWN_ARGS);
       // Only our servers (not the user's other MCP servers), and only the listed tools.
+      // `--allowedTools` takes a variadic list, so it stays last.
       args.push('--mcp-config', file, '--strict-mcp-config', '--allowedTools', ...allowed);
     }
 
@@ -107,7 +124,8 @@ export class ClaudeCodeDriver implements SessionDriver {
         ctx.saveCheckpoint?.({ nativeSessionId });
         // Per-turn evidence of HOW this turn authenticates (none = the node's subscription login).
         ctx.progress(`claude-code turn started · apiKeySource=${ev.apiKeySource ?? 'unknown'}${ev.model ? ` · ${ev.model}` : ''}`,
-          { action: 'auth', apiKeySource: ev.apiKeySource ?? null, model: ev.model ?? null, nativeSessionId: ev.sessionId, resumed: !!cp.nativeSessionId });
+          { action: 'auth', apiKeySource: ev.apiKeySource ?? null, model: ev.model ?? null, nativeSessionId: ev.sessionId, resumed: !!cp.nativeSessionId,
+            ...(ctx.fleet && ev.tools ? { tools: ev.tools } : {}) });
         // Mode A must run on the owner's subscription login. Any API key source means the CLI
         // would bill an API key instead — stop before the first model call completes.
         if (ctx.mode === 'node_subscription' && ev.apiKeySource && ev.apiKeySource !== 'none' && !apiKeyViolation) {
@@ -157,7 +175,7 @@ export class ClaudeCodeDriver implements SessionDriver {
 }
 
 export type StreamJsonEvent =
-  | { kind: 'init'; sessionId: string; apiKeySource?: string; model?: string }
+  | { kind: 'init'; sessionId: string; apiKeySource?: string; model?: string; tools?: string[] }
   | { kind: 'text'; text: string }
   | { kind: 'rate_limit'; quota: QuotaStatus }
   | StreamJsonResult;
@@ -200,7 +218,10 @@ export function parseStreamJsonLine(line: string): StreamJsonEvent | null {
     return null;
   }
   if (ev?.type === 'system' && ev.subtype === 'init' && typeof ev.session_id === 'string') {
-    return { kind: 'init', sessionId: ev.session_id, apiKeySource: typeof ev.apiKeySource === 'string' ? ev.apiKeySource : undefined, model: ev.model };
+    const init: StreamJsonEvent = { kind: 'init', sessionId: ev.session_id, apiKeySource: typeof ev.apiKeySource === 'string' ? ev.apiKeySource : undefined, model: ev.model };
+    // Tool names the model can actually use this turn (evidence for the orchestrator lockdown).
+    if (Array.isArray(ev.tools)) init.tools = ev.tools.filter((t: unknown): t is string => typeof t === 'string').slice(0, 200).map((t: string) => t.slice(0, 120));
+    return init;
   }
   if (ev?.type === 'rate_limit_event') {
     const quota = parseRateLimitInfo(ev.rate_limit_info);

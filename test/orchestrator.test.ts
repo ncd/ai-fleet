@@ -53,6 +53,15 @@ describe('orchestrator bootstrap (O4)', () => {
       assert.ok(r.allowedTools.includes('mcp__fleet__task_create'));
       assert.ok(!r.allowedTools.some((t: string) => /session_create|account|enrollment|job_create/.test(t)));
       assert.equal(r.tokenPrefix, 'fjb_', 'a job token, not an owner token');
+      // G1 condition: no local tools, nothing unapproved, no other MCP servers, no skills, no hooks.
+      const argv: string[] = r.argv;
+      const flag = (name: string) => argv[argv.indexOf(name) + 1];
+      assert.equal(flag('--tools'), '', 'every built-in tool removed (Bash, Read, Write, Edit, Glob, Grep, WebFetch, WebSearch…)');
+      assert.equal(flag('--permission-mode'), 'dontAsk');
+      assert.ok(argv.includes('--strict-mcp-config') && argv.includes('--disable-slash-commands'));
+      assert.deepEqual(JSON.parse(flag('--settings')), { disableAllHooks: true, autoMemoryEnabled: false, disableSkillShellExecution: true });
+      assert.ok(!argv.some((a) => /dangerously|bypassPermissions/.test(a)));
+      assert.ok(r.allowedTools.every((t: string) => t.startsWith('mcp__fleet__') || t === 'mcp__fleet-node__session_report_progress'), 'only AI Fleet MCP tools are pre-approved');
       assert.equal(r.tokenInArgv, false, 'the token is never on the command line');
       assert.equal(existsSync(r.configPath), false, 'the MCP config file is deleted after the turn');
       assert.ok(!readFileSync(record, 'utf8').includes(f.ownerToken));
