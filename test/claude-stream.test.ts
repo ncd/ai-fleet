@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -98,6 +98,19 @@ describe('ClaudeCodeDriver end-to-end (fake CLI, no quota)', () => {
     const argv = JSON.parse(readFileSync(argsFile, 'utf8')) as string[];
     assert.equal(argv[argv.indexOf('-p') + 1], 'Now say goodbye');
     assert.equal(argv[argv.indexOf('--resume') + 1], 'session-0001');
+  });
+
+  it('a CLI that cannot be started fails the session instead of crashing the agent; missing workspace is created', async () => {
+    const workspace = path.join(mkdtempSync(path.join(tmpdir(), 'fleet-ws-')), 'not', 'yet', 'there');
+    const driver = new ClaudeCodeDriver({ bin: '/nonexistent/claude' });
+    const out = await driver.run({
+      sessionId: 's1', mode: 'node_subscription', spec: { agent: 'claude-code', workspace, prompt: 'x' }, checkpoint: undefined,
+      access: { baseUrl: '', headers: {}, env: {}, viaHub: false }, fetch, progress: () => {}, usage: () => {},
+      stopRequested: () => null, pauseReason: () => 'user',
+    });
+    assert.equal(out.kind, 'failed');
+    assert.match(out.kind === 'failed' ? out.error : '', /cannot start \/nonexistent\/claude/);
+    assert.ok(existsSync(workspace), 'workspace created before spawning');
   });
 
   it('a rejected rate_limit_event pauses the session for quota with the window reset time', async () => {

@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { parseRateLimit } from '../../shared/quota.ts';
@@ -61,7 +61,12 @@ export class ClaudeCodeDriver implements SessionDriver {
       args.push('--mcp-config', file, '--strict-mcp-config', '--allowedTools', ...NODE_MCP_ALLOWED_TOOLS);
     }
 
+    // The workspace may not exist yet (relative workspaces are created on first use).
+    await mkdir(ctx.spec.workspace, { recursive: true, mode: 0o700 });
     const child = spawn(this.bin, [...this.binArgs, ...args], { cwd: ctx.spec.workspace, env: scrubbedEnv(ctx.access.env), stdio: ['ignore', 'pipe', 'pipe'] });
+    // A failed spawn (missing CLI, bad cwd…) must fail this session, never crash the agent.
+    let spawnError: Error | null = null;
+    child.on('error', (err) => { spawnError = err; });
     let nativeSessionId = cp.nativeSessionId;
     let result: StreamJsonResult | null = null;
     let stopped: 'pause' | 'cancel' | null = null;
@@ -102,11 +107,16 @@ export class ClaudeCodeDriver implements SessionDriver {
     child.stderr!.on('data', (d) => {
       if (stderr.length < 4000) stderr += String(d);
     });
-    const code: number | null = await new Promise((resolve) => child.on('close', resolve));
+    const code: number | null = await new Promise((resolve) => {
+      child.on('close', resolve);
+      child.on('error', () => resolve(null));
+    });
     clearInterval(watcher);
     if (tmp) await rm(tmp, { recursive: true, force: true });
 
     const checkpoint = { nativeSessionId };
+    const se = spawnError as Error | null;
+    if (se) return { kind: 'failed', error: `cannot start ${this.bin}: ${se.message}` };
     if (apiKeyViolation) return { kind: 'failed', error: `api_key_in_use: CLI reported apiKeySource=${apiKeyViolation} in node_subscription mode` };
     if (stopped === 'cancel') return { kind: 'cancelled' };
     if (stopped === 'pause') return { kind: 'paused', reason: ctx.pauseReason(), checkpoint };
