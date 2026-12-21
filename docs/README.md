@@ -23,6 +23,8 @@ steps and read the results from any device.
 | 9 | [ab-evaluation.md](ab-evaluation.md) | A/B prototype results and the default-mode recommendation |
 | 10 | [provider-terms.md](provider-terms.md) | Provider terms we rely on (policy), and how they're enforced |
 | 11 | [technical-limitations.md](technical-limitations.md) | Provider and prototype technical limits |
+| 12 | [sprint-mvp-validation.md](sprint-mvp-validation.md) | Approved MVP validation sprint (V0–V6) |
+| 13 | [ui-prototype.md](ui-prototype.md) | Clickable PWA prototype (mock data): structure, design system, approach |
 
 ## Five decisions that shape everything
 

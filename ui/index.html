@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>AI Fleet</title>
+  <meta name="description" content="AI Fleet — personal AI infrastructure dashboard (clickable prototype with mock data)">
+  <meta name="theme-color" content="#f6f5f2" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0e0e0e" media="(prefers-color-scheme: dark)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icon.svg">
+  <link rel="stylesheet" href="css/tokens.css">
+  <link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+  <div id="errbar" class="notice crit" hidden style="position:fixed;top:0;left:0;right:0;z-index:200;border-radius:0"></div>
+  <div class="app">
+    <aside class="sidebar" aria-label="Main navigation">
+      <a class="brand" href="#/"><span class="brand-mark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 3 8l9 5 9-5zM3 13l9 5 9-5M3 17.5l9 5 9-5"/></svg></span><div>AI Fleet<small>personal AI infrastructure</small></div></a>
+      <nav id="nav" class="stack tight" style="gap:2px"></nav>
+      <div class="sidebar-foot" id="sidebar-foot"></div>
+    </aside>
+    <div class="main">
+      <header class="topbar">
+        <nav class="crumbs" id="crumbs" aria-label="Breadcrumb"></nav>
+        <button class="search-btn hide-m" data-action="palette" aria-label="Search and commands">
+          <svg class="icon sm" viewBox="0 0 24 24"><path d="M11 4a7 7 0 1 1 0 14 7 7 0 0 1 0-14zM20 20l-4-4"/></svg><span>Search, jump, run…</span><kbd>⌘K</kbd></button>
+        <button class="btn ghost icon-only" id="theme-btn" data-action="theme" aria-label="Toggle theme" title="Theme: system / light / dark"></button>
+        <button class="btn primary sm" data-action="new-session" aria-label="New session"><svg class="icon sm" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg><span class="hide-m">New session</span></button>
+      </header>
+      <main id="content" class="content" tabindex="-1"></main>
+    </div>
+  </div>
+  <nav class="tabbar" id="tabbar" aria-label="Main navigation"></nav>
+  <div id="overlay"></div>
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+  <div class="tooltip" id="tooltip" role="tooltip"></div>
+  <div class="demo" id="demo" aria-label="Demo controls"></div>
+  <noscript>AI Fleet needs JavaScript.</noscript>
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>

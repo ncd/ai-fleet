@@ -16,6 +16,7 @@ npm ci                      # dev tooling only: typescript, @types/node (pinned)
 npm run check               # typecheck + tests (what CI runs)
 npm test                    # unit, security and A/B scenario tests
 npm run ab-eval -- 3        # A/B comparison table (3 runs per scenario/mode)
+npm run ui                  # clickable UI prototype (mock data) on http://127.0.0.1:5173
 
 FLEET_BOOTSTRAP_EMAIL=me@example.com npm run hub      # writes .fleet/owner.token (0600)
 npm run agent -- path/to/agent.json                   # see src/agent/main.ts for the config
