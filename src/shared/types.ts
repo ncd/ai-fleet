@@ -211,6 +211,16 @@ export interface TaskRequires {
   labels?: Record<string, string>;
   os?: string;
   arch?: string;
+  /** Set by the Hub only (from a job token's grant): nodes and AI accounts the task may use. */
+  nodeIds?: string[];
+  accountIds?: string[];
+}
+
+/** O3: what a job-scoped orchestrator token may do (stored with the token; least privilege). */
+export interface JobGrant {
+  maxTasks: number;
+  allowedNodeIds?: string[];
+  allowedAccountIds?: string[];
 }
 
 /** O2b: files from a completed dependency, staged into this task's workspace before it starts. */

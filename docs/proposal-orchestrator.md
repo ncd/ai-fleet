@@ -1,6 +1,6 @@
 # 15. Proposal — CLI-based AI Orchestrator, capability-based execution, Mode B out of scope
 
-Date: 2026-12-21. Status: **revision 3 — approved; O0, O1, O2a and O2b implemented on `feat/interaction-prototype` (see 15.8). O3+ not started.**
+Date: 2026-12-21. Status: **revision 3 — approved; O0, O1, O2a, O2b and O3 implemented on `feat/interaction-prototype` (see 15.8). O4+ not started.**
 Branch: `feat/interaction-prototype` (head `b8277a9`). Nothing is merged to `main`, and nothing will be.
 
 ## 15.00 Owner decisions on revision 2 (approved with changes)
@@ -229,7 +229,20 @@ In O1/O2 these tools are callable with the owner token. In O3 the same tools als
 ### Node API added in O2b
 - `GET /node/v1/artifacts/:id?sessionId=` returns raw bytes with `x-fleet-sha256` and `content-length`. Validation is described in 15.6.
 
-### Job-scoped orchestrator tokens (designed now, built in O3)
+### Job-scoped orchestrator tokens (built in O3)
+
+As built:
+- Tokens use kind `job` and the prefix `fjb_`. Only the hash is stored.
+- The `tokens` table is rebuilt once to allow the new kind. The rebuild is idempotent and copies every row.
+- `Hub.issueJobToken(jobId, { maxTasks, allowedNodeIds, allowedAccountIds, ttlMs })` is internal: no MCP tool mints a token. The default TTL is 12 h and the maximum is 7 d.
+- The toolset is `JOB_TOKEN_TOOLS`: `fleet_capabilities`, `job_get`, `task_create/get/list/wait/result/artifact/send/cancel/retry`. Every other tool is invisible to a job token and cannot be called.
+- The job scope is enforced where jobs and tasks are looked up (`jobFor` and `taskFor`). Any other job returns `not_found`.
+- The grant travels with each task as Hub-set `requires.nodeIds` and `requires.accountIds`, so placement enforces it. A caller cannot set these fields.
+- A job token cannot force a retry.
+- Actions are audited as `job:<id>`.
+- New owner tools: `job_close` (closes the job and revokes its tokens) and `task_artifact`.
+
+The original design follows.
 - **Token:** a new token kind `job`. `subject_id` is the job id; `scope` is a JSON grant `{ tools, maxTasks, allowedNodeIds?, allowedAccountIds?, expiresAt }`. It expires when the job closes or is cancelled. Adding the kind requires a `tokens` table rebuild migration because of the `CHECK` constraint; this needs approval in O3.
 - **Allowed tools:** `fleet_capabilities`, `task_*` within its job, `approval_request/wait` and `report_publish` (O5), and `orchestrator_checkpoint` (O6). It can never reach account, enrollment, node-admin or `session_*` tools, other jobs, or other tenants.
 - **Delivery:** the Hub mints the token when it starts the orchestrator session. It is delivered only inside that session's `--mcp-config`, a file with mode 0600 in the session's state directory that is deleted when the session ends. The token is never written to events, logs, checkpoints or prompts, and it is redacted by the existing redactor.
@@ -244,7 +257,7 @@ In O1/O2 these tools are callable with the owner token. In O3 the same tools als
 | **O1** | Capability registry | done |
 | **O2a** | Jobs/tasks, capability-based dispatch, no-AI rule | done |
 | **O2b** | Dependencies, failure propagation, cross-node artifact transfer | done |
-| O3 | Job tokens (migration) + Fleet MCP for the orchestrator | later |
+| **O3** | Job tokens (migration) + Fleet MCP for the orchestrator | done |
 | O4 | Orchestrator bootstrap, validated with a fake orchestrator CLI | later |
 | O5 | Approvals + reports | later |
 | O6 | Handover + reasoning pause | later |

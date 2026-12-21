@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id), email TEXT NOT NULL,
   role TEXT NOT NULL CHECK (role IN ('owner','member')), UNIQUE (tenant_id, email));
 CREATE TABLE IF NOT EXISTS tokens (
-  hash TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('user','node','gateway')),
+  hash TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('user','node','gateway','job')),
   tenant_id TEXT NOT NULL, subject_id TEXT NOT NULL, scope TEXT, expires_at INTEGER,
   revoked INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS tokens_subject ON tokens (subject_id);
@@ -108,10 +108,30 @@ export class Store {
     this.ensureColumn('sessions', 'pin_node_id', 'TEXT');
     this.ensureColumn('nodes', 'boot_id', 'TEXT');
     this.ensureColumn('sessions', 'task_id', 'TEXT');
+    this.allowJobTokens();
     this.db.exec('CREATE INDEX IF NOT EXISTS sessions_task ON sessions (task_id)');
     // I2: at most one live execution attempt per task, enforced by the database itself.
     this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS sessions_task_active ON sessions (task_id)
       WHERE task_id IS NOT NULL AND state NOT IN ('completed','failed','cancelled','lost')`);
+  }
+
+  /**
+   * O3: older databases have tokens.kind CHECK (user, node, gateway). SQLite cannot alter a CHECK,
+   * so rebuild the table once, copying every row, in one transaction. Idempotent.
+   */
+  private allowJobTokens(): void {
+    const row = this.db.prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tokens'`).get() as { sql: string } | undefined;
+    if (!row || row.sql.includes("'job'")) return;
+    this.tx(() => {
+      this.db.exec(`CREATE TABLE tokens_v2 (
+        hash TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('user','node','gateway','job')),
+        tenant_id TEXT NOT NULL, subject_id TEXT NOT NULL, scope TEXT, expires_at INTEGER,
+        revoked INTEGER NOT NULL DEFAULT 0)`);
+      this.db.exec('INSERT INTO tokens_v2 (hash, kind, tenant_id, subject_id, scope, expires_at, revoked) SELECT hash, kind, tenant_id, subject_id, scope, expires_at, revoked FROM tokens');
+      this.db.exec('DROP TABLE tokens');
+      this.db.exec('ALTER TABLE tokens_v2 RENAME TO tokens');
+      this.db.exec('CREATE INDEX IF NOT EXISTS tokens_subject ON tokens (subject_id)');
+    });
   }
 
   private ensureColumn(table: string, column: string, ddl: string): void {

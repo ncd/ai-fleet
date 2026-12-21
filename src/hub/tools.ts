@@ -178,6 +178,12 @@ export function buildHubTools(hub: Hub): McpTool<HubCtx>[] {
       handler: (a, ctx) => hub.cancelJob(ctx, a),
     },
     {
+      name: 'job_close',
+      description: 'Owner only. Close a job: no new tasks (running ones finish); revokes its orchestrator tokens.',
+      inputSchema: obj({ jobId: id }, ['jobId']),
+      handler: (a, ctx) => hub.closeJob(ctx, a),
+    },
+    {
       name: 'task_create',
       description: 'Owner only. Create a task in a job. kind=execution runs real processes with no AI (script-runner) on the built-in local account; kind=reasoning needs an AI driver and an available AI account and waits ("no AI-capable node") until one exists. requires matches the capability registry: tools ("python3>=3.10"), labels, os, arch. nodeId pins a node.',
       inputSchema: obj({
@@ -210,6 +216,12 @@ export function buildHubTools(hub: Hub): McpTool<HubCtx>[] {
       description: 'Result of a task: status, summary, error, attempts and its artifacts (metadata; fetch content with session_artifacts).',
       inputSchema: obj({ taskId: id }, ['taskId']),
       handler: (a, ctx) => hub.taskResult(ctx, a),
+    },
+    {
+      name: 'task_artifact',
+      description: 'Content (base64) of one artifact produced by a task.',
+      inputSchema: obj({ taskId: id, artifactId: { type: 'integer' } }, ['taskId', 'artifactId']),
+      handler: (a, ctx) => hub.taskArtifact(ctx, a),
     },
     {
       name: 'task_send',
