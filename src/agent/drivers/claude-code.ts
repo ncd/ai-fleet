@@ -44,8 +44,9 @@ export class ClaudeCodeDriver implements SessionDriver {
 
   async run(ctx: DriverContext): Promise<DriverOutcome> {
     const cp = (ctx.checkpoint ?? {}) as { nativeSessionId?: string };
-    const args = ['-p', cp.nativeSessionId ? 'Continue the task from where you stopped.' : ctx.spec.prompt,
-      '--output-format', 'stream-json', '--verbose', ...this.extraArgs];
+    // Interactive follow-up: the instruction is the prompt of a new turn in the SAME conversation.
+    const prompt = ctx.input ?? (cp.nativeSessionId ? 'Continue the task from where you stopped.' : ctx.spec.prompt);
+    const args = ['-p', prompt, '--output-format', 'stream-json', '--verbose', ...this.extraArgs];
     if (cp.nativeSessionId) args.push('--resume', cp.nativeSessionId);
     if (ctx.spec.model) args.push('--model', ctx.spec.model);
 

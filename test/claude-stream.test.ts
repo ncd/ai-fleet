@@ -55,14 +55,14 @@ describe('stream-json parsing (fixtures sanitized from real Claude Code 2.1.353 
 // ───────── driver end-to-end against a fake CLI that replays fixtures ─────────
 const fakeCli = path.join(here, 'fixtures', 'fake-claude.mjs');
 
-function runDriver(fix: string, mode: ExecutionMode, cliOpts: string[] = []) {
+function runDriver(fix: string, mode: ExecutionMode, cliOpts: string[] = [], extra: Partial<DriverContext> = {}) {
   const workspace = mkdtempSync(path.join(tmpdir(), 'fleet-drv-'));
   const seen = { progress: [] as string[], usage: [] as unknown[], quota: [] as QuotaStatus[] };
   const ctx: DriverContext = {
     sessionId: 's1', mode, spec: { agent: 'claude-code', workspace, prompt: 'test' }, checkpoint: undefined,
     access: { baseUrl: '', headers: {}, env: {}, viaHub: mode === 'hub_api' }, fetch,
     progress: (t) => seen.progress.push(t), usage: (u) => seen.usage.push(u), quotaStatus: (q) => seen.quota.push(q),
-    stopRequested: () => null, pauseReason: () => 'user',
+    stopRequested: () => null, pauseReason: () => 'user', ...extra,
   };
   const driver = new ClaudeCodeDriver({ bin: process.execPath, binArgs: [fakeCli, fix, ...cliOpts] });
   return driver.run(ctx).then((outcome) => ({ outcome, seen }));
@@ -87,6 +87,17 @@ describe('ClaudeCodeDriver end-to-end (fake CLI, no quota)', () => {
   it('mode B accepts an API key source (the hub gateway token is expected there)', async () => {
     const { outcome } = await runDriver(fixture('complete'), 'hub_api', ['--api-key-source=ANTHROPIC_AUTH_TOKEN']);
     assert.equal(outcome.kind, 'completed');
+  });
+
+  it('an interactive follow-up resumes the same conversation with the instruction as the prompt', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'fleet-args-'));
+    const argsFile = path.join(dir, 'args.json');
+    const { outcome } = await runDriver(fixture('complete'), 'node_subscription', [`--record-args=${argsFile}`],
+      { input: 'Now say goodbye', checkpoint: { nativeSessionId: 'session-0001' } });
+    assert.equal(outcome.kind, 'completed');
+    const argv = JSON.parse(readFileSync(argsFile, 'utf8')) as string[];
+    assert.equal(argv[argv.indexOf('-p') + 1], 'Now say goodbye');
+    assert.equal(argv[argv.indexOf('--resume') + 1], 'session-0001');
   });
 
   it('a rejected rate_limit_event pauses the session for quota with the window reset time', async () => {
