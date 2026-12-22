@@ -117,6 +117,8 @@ interface GitWorkspaceRow {
 /** Why a Git task cannot get a session in O8a: nothing resolves base_sha until O8d. */
 /** O8f-1: the requester of Hub-created, SHA-bound review approvals. */
 export const REVIEW_ACTOR = 'hub:review';
+/** O8d-10: with the GitHub integration on, a Git task without a base is being resolved on GitHub. */
+export const GIT_BASE_RESOLVING = 'git: resolving the base commit on GitHub';
 export const GIT_BASE_WAIT = 'git: base commit not resolved — GitHub Read Integration (O8d) not configured';
 interface ApprovalRow {
   id: string; tenant_id: string; job_id: string; task_id: string | null; requested_by: string; question: string; options: string;
@@ -1467,7 +1469,7 @@ export class Hub {
     const ws = this.gitWorkspace(t.id);
     if (ws) {
       if (!isSha(ws.base_sha)) this.baseFromDependency(t, ws);
-      const gap = !isSha(this.gitWorkspace(t.id)!.base_sha) ? (this.gitBaseDependency(t.id) ? this.dependencyBaseWait(t.id) : GIT_BASE_WAIT)
+      const gap = !isSha(this.gitWorkspace(t.id)!.base_sha) ? (this.gitBaseDependency(t.id) ? this.dependencyBaseWait(t.id) : this.gitIntegrationActive ? GIT_BASE_RESOLVING : GIT_BASE_WAIT)
         : !ATTEMPT_RESETTABLE.includes(ws.state) ? `git: workspace is ${ws.state}; a new attempt needs an owner decision (O8d/O8f)`
         : this.gitScopeGapForTask(t, ws)
           ?? (ws.publish === 'branch' && this.gitPublishGate ? this.gitPublishGate(t.tenant_id, ws.repo) : null);
@@ -1727,6 +1729,12 @@ export class Hub {
       queueMicrotask(() => this.bus.emit('task'));
       return true;
     });
+  }
+
+  private gitIntegrationActive = false;
+  /** O8d-10: the GitHub integration is running (changes the base wait reason only). */
+  setGitIntegrationActive(on: boolean): void {
+    this.gitIntegrationActive = on;
   }
 
   /** O8g-2: GitHub reader for diff and CI (set when the GitHub integration is on, O8d-10). */

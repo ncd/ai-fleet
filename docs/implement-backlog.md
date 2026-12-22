@@ -58,7 +58,9 @@ No task may:
 | O8D-2 | App auth and key storage | SPLIT → O8D-2a / O8D-2b |
 | O8D-2a | GitHub client and App auth (key from an injected provider) | DONE (`b0cff4e`) |
 | O8D-2b | App key storage on the Hub | NEEDS_OWNER_DECISION(DB migration vs key file) |
-| O8D-10 | Hub wiring: enable the integration when a key is configured | BLOCKED(O8D-2b, O8D-4) |
+| O8D-10 | Hub wiring | SPLIT → O8D-10a / O8D-10b |
+| O8D-10a | Scheduled integration (`GitHubIntegration`, key from a provider) | DONE |
+| O8D-10b | `hub main`: start the integration from the configured key | BLOCKED(O8D-2b) |
 | O8D-3 | Installation repo refresh | DONE (`87c8f26`) |
 | O8D-4 | `base_sha` resolution | DONE (`baa8bab`) |
 | O8D-5 | Push verifier (D25) | DONE (`42e0506`) |
@@ -77,7 +79,7 @@ No task may:
 | O8F-2 | Inbox compare / open-PR links | DONE (`d649e95`) |
 | O8G-1 | PWA Git state on the job page | DONE (`4611e66`) |
 | O8G-2 | Diff and CI from GitHub in the PWA | DONE (`7ee564b`) |
-| O8H-1 | MVP Git flow end to end (fake GitHub) | DONE |
+| O8H-1 | MVP Git flow end to end (fake GitHub) | DONE (`97f55fe`) |
 | O8H-2 | Live demo: Git step on the fake GitHub (headless Chrome) | BLOCKED(O8D-10) |
 | O8B2-1 | AI launcher (run AI CLI as another user) | READY |
 | O8B2-2 | UID self-check, fail closed | BLOCKED(O8B2-1) |
@@ -613,9 +615,23 @@ All against the fake API.
 - **Recommendation:** (B). It needs no migration, rotation is a file swap, and the rule matches the node credential (O8C-2). (A) is only needed if the Hub must run without host files.
 - **Blocks:** O8D-10 only. All O8D logic is built against `KeyProvider` (O8D-2a).
 
-### O8D-10 Hub wiring — BLOCKED(O8D-2b, O8D-4)
+### O8D-10 Hub wiring — SPLIT: 10a DONE, 10b BLOCKED(O8D-2b)
 - **Goal:** `hub main` builds the GitHub integration when a key is configured. That means the refresh, resolver, verifier and pollers on their schedules; without a key, everything stays off (as today).
 - **AC:** no key → no GitHub calls (asserted); key configured → the schedulers start; `doctor` (P1) reports the integration state.
+- **Result (10a):**
+  - `src/hub/github/integration.ts` `GitHubIntegration(hub, {key, baseUrl, now, tickMs})` runs a serialized tick per tenant:
+    - repos every 10 min, plus `enforceGitScope` on removals;
+    - the `main` ruleset of repos with queued/running publishing tasks, refreshed every 4 min (fresher than the 5-minute gate);
+    - resolver, push verifier, PR/CI poller, merge verifier and `openReviews` (each keeps its own cadence);
+    - then `schedule()`.
+  - One client per tenant/installation. `start()` installs the publish gate, the details reader and the "resolving the base commit on GitHub" wait reason; `stop()` removes them all. Errors never stop the loop.
+  - *Evidence:* `test/github-integration.test.ts`, on its own timers:
+    - scope refreshed from GitHub;
+    - base resolved;
+    - publishing gated with `no_ruleset`; once the ruleset is set → published → verified → review requested;
+    - after `stop()`: no gate, no reader, no further GitHub calls.
+    - Default suite 248/248 ×2.
+- **10b (BLOCKED by DG-KEY):** construct it in `hub main` from the chosen key source. Without a key nothing starts (as today).
 
 ### O8D-3 Installation repo refresh — DONE
 - **Goal:** refresh `github_integration.repos` from `/installation/repositories` (canonical ids) on a schedule and on demand.
