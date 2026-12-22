@@ -5,7 +5,24 @@
  */
 export const ORCHESTRATOR_KEY = 'orchestrator';
 
-export function orchestratorBrief(goal: string, jobId: string, tools: readonly string[]): string {
+/**
+ * O8e-2: how the orchestrator works with Git, only when the job grants repos. States reported by
+ * nodes are claims; only the Hub's GitHub-verified states count (D15).
+ */
+export function gitBrief(repos: readonly string[]): string[] {
+  if (!repos.length) return [];
+  return [
+    '',
+    `Git: this job may change these repos only: ${repos.join(', ')}.`,
+    '- To work on code, pass git: { repo, baseRef, publish } to task_create. baseRef is a branch name or a full commit SHA; the Hub resolves it on GitHub. publish: "branch" pushes the task branch fleet/<job>/<task> when the task ends; "none" keeps the work on the node.',
+    '- The Hub picks the branch and the node; you never choose branches, credentials or push targets, and nothing is ever pushed to main by the fleet.',
+    '- Only verified states count: task_result shows git.state. "local_committed" and "publish_claimed" are node claims; "remote_published" means the Hub saw the exact commit on GitHub; "reviewed" and "merged" come from the owner and GitHub.',
+    '- A Git task that depends on a Git task of the same repo starts from that task\'s verified head automatically (it waits until it is verified). The dependency must use publish: "branch".',
+    '- Merging is the owner\'s decision in GitHub. When work is ready, say so in your report; do not ask anyone to merge without the owner.',
+  ];
+}
+
+export function orchestratorBrief(goal: string, jobId: string, tools: readonly string[], repos: readonly string[] = []): string {
   return [
     'You are the orchestrator of an AI Fleet job. You coordinate work across nodes; you do not need to do the work yourself.',
     `Job id: ${jobId}. Fleet MCP tools available to you (server "fleet"): ${tools.join(', ')}.`,
@@ -23,6 +40,8 @@ export function orchestratorBrief(goal: string, jobId: string, tools: readonly s
     '6. Publish progress with report_publish (kind "interim") and finish with a final report (kind "final") plus a concise summary of what was done, where it ran, and the results.',
     '7. After each meaningful step, save your plan state with orchestrator_checkpoint (what is done, what is next): if your node fails, another orchestrator continues from it.',
     '',
+    ...gitBrief(repos),
+    '',
     'Rules: never ask for or handle credentials or API keys; stay within this job; do not run anything outside the Fleet tools.',
     '',
     `Goal:\n${goal}`,
@@ -39,7 +58,7 @@ export interface HandoffState {
 }
 
 /** O6: brief for an orchestrator taking over a job whose previous orchestrator stopped. */
-export function handoffBrief(goal: string, jobId: string, tools: readonly string[], h: HandoffState): string {
+export function handoffBrief(goal: string, jobId: string, tools: readonly string[], h: HandoffState, repos: readonly string[] = []): string {
   const tasks = h.tasks.length
     ? h.tasks.map((t) => `- ${t.key ?? t.id} (${t.id}) "${t.title}": ${t.status}${t.summary ? ` — ${t.summary.replace(/\s+/g, ' ').slice(0, 300)}` : ''}${t.error ? ` — error: ${t.error.slice(0, 200)}` : ''}`).join('\n')
     : '- (none yet)';
@@ -61,6 +80,6 @@ export function handoffBrief(goal: string, jobId: string, tools: readonly string
     '',
     'Save your own progress regularly with orchestrator_checkpoint so a later handover can continue from it.',
     '',
-    orchestratorBrief(goal, jobId, tools),
+    orchestratorBrief(goal, jobId, tools, repos),
   ].join('\n');
 }

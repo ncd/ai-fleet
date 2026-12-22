@@ -246,3 +246,38 @@ describe('orchestrator token delivery (O4)', () => {
     }
   });
 });
+
+describe('O8e-2 orchestrator brief and tools for Git', () => {
+  it('the brief explains Git only when the job grants repos; the orchestrator can create Git tasks inside the grant only', async () => {
+    const APP = 'github.com/acme/app';
+    const f = await Fleet.create({ mode: 'node_subscription', nodes: [
+      { name: 'ai', claudeCode: [FAKE, 'git'], policy: { git: { repos: [{ repo: APP, access: 'push-fleet', remote: 'git://127.0.0.1:9/x.git' }] } } },
+    ] });
+    try {
+      f.hub.store.run(`INSERT INTO github_integration (tenant_id, app_id, installation_id, repos, created_at, updated_at) VALUES (?,?,?,?,?,?)`, f.tenantId, '5', '77', JSON.stringify([APP]), Date.now(), Date.now());
+      await f.waitFor(async () => (await f.owner.call<any[]>('fleet_capabilities')).find((n) => n.git), 'git caps');
+      const tools = (await import('../src/hub/hub.ts')).JOB_TOKEN_TOOLS;
+      const record = setPlan(f, 'ai', 'git');
+      const plain = await f.owner.call('orchestrate', { goal: 'no git here' });
+      assert.doesNotMatch(plain.orchestrator.spec.prompt, /Git: this job may change/);
+      await waitTask(f, plain.orchestrator.id, ['completed', 'failed']);
+      const { job, orchestrator } = await f.owner.call('orchestrate', { goal: 'change the app', allowedRepos: [APP] });
+      const brief = orchestrator.spec.prompt as string;
+      assert.match(brief, /Git: this job may change these repos only: github\.com\/acme\/app\./);
+      assert.match(brief, /Only verified states count/);
+      assert.match(brief, /never choose branches, credentials or push targets/);
+      assert.match(brief, new RegExp(`Fleet MCP tools available to you \\(server "fleet"\\): ${tools.join(', ')}\\.`), 'the job-token tool list is unchanged');
+      const done = await waitTask(f, orchestrator.id, ['completed', 'failed']);
+      assert.equal(done.status, 'completed', done.error ?? '');
+      assert.match(done.summary, /git plan done \(1 repo\(s\) in the brief\)/);
+      const calls = JSON.parse(readFileSync(record, 'utf8')).calls.filter((c: any) => c.name === 'task_create');
+      assert.deepEqual(calls.map((c: any) => [c.ok, c.error ?? null]), [[true, null], [false, 'repo_not_allowed']]);
+      const tasks = await f.owner.call<any[]>('task_list', { jobId: job.id });
+      const code = tasks.find((t) => t.key === 'code');
+      assert.deepEqual([code.git.repo, code.git.publish, code.git.state], [APP, 'branch', 'pending']);
+      assert.equal(tasks.find((t) => t.key === 'escape'), undefined);
+    } finally {
+      await f.teardown();
+    }
+  });
+});

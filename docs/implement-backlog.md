@@ -71,8 +71,8 @@ No task may:
 | O8C-2 | Fleet credential helper and canary | DONE (`b04dbb5`) |
 | O8C-2b | Docker read-only deploy key for fetch (D21, `GIT_SSH_COMMAND`) | READY |
 | O8C-3 | Identity guard before push | DONE (`39e59a3`) |
-| O8E-1 | Dependencies by `remote_head_sha` | DONE |
-| O8E-2 | Orchestrator brief and tools for Git | READY |
+| O8E-1 | Dependencies by `remote_head_sha` | DONE (`21b3d91`) |
+| O8E-2 | Orchestrator brief and tools for Git | DONE |
 | O8F-1 | SHA-bound review approvals | READY |
 | O8F-2 | Inbox compare / open-PR links | BLOCKED(O8F-1) |
 | O8G-1 | PWA Git state on the job page | READY |
@@ -779,10 +779,25 @@ All against the fake API.
     - the ambiguous and unpublishable cases are refused.
     - Default suite 237/237 ×2.
 
-### O8E-2 Orchestrator brief and tools — READY
+### O8E-2 Orchestrator brief and tools — DONE
 - **Goal:** the brief explains `task_create.git`, the job's repos, and that only verified states count. `task_result` already carries Git.
 - **AC:** the brief text is covered by a test; the job-token tool list is unchanged.
 - **Tests:** a scripted orchestrator creates a Git task within its grant; outside the grant → refused.
+- **Result:**
+  - `gitBrief(repos)` in `src/hub/orchestrator.ts` is appended only when the job grants repos, to the first brief and the handover brief. It covers:
+    - the granted repos;
+    - `task_create.git` (`baseRef`, `publish`);
+    - that the Hub picks branches and nodes, and the fleet never pushes `main`;
+    - claims vs verified states;
+    - same-repo dependency bases (O8E-1);
+    - merging is the owner's decision.
+  - `JOB_TOKEN_TOOLS` is unchanged.
+  - The fake orchestrator gains a `git` plan.
+  - *Evidence:*
+    - no Git section without `allowedRepos`;
+    - the section is present, with the tool list unchanged;
+    - the orchestrator creates a Git task inside the grant (`pending`, `publish: branch`), and outside the grant → `repo_not_allowed`;
+    - default suite green.
 
 ---
 

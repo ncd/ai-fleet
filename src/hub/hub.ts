@@ -1259,7 +1259,7 @@ export class Hub {
     const task = this.createTask(ctx, {
       jobId: job.id, key: ORCHESTRATOR_KEY, title: 'Orchestrator', kind: 'reasoning', nodeId: args.nodeId, accountId: args.accountId,
       maxAttempts: 1 + maxHandovers,
-      spec: { agent, prompt: orchestratorBrief(goal, job.id, JOB_TOKEN_TOOLS), ...(args.model ? { model: args.model } : {}) },
+      spec: { agent, prompt: orchestratorBrief(goal, job.id, JOB_TOKEN_TOOLS, grant.allowedRepos ?? []), ...(args.model ? { model: args.model } : {}) },
     }, { role: 'orchestrator' });
     this.store.run('UPDATE jobs SET orchestrator_task_id = ? WHERE id = ?', task.id, job.id);
     this.audit(ctx.tenantId, actorOf(ctx), 'job.orchestrate', job.id, { agent, grant });
@@ -1790,7 +1790,7 @@ export class Hub {
       prompt: handoffBrief(job.goal ?? base.prompt, job.id, JOB_TOKEN_TOOLS, {
         attempt: t.attempts + 1, fromNode, reason: lost.error ?? 'node unreachable',
         checkpoint: job.checkpoint ? { text: job.checkpoint, at: job.checkpoint_at ?? Date.now() } : null, tasks, approvals,
-      }),
+      }, (JSON.parse(job.grant ?? '{}') as JobGrant).allowedRepos ?? []),
     };
     this.hubEvent(lost, 'orchestrator_handover', { taskId: t.id, attempt: t.attempts + 1, fromNode });
     this.audit(t.tenant_id, 'hub', 'orchestrator.handover', job.id, { fromSessionId: lost.id, fromNode, attempt: t.attempts + 1 });

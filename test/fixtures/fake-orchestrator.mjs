@@ -3,7 +3,7 @@
 // orchestrating AI towards the Hub: it reads the --mcp-config it was given and calls the Fleet MCP
 // tools with the job-scoped token in that file.
 // Usage (via ClaudeCodeDriver binArgs): node fake-orchestrator.mjs <plan> [--record=<file>] [--hold-ms=N] -- <claude args…>
-//   plans: pipeline | forbidden | hold | approve | checkpoint-hold | takeover
+//   plans: pipeline | forbidden | hold | approve | checkpoint-hold | takeover | git
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
@@ -165,6 +165,15 @@ if (plan === 'pipeline') {
   const out = r.summary?.replace(/^Output:\n/, '') ?? r.error;
   await call('report_publish', { jobId, kind: 'final', title: 'Done after handover', body: `Attempt ${attempt} continued from: ${checkpoint}. Result: ${out}` });
   finish(`took over (attempt ${attempt}); checkpoint: ${checkpoint}; ${out}`);
+} else if (plan === 'git') {
+  // O8e-2: read the job's repos from the brief, create one Git task inside the grant and one outside.
+  const repos = (prompt.match(/Git: this job may change these repos only: ([^\n]+)\./)?.[1] ?? '').split(', ').filter(Boolean);
+  const inside = await call('task_create', { jobId, key: 'code', title: 'change code', kind: 'execution', spec: { prompt: 'run python3 -c "print(1)"\n' },
+    git: { repo: repos[0] ?? 'github.com/none/none', baseRef: 'main', publish: 'branch' } });
+  const outside = await call('task_create', { jobId, key: 'escape', title: 'other repo', kind: 'execution', spec: { prompt: 'run python3 -c "print(1)"\n' },
+    git: { repo: 'github.com/acme/not-granted', baseRef: 'main' } });
+  say(`inside: ${inside.error ?? inside.git?.state}; outside: ${outside.error ?? 'created'}`);
+  finish(`git plan done (${repos.length} repo(s) in the brief)`);
 } else if (plan === 'hold') {
   const until = Date.now() + Number(opt('hold-ms') ?? 60000);
   await call('fleet_capabilities');
