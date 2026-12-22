@@ -47,7 +47,7 @@ Invariants that every milestone keeps:
 | Git workspaces | O8.0 | Done and accepted |
 | | O8a | **Done** (`b85bcba` + review fixes `ba81375`); owner review of the fixes pending, non-blocking |
 | | O8b | **Done** on `feat/o8b-git-engine` (O8B-1…O8B-8, incl. O8B-4A); owner closed the O8b decisions 2026-12-22 |
-| | O8d | In progress on `feat/o8d-github-read`: O8D-1 done; O8D-2 waits for the owner's OK on an additive Hub DB migration |
+| | O8d | In progress on `feat/o8d-github-read`: O8D-1 done; O8D-2 split (2a READY; 2b key storage NEEDS_OWNER_DECISION, blocks only the O8D-10 wiring) |
 | | O8c | **Done** on `feat/o8d-github-read` (O8C-1…3; O8C-2b Docker deploy key open) |
 | | O8e → O8g, O8b2 | Planned (backlog) |
 | | G2-ro, G2 | Owner gates |
@@ -84,23 +84,40 @@ P1 ─ P2 ─ P3 (independent) ;  P4 push notifications [DG-P4]
 | **P3** Backup and retention | Online SQLite backup, restore check, event retention | — | Restore test. Retention never deletes evidence of open jobs. |
 | **P4** Push notifications | Web Push for approvals and finished jobs | **DG-P4** | Fake push endpoint in tests. No real push service before approval. |
 
-## 5. Critical path
+## 5. MVP scope, critical path and order
 
-**O8b → O8c → O8e → O8f → O8g → G2-ro → O8b2 setup → G2**, with **O8d** feeding O8e/O8f/O8g and parallel to O8b/O8c.
+**MVP** = product items 1, 2, 3 and 5 (§1): orchestrate; Git through GitHub with verified states, review and merge; follow it all in the PWA; run as a service with doctor and backups. **Not in the MVP:** O9 Stats (DG-O9) and P4 Web Push (DG-P4). Both come after it and are gated.
 
-Implementation order while gates are closed (no owner action needed):
-1. O8b (all tasks)
-2. O8d-1…O8d-5
-3. O8c
-4. O8d-6…O8d-9
-5. O8e
-6. O8f
-7. O8g
-8. O8b2 code
-9. P1, P3, P2
-10. O8a follow-ups (any time)
+**Remaining work to the MVP** (details and acceptance in the backlog):
 
-Everything above runs against local bare repos, a fake GitHub API and the scripted driver: no real GitHub, no credentials, no quota.
+| Group | Tasks | State |
+|---|---|---|
+| GitHub read integration | O8D-2a → O8D-3 → O8D-4 → O8D-5 → O8D-8 → O8D-9; O8D-6 (after 3); O8D-7 (after 2a) | 2a READY, others chained |
+| Key storage and wiring | O8D-2b → O8D-10 | **NEEDS_OWNER_DECISION** (key file vs DB column) |
+| Git dependencies, orchestrator | O8E-1 → O8E-2 | after O8D-5 |
+| Review and merge | O8F-1 → O8F-2 | after O8D-5 |
+| PWA Git state | O8G-1 → O8G-2 | after O8D-5 / O8D-8 |
+| MVP acceptance | O8H-1 (e2e + live-demo step on the fake) | after O8E-2, O8F-2, O8D-9 |
+| Isolation (code) | O8B2-1 → O8B2-2, O8B2-3 → O8B2-4 | 1 READY |
+| Docker deploy key | O8C-2b | READY |
+| Operations | P1 → P2; P3 | P1, P3 READY |
+| Follow-ups | O8A-F1, O8A-F2 | READY (low) |
+| Real-world gates | G2-ro (DG-G2RO), O8B2-S (DG-B2), G2 (DG-G2) | owner |
+
+**Critical path:** O8D-2a → O8D-3 → O8D-4 → O8D-5 → (O8E, O8F, O8D-8 → O8D-9, O8G) → O8H-1 → [DG-G2RO] G2-ro → [DG-B2] O8b2 setup → [DG-G2] G2. O8D-2b/O8D-10 must close before G2-ro, but nothing before it waits on them.
+
+**Order while gates are closed:**
+1. O8D-2a, 3, 4, 5, 6, 7, 8, 9
+2. O8E
+3. O8F
+4. O8G
+5. O8H-1
+6. O8C-2b
+7. O8B2-1…4
+8. P1, P3, P2
+9. O8A-F1/F2
+
+Everything runs against local bare repos, the fake GitHub API and scripted drivers.
 
 ## 6. Decision gates (owner)
 

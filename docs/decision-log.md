@@ -32,6 +32,9 @@ Each entry is reversible and inside the frozen contracts. A-numbers are stable.
 | A-9 | **O8a follow-ups** (MINOR-1 precise node scope at `task_create`; MINOR-7 pre-O8a database test) are low-priority backlog items. They are not safety issues. | Owner instruction (O8a review) | — |
 | A-10 | **Placement-time revocation policy (O8d-6):** when the job grant or the installation stops covering a repo, queued attempts wait, and running attempts are cancelled; their later claims are refused by the fencing. The owner sees the reason. | MINOR-2; fail closed | The owner prefers letting running attempts finish locally |
 
+| A-11 | **O8D-2 split:** the GitHub client and App auth take the key from a `KeyProvider` (O8D-2a), so all O8d logic is built and tested on the fake without a schema change. Key storage (O8D-2b) is an owner decision. The recommendation is a 0600 key file on the Hub host instead of a DB column; that would replace A-6. | Owner rule: no DB migration without approval; hold only the blocked task | The owner approves option (A), the DB column |
+| A-12 | **MVP scope:** product items 1, 2, 3 and 5. O9 Stats and P4 Web Push come after the MVP (both are already gated). | Owner asked for a plan to a usable MVP | The owner wants Stats or push in the MVP |
+
 ## 3. Owner decision gates
 
 The work pauses at these points. Each entry lists the decision needed, its impact and the recommendation.
@@ -44,6 +47,7 @@ The work pauses at these points. Each entry lists the decision needed, its impac
 | **DG-AI** | Any real AI CLI run (Claude Code on the subscription) | Consumes quota | Per run, with a stated budget | Closed |
 | **DG-O9** | Approve the O9 Stats proposal (metrics, levels, no transcripts) | Adds a feature track | Approve V1/V2 metrics now, V3 after O8d | Open, not blocking |
 | **DG-P4** | Enable Web Push to external push services (Apple/Google) | Outward-facing traffic; a VAPID key on the Hub | Implement against a fake endpoint first; enable later | Not yet reachable |
+| **DG-KEY** | Where the GitHub App private key lives on the Hub: (A) an encrypted DB column (migration) or (B) a 0600 PEM file named in Hub config (recommended) | Security boundary plus a DB migration | (B) | Open: blocks O8D-2b → O8D-10 only |
 | **DG-REL** | Push branches, merge to `main`, deploy | Irreversible or outward-facing | Owner-driven | Closed |
 
 ## 4. Resolved questions log

@@ -7,7 +7,7 @@ Each task is sized for one implement → test → review pass and lands as one c
 **States:**
 - `READY`: dependencies are done.
 - `BLOCKED(x)`: waits for x.
-- `GATE(x)`: needs an owner decision.
+- `NEEDS_OWNER_DECISION(x)` (formerly `GATE`): needs an owner decision; only this task and its direct dependents wait.
 - `IN_PROGRESS`
 - `DONE (sha)`
 
@@ -55,36 +55,40 @@ No task may:
 | O8B-7 | Session wiring: Git sessions end to end on a node | DONE (`bb26691`) |
 | O8B-8 | Docker node with Git (read-only) | DONE (`7c025e9`) |
 | O8D-1 | Fake GitHub API (test support) | DONE (`ea082d9`) |
-| O8D-2 | App auth (JWT → installation token) and key storage | GATE (DB migration: owner OK needed) |
-| O8D-3 | Installation repo refresh | BLOCKED(O8D-2) |
+| O8D-2 | App auth and key storage | SPLIT → O8D-2a / O8D-2b |
+| O8D-2a | GitHub client and App auth (key from an injected provider) | READY |
+| O8D-2b | App key storage on the Hub | NEEDS_OWNER_DECISION(DB migration vs key file) |
+| O8D-10 | Hub wiring: enable the integration when a key is configured | BLOCKED(O8D-2b, O8D-4) |
+| O8D-3 | Installation repo refresh | BLOCKED(O8D-2a) |
 | O8D-4 | `base_sha` resolution | BLOCKED(O8D-3) |
-| O8D-5 | Push verifier (D25) | BLOCKED(O8D-4, O8C-1) |
+| O8D-5 | Push verifier (D25) | BLOCKED(O8D-4) |
 | O8D-6 | Placement-time scope re-check and revocation | BLOCKED(O8D-3) |
-| O8D-7 | Ruleset verification (D23) | BLOCKED(O8D-2) |
+| O8D-7 | Ruleset verification (D23) | BLOCKED(O8D-2a) |
 | O8D-8 | PR and CI polling | BLOCKED(O8D-5) |
 | O8D-9 | Merge verification | BLOCKED(O8D-8) |
 | O8C-1 | Refspec guard and push | DONE (`0aabf30`) |
 | O8C-2 | Fleet credential helper and canary | DONE (`b04dbb5`) |
 | O8C-2b | Docker read-only deploy key for fetch (D21, `GIT_SSH_COMMAND`) | READY |
-| O8C-3 | Identity guard before push | DONE |
+| O8C-3 | Identity guard before push | DONE (`39e59a3`) |
 | O8E-1 | Dependencies by `remote_head_sha` | BLOCKED(O8D-5) |
 | O8E-2 | Orchestrator brief and tools for Git | BLOCKED(O8E-1) |
 | O8F-1 | SHA-bound review approvals | BLOCKED(O8D-5) |
 | O8F-2 | Inbox compare / open-PR links | BLOCKED(O8F-1) |
 | O8G-1 | PWA Git state on the job page | BLOCKED(O8D-5) |
 | O8G-2 | Diff and CI from GitHub in the PWA | BLOCKED(O8G-1, O8D-8) |
+| O8H-1 | MVP Git flow end to end (fake GitHub) and live-demo step | BLOCKED(O8E-2, O8F-2, O8D-9) |
 | O8B2-1 | AI launcher (run AI CLI as another user) | READY |
 | O8B2-2 | UID self-check, fail closed | BLOCKED(O8B2-1) |
 | O8B2-3 | Worktree permissions for two users | BLOCKED(O8B2-1) |
 | O8B2-4 | Setup and rotation runbook | BLOCKED(O8B2-3) |
-| G2-RO | Real GitHub, read-only | GATE(DG-G2RO) |
-| O8B2-S | Real macOS users on the Mac | GATE(DG-B2) |
-| G2 | Real GitHub, write-enabled | GATE(DG-G2) |
-| O9-1…4 | Stats | GATE(DG-O9) |
+| G2-RO | Real GitHub, read-only | NEEDS_OWNER_DECISION(DG-G2RO) |
+| O8B2-S | Real macOS users on the Mac | NEEDS_OWNER_DECISION(DG-B2) |
+| G2 | Real GitHub, write-enabled | NEEDS_OWNER_DECISION(DG-G2) |
+| O9-1…4 | Stats | NEEDS_OWNER_DECISION(DG-O9) |
 | P1 | Hub doctor | READY |
 | P2 | Service units and runbook | BLOCKED(P1) |
 | P3 | Backup, restore and retention | READY |
-| P4 | Web Push notifications | GATE(DG-P4) |
+| P4 | Web Push notifications | NEEDS_OWNER_DECISION(DG-P4) |
 
 ---
 
@@ -542,7 +546,7 @@ All against the fake API.
   - Test App keys are 2048-bit RSA, the size GitHub issues; test only.
   - *Evidence:* `test/fake-github.test.ts` 5/5; default suite 199/199 ×2; ext 23 + 1 skip.
 
-### O8D-2 App auth and key storage — GATE (DB migration)
+### O8D-2 App auth and key storage — SPLIT into O8D-2a / O8D-2b (2026-12-22)
 - **Goal:**
   - RS256 JWT with `node:crypto`, exchanged for an installation token held in memory only;
   - `github_integration.private_key_enc` (additive `ALTER TABLE ADD COLUMN`), encrypted with `secrets.ts`;
@@ -560,7 +564,38 @@ All against the fake API.
 - **Security/compat:** schema change is additive (migration rule: noted in the commit); D12.
 - **Gate:** it adds a column to the Hub database (`ALTER TABLE github_integration ADD COLUMN private_key_enc`). Owner rule: ask before database migrations, so this waits for an explicit OK.
 
-### O8D-3 Installation repo refresh — BLOCKED(O8D-2)
+### O8D-2a GitHub client and App auth — READY
+- **Goal:** `src/hub/github/client.ts`:
+  - an RS256 App JWT (`node:crypto`), exchanged for installation tokens held in memory only and refreshed before expiry;
+  - read-only permissions requested explicitly;
+  - GET-only REST helpers with a `User-Agent`, an API version header, a timeout and a bounded body;
+  - typed errors: `not_found`, `rate_limited(retryAfter)`, `auth`, `server`, `malformed`, `timeout`;
+  - one request queue per installation.
+  
+  The key comes from a `KeyProvider` (a function returning the PEM). The storage behind it is O8D-2b.
+- **Files:** `src/hub/github/client.ts` (new), `test/github-client.test.ts` (new).
+- **Deps:** O8D-1.
+- **AC:**
+  - the fake verifies the JWT;
+  - the token is reused until 5 minutes before expiry, then refreshed;
+  - no `write` permission is ever requested;
+  - a key, token or JWT never appears in errors, logs or return values (except the request header);
+  - base URL configurable (default `https://api.github.com`), with no default call made in tests.
+- **Tests:** JWT accepted by the fake; refresh on a fake clock; each error class from injected faults; a canary key is absent from errors; the queue serializes per installation.
+- **Security/compat:** no schema change and no network outside tests; nothing is wired into `hub main` yet (O8D-10).
+
+### O8D-2b App key storage on the Hub — NEEDS_OWNER_DECISION
+- **Options:**
+  - (A) an encrypted column `github_integration.private_key_enc`: additive DB migration, master key, set only by a Hub-host CLI (A-6 as written);
+  - (B) a 0600 PEM file on the Hub host named in Hub config (`FLEET_GITHUB_APP_KEY_FILE`), checked like the node credential: no migration, and the key never enters the DB.
+- **Recommendation:** (B). It needs no migration, rotation is a file swap, and the rule matches the node credential (O8C-2). (A) is only needed if the Hub must run without host files.
+- **Blocks:** O8D-10 only. All O8D logic is built against `KeyProvider` (O8D-2a).
+
+### O8D-10 Hub wiring — BLOCKED(O8D-2b, O8D-4)
+- **Goal:** `hub main` builds the GitHub integration when a key is configured. That means the refresh, resolver, verifier and pollers on their schedules; without a key, everything stays off (as today).
+- **AC:** no key → no GitHub calls (asserted); key configured → the schedulers start; `doctor` (P1) reports the integration state.
+
+### O8D-3 Installation repo refresh — BLOCKED(O8D-2a)
 - **Goal:** refresh `github_integration.repos` from `/installation/repositories` (canonical ids) on a schedule and on demand.
 - **AC:** removed repos disappear from the scope; an error keeps the last good list and records the error.
 - **Tests:** add/remove a repo in the fake; error injection.
@@ -575,7 +610,7 @@ All against the fake API.
   - transient errors → wait, then retry with backoff.
 - **Tests:** resolve a branch and a SHA; not found; 5xx; rate limit honoured.
 
-### O8D-5 Push verifier (D25) — BLOCKED(O8D-4, O8C-1)
+### O8D-5 Push verifier (D25) — BLOCKED(O8D-4)
 - **Goal:** after `publish_claimed`, check at 5/15/45 s and then every 2 min. On evidence (ref exists, SHA equals head, base is an ancestor via compare `ahead|identical`, fleet author recorded for audit only) → `remote_published` with `remote_head_sha`, `diff_base_sha` and `verified_at`. After 10 min → `publish_unverified`, still checking every 15 min.
 - **Files:** `src/hub/github/verifier.ts` (new), `src/hub/hub.ts`.
 - **AC:**
@@ -595,7 +630,7 @@ All against the fake API.
 - **AC:** a queued attempt waits with the reason; a running one is cancelled and its claims refused; audited.
 - **Tests:** revoke the installation mid-run.
 
-### O8D-7 Ruleset verification (D23) — BLOCKED(O8D-2)
+### O8D-7 Ruleset verification (D23) — BLOCKED(O8D-2a)
 - **Goal:** `ruleset_verified` / `ruleset_unverified` with the exact failing condition (16.5.1). Re-checked at verification points and every 15 min during write-enabled jobs.
 - **AC:** all cases in 16.14 fail closed.
 - **Tests:** each 16.14 case.
@@ -653,6 +688,24 @@ All against the fake API.
 
 ---
 
+## O8h — MVP acceptance
+
+### O8H-1 MVP Git flow end to end — BLOCKED(O8E-2, O8F-2, O8D-9)
+- **Goal:** one test drives the whole MVP Git path against the test Git server and the fake GitHub:
+  1. a job with a repo grant;
+  2. the orchestrator (scripted fake CLI) creates two dependent Git tasks;
+  3. `base_sha` is resolved;
+  4. the node commits and publishes;
+  5. the verifier gives `remote_published`;
+  6. the dependent task starts from the verified head;
+  7. the owner reviews through the Inbox;
+  8. the fake marks the PR merged;
+  9. the Hub records `merged`.
+  
+  The PWA job page shows the states (`demo:live` gains a Git step on the fake).
+- **AC:** every transition is evidence-based (a node claim alone never reaches `remote_published`); no real GitHub, credentials or AI.
+- **Tests:** the e2e itself; `demo:live --check` with the new step.
+
 ## O8b2 — OS-user isolation (D19)
 
 ### O8B2-1 AI launcher — READY
@@ -679,13 +732,13 @@ All against the fake API.
 
 ## Gated
 
-- **G2-RO** — GATE(DG-G2RO).
-- **O8B2-S** — GATE(DG-B2).
-- **G2** — GATE(DG-G2).
+- **G2-RO** — NEEDS_OWNER_DECISION(DG-G2RO).
+- **O8B2-S** — NEEDS_OWNER_DECISION(DG-B2).
+- **G2** — NEEDS_OWNER_DECISION(DG-G2).
 
 Scope and acceptance for these: plan-o8 16.13.
 
-### O9-1…O9-4 Stats — GATE(DG-O9)
+### O9-1…O9-4 Stats — NEEDS_OWNER_DECISION(DG-O9)
 The plan is in plan-o9-stats.md:
 - O9-1: V1 Hub metrics query layer.
 - O9-2: V2 usage aggregation.
@@ -714,6 +767,6 @@ The plan is in plan-o9-stats.md:
   - event retention for terminal sessions older than N days. Never for open jobs; never audit rows.
 - **Tests:** backup while writing; integrity; retention keeps open jobs.
 
-### P4 Web Push — GATE(DG-P4)
+### P4 Web Push — NEEDS_OWNER_DECISION(DG-P4)
 - **Goal:** VAPID (ES256) and aes128gcm payload encryption with `node:crypto`; subscriptions per user; notify on approval requested and on a job finished.
 - **Note:** implemented and tested against a fake push endpoint once DG-P4 is approved.
