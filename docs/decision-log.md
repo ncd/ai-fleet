@@ -63,4 +63,5 @@ The work pauses at these points. Each entry lists the decision needed, its impac
 | 2026-12-21 | O8a Q1–Q5 | plan-o8a.md §6 |
 | 2026-12-22 | O8a review (`b85bcba`) | APPROVE_WITH_CHANGES; fixed in `ba81375` (plan-o8a.md §0a) |
 | 2026-12-22 | Workflow | Autonomous milestone execution with decision gates (development-plan.md §7) |
+| 2026-12-22 | Autonomous MVP run | All READY tasks done up to `eab1056` (O8d without key storage, O8c, O8e–O8h-1, O8b2 code, P1–P3, O8a follow-ups). Open owner decision: DG-KEY. |
 | 2026-12-22 | O8b close-out | (1) A-8 approved: `git` in the node-agent image, Docker nodes stay read-only, no push/write path. (2) Docker e2e and full regression after the rebuild, including a check that a Docker node has no way to push (done in O8B-8). (3) Commit messages keep the task id; no title in `SessionSpec`. (4) `baseRef` in `SessionGit` deferred; fetch by SHA is enough for GitHub now. (5) The stale `fleet-g1-docker` container is removed; no G1 or dry-run restart. Then continue with O8D-1 without asking. |

@@ -47,14 +47,15 @@ Invariants that every milestone keeps:
 | Git workspaces | O8.0 | Done and accepted |
 | | O8a | **Done** (`b85bcba` + review fixes `ba81375`); owner review of the fixes pending, non-blocking |
 | | O8b | **Done** on `feat/o8b-git-engine` (O8B-1…O8B-8, incl. O8B-4A); owner closed the O8b decisions 2026-12-22 |
-| | O8d | In progress on `feat/o8d-github-read`: O8D-1 done; O8D-2 split (2a READY; 2b key storage NEEDS_OWNER_DECISION, blocks only the O8D-10 wiring) |
-| | O8c | **Done** on `feat/o8d-github-read` (O8C-1…3; O8C-2b Docker deploy key open) |
-| | O8e → O8g, O8b2 | Planned (backlog) |
+| | O8d | **Done** except key storage: O8D-1…9, O8D-2a, O8D-10a on `feat/o8d-github-read`. O8D-2b (key storage) is **NEEDS_OWNER_DECISION (DG-KEY)**; it blocks O8D-10b (`hub main` wiring) and O8H-2 (live-demo Git step) |
+| | O8c | **Done** (O8C-1…3, O8C-2b) |
+| | O8e, O8f, O8g, O8h-1 | **Done**: Git dependencies, orchestrator brief, SHA-bound reviews and links, PWA Git state, diff and CI, MVP Git flow e2e |
+| | O8b2 (code) | **Done** (O8B2-1…5 incl. runbook); real users are DG-B2 |
 | | G2-ro, G2 | Owner gates |
 | Stats | O9 | Proposal, owner gate DG-O9 |
-| Productization | P1–P5 | Planned (backlog) |
+| Productization | P1–P3 | **Done** (doctor, service templates and runbook, backup/restore/retention); P4 is DG-P4 |
 
-Evidence baseline at the end of O8b (O8B-8): typecheck clean; default suite 194/194 (×2); `test:ext` 23 pass + 1 skip; Docker e2e 10/10 (×2, incl. the read-only Git node); `demo:live --check` 7/7.
+Evidence baseline at `eab1056` (all READY work done): typecheck clean; default suite 266/266; `test:ext` 23 pass + 1 skip; Docker e2e 10/10; `demo:live --check` 7/7; no leaked daemons or temp dirs.
 
 ## 4. Milestones and dependencies
 
@@ -92,16 +93,16 @@ P1 ─ P2 ─ P3 (independent) ;  P4 push notifications [DG-P4]
 
 | Group | Tasks | State |
 |---|---|---|
-| GitHub read integration | O8D-2a → O8D-3 → O8D-4 → O8D-5 → O8D-8 → O8D-9; O8D-6 (after 3); O8D-7 (after 2a) | 2a READY, others chained |
-| Key storage and wiring | O8D-2b → O8D-10 | **NEEDS_OWNER_DECISION** (key file vs DB column) |
-| Git dependencies, orchestrator | O8E-1 → O8E-2 | after O8D-5 |
-| Review and merge | O8F-1 → O8F-2 | after O8D-5 |
-| PWA Git state | O8G-1 → O8G-2 | after O8D-5 / O8D-8 |
-| MVP acceptance | O8H-1 (e2e + live-demo step on the fake) | after O8E-2, O8F-2, O8D-9 |
-| Isolation (code) | O8B2-1 → O8B2-2, O8B2-3 → O8B2-4 | 1 READY |
-| Docker deploy key | O8C-2b | READY |
-| Operations | P1 → P2; P3 | P1, P3 READY |
-| Follow-ups | O8A-F1, O8A-F2 | READY (low) |
+| GitHub read integration | O8D-2a → O8D-3 → O8D-4 → O8D-5 → O8D-8 → O8D-9; O8D-6; O8D-7; O8D-10a | **Done** |
+| Key storage and wiring | O8D-2b → O8D-10b → O8H-2 | **NEEDS_OWNER_DECISION (DG-KEY)**: key file vs DB column |
+| Git dependencies, orchestrator | O8E-1 → O8E-2 | **Done** |
+| Review and merge | O8F-1 → O8F-2 | **Done** |
+| PWA Git state | O8G-1 → O8G-2 | **Done** |
+| MVP acceptance | O8H-1 e2e **Done**; O8H-2 live-demo step after DG-KEY | |
+| Isolation (code) | O8B2-1…5 | **Done** |
+| Docker deploy key | O8C-2b | **Done** |
+| Operations | P1, P2, P3 | **Done** |
+| Follow-ups | O8A-F1, O8A-F2 | **Done** |
 | Real-world gates | G2-ro (DG-G2RO), O8B2-S (DG-B2), G2 (DG-G2) | owner |
 
 **Critical path:** O8D-2a → O8D-3 → O8D-4 → O8D-5 → (O8E, O8F, O8D-8 → O8D-9, O8G) → O8H-1 → [DG-G2RO] G2-ro → [DG-B2] O8b2 setup → [DG-G2] G2. O8D-2b/O8D-10 must close before G2-ro, but nothing before it waits on them.
