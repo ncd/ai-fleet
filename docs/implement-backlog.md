@@ -59,9 +59,9 @@ No task may:
 | O8D-2a | GitHub client and App auth (key from an injected provider) | DONE (`b0cff4e`) |
 | O8D-2b | App key storage on the Hub | NEEDS_OWNER_DECISION(DB migration vs key file) |
 | O8D-10 | Hub wiring: enable the integration when a key is configured | BLOCKED(O8D-2b, O8D-4) |
-| O8D-3 | Installation repo refresh | DONE |
-| O8D-4 | `base_sha` resolution | READY |
-| O8D-5 | Push verifier (D25) | BLOCKED(O8D-4) |
+| O8D-3 | Installation repo refresh | DONE (`87c8f26`) |
+| O8D-4 | `base_sha` resolution | DONE |
+| O8D-5 | Push verifier (D25) | READY |
 | O8D-6 | Placement-time scope re-check and revocation | READY |
 | O8D-7 | Ruleset verification (D23) | READY |
 | O8D-8 | PR and CI polling | BLOCKED(O8D-5) |
@@ -626,7 +626,7 @@ All against the fake API.
     - 502, malformed and rate-limited responses keep the list;
     - `test/github-repos.test.ts` 3/3.
 
-### O8D-4 `base_sha` resolution — READY
+### O8D-4 `base_sha` resolution — DONE
 - **Goal:** for each pending Git workspace without `base_sha`, resolve `base_ref` on GitHub, store the SHA, and let the O8a gate dispatch.
 - **AC:**
   - a full-SHA `baseRef` must exist (`commits/:sha`);
@@ -635,8 +635,22 @@ All against the fake API.
   - not found → the task fails with `base_ref_not_found`;
   - transient errors → wait, then retry with backoff.
 - **Tests:** resolve a branch and a SHA; not found; 5xx; rate limit honoured.
+- **Result:**
+  - `src/hub/github/resolve.ts` `BaseResolver.run(tenant, client)`: for queued tasks with a `pending` workspace and no `base_sha`:
+    - a full SHA must come back as exactly that commit (`commits/:sha`);
+    - a branch → `git/ref/heads/:b` must be a commit;
+    - the write is compare-and-set (`base_sha IS NULL AND state = 'pending'`), audits `git.base_resolved`, then `hub.schedule()`.
+  - 404/422 → `Hub.failGitTaskBase(task, 'base_ref_not_found')`. This new narrow method fails only a queued task with no session and no base; dependents follow (I3), and the workspace stays `pending`, so a retry resolves again.
+  - Transient errors back off per workspace (30 s doubling, at most 10 min). A rate limit holds the whole installation until `Retry-After`.
+  - *Evidence:*
+    - branch and SHA resolve, then really run on a node (the README of the pinned SHA, not the tip);
+    - a missing branch or SHA fails the task, and its dependent is cancelled;
+    - 502 backoff without new requests;
+    - the rate limit is honoured across runs;
+    - `test/github-resolve.test.ts` 3/3; default suite 220/220.
+  - *Follow-up (O8D-10):* the wait reason `GIT_BASE_WAIT` still says "not configured". With the integration on, it should say "resolving" or "retrying (code)".
 
-### O8D-5 Push verifier (D25) — BLOCKED(O8D-4)
+### O8D-5 Push verifier (D25) — READY
 - **Goal:** after `publish_claimed`, check at 5/15/45 s and then every 2 min. On evidence (ref exists, SHA equals head, base is an ancestor via compare `ahead|identical`, fleet author recorded for audit only) → `remote_published` with `remote_head_sha`, `diff_base_sha` and `verified_at`. After 10 min → `publish_unverified`, still checking every 15 min.
 - **Files:** `src/hub/github/verifier.ts` (new), `src/hub/hub.ts`.
 - **AC:**

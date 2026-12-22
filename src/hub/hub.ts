@@ -1581,6 +1581,23 @@ export class Hub {
     this.startAttempt(this.task(t.id)!);
   }
 
+  /**
+   * O8d-4: GitHub says a queued Git task's base ref does not exist. The task fails with that code
+   * (its dependents follow, I3); its workspace stays `pending`, so a retry resolves the base again.
+   * Only a queued task with no session and no resolved base is touched. Returns whether it failed.
+   */
+  failGitTaskBase(taskId: string, code: string): boolean {
+    return this.store.tx(() => {
+      const t = this.task(taskId);
+      const ws = this.gitWorkspace(taskId);
+      if (!t || !ws || t.status !== 'queued' || t.current_session_id !== null || ws.base_sha !== null) return false;
+      this.updateTask(t.id, { status: 'failed', error: code, finished_at: Date.now(), wait_reason: null });
+      this.audit(t.tenant_id, 'hub:github', 'git.base_unresolvable', t.id, { code, repo: ws.repo });
+      this.onTaskFinished(t.id);
+      return true;
+    });
+  }
+
   /** I3: re-evaluate direct dependents when a task finishes (cascades through cancelTaskRow). */
   private onTaskFinished(taskId: string): void {
     const t = this.task(taskId)!;
