@@ -26,7 +26,7 @@ import { ScriptedDriver } from './drivers/scripted.ts';
 import { ScriptRunnerDriver } from './drivers/script-runner.ts';
 import { probeClaudeLogin } from './login-probe.ts';
 import { spawn } from 'node:child_process';
-import type { LocalPolicy } from './policy.ts';
+import { applyLauncher, checkAiLauncher, type LocalPolicy } from './policy.ts';
 
 interface AgentConfig {
   hubUrl: string;
@@ -53,7 +53,11 @@ if (!configPath) {
   process.exit(2);
 }
 const cfg = JSON.parse(readFileSync(configPath, 'utf8')) as AgentConfig;
-const claudeCli = cfg.drivers?.['claude-code'] ?? {};
+// O8b2-1: AI CLIs (sessions and login probes) run through the policy's launcher, if any.
+const claudeCli = (() => {
+  const raw = cfg.drivers?.['claude-code'] ?? {};
+  return { ...raw, ...applyLauncher({ bin: raw.bin ?? 'claude', binArgs: raw.binArgs }, checkAiLauncher(cfg.policy.aiLauncher)) };
+})();
 const profileEnv = (a: LocalAccount) => Object.fromEntries(Object.entries(a.env ?? {}).map(([k, v]) => [k, expandPath(v)]));
 function expandPath(p: string): string { return p.startsWith('~/') ? path.join(homedir(), p.slice(2)) : p; }
 
@@ -61,7 +65,7 @@ if (sub === 'auth-status') {
   // Local status query only (no model call, no quota). Prints non-secret fields; never email or tokens.
   for (const [ref, acc] of Object.entries(cfg.localAccounts ?? {})) {
     if (acc.provider !== 'anthropic') continue;
-    const st = await probeClaudeLogin({ bin: claudeCli.bin ?? 'claude', binArgs: claudeCli.binArgs, env: profileEnv(acc) });
+    const st = await probeClaudeLogin({ bin: claudeCli.bin, binArgs: claudeCli.binArgs, env: profileEnv(acc) });
     console.log(`${ref}: ${JSON.stringify(st)}`);
   }
   process.exit(0);
@@ -107,10 +111,10 @@ const agent = new NodeAgent({
   stateDir: expand(cfg.stateDir ?? `~/.local/state/ai-fleet/${cfg.name}`),
   // Mode A: verify each CLI subscription login on this node (no quota) and report it in hello.
   loginProbe: (_ref, acc) => acc.provider === 'anthropic'
-    ? probeClaudeLogin({ bin: claudeCli.bin ?? 'claude', binArgs: claudeCli.binArgs, env: profileEnv(acc) })
+    ? probeClaudeLogin({ bin: claudeCli.bin, binArgs: claudeCli.binArgs, env: profileEnv(acc) })
     : Promise.resolve({ loggedIn: true, authMethod: 'none', plan: null, eligible: true, checkedAt: Date.now() }),
   drivers: {
-    'claude-code': new ClaudeCodeDriver(cfg.drivers?.['claude-code'] ?? {}),
+    'claude-code': new ClaudeCodeDriver(claudeCli),
     scripted: new ScriptedDriver(),
     'script-runner': new ScriptRunnerDriver({ allowedCommands: cfg.policy.commands ?? [] }),
   },

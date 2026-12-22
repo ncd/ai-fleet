@@ -71,7 +71,7 @@ No task may:
 | O8D-9 | Merge verification | DONE (`f741e9c`) |
 | O8C-1 | Refspec guard and push | DONE (`0aabf30`) |
 | O8C-2 | Fleet credential helper and canary | DONE (`b04dbb5`) |
-| O8C-2b | Docker read-only deploy key for fetch (D21, `GIT_SSH_COMMAND`) | DONE |
+| O8C-2b | Docker read-only deploy key for fetch (D21, `GIT_SSH_COMMAND`) | DONE (`a9ad6c3`) |
 | O8C-3 | Identity guard before push | DONE (`39e59a3`) |
 | O8E-1 | Dependencies by `remote_head_sha` | DONE (`21b3d91`) |
 | O8E-2 | Orchestrator brief and tools for Git | DONE (`865ffa3`) |
@@ -81,9 +81,9 @@ No task may:
 | O8G-2 | Diff and CI from GitHub in the PWA | DONE (`7ee564b`) |
 | O8H-1 | MVP Git flow end to end (fake GitHub) | DONE (`97f55fe`) |
 | O8H-2 | Live demo: Git step on the fake GitHub (headless Chrome) | BLOCKED(O8D-10) |
-| O8B2-1 | AI launcher (run AI CLI as another user) | READY |
-| O8B2-2 | UID self-check, fail closed | BLOCKED(O8B2-1) |
-| O8B2-3 | Worktree permissions for two users | BLOCKED(O8B2-1) |
+| O8B2-1 | AI launcher (run AI CLI as another user) | DONE |
+| O8B2-2 | UID self-check, fail closed | READY |
+| O8B2-3 | Worktree permissions for two users | READY |
 | O8B2-4 | Setup and rotation runbook | BLOCKED(O8B2-3) |
 | G2-RO | Real GitHub, read-only | NEEDS_OWNER_DECISION(DG-G2RO) |
 | O8B2-S | Real macOS users on the Mac | NEEDS_OWNER_DECISION(DG-B2) |
@@ -942,15 +942,24 @@ All against the fake API.
 
 ## O8b2 — OS-user isolation (D19)
 
-### O8B2-1 AI launcher — READY
+### O8B2-1 AI launcher — DONE
 - **Goal:** local policy `aiLauncher: { user, command }`. The agent starts AI CLIs as `sudo -n -u <user> <command> <args>` (fixed command, no shell). The default is unchanged (same user).
 - **Tests:** a fake launcher records argv and env; the env is still scrubbed.
+- **Result:**
+  - `policy.aiLauncher = { command: [absolute program, …args] }`, validated by `checkAiLauncher`: a non-empty argv of plain strings, the first element absolute. An invalid launcher refuses to start the agent.
+  - `applyLauncher()` wraps the Claude CLI as `launcher… <bin> <binArgs…>` for both sessions and login probes (`main.ts`). No shell. The driver's env scrubbing is unchanged.
+  - The default (no launcher) is unchanged.
+  - *Evidence:* `test/ai-launcher.test.ts`:
+    - validation and composition;
+    - a real orchestrator session through a fake launcher: the launcher got exactly `node fake-cli pipeline …`, a canary from the agent's env did not pass, and the job completed;
+    - an invalid launcher refuses to start.
+    - Default suite 251/251 ×2; ext 23 + 1 skip.
 
-### O8B2-2 UID self-check — BLOCKED(O8B2-1)
+### O8B2-2 UID self-check — READY
 - **Goal:** before loading any write credential, run the launcher's UID probe; if it equals the agent's UID → refuse to load the PAT (TG17), with a clear startup error.
 - **Tests:** a fake launcher with the same / a different UID.
 
-### O8B2-3 Worktree permissions — BLOCKED(O8B2-1)
+### O8B2-3 Worktree permissions — READY
 - **Goal:** worktree group `fleet-work`, 2770; cache and `.git` internals 0700.
 - **Tests:** modes checked (the current user's group in tests).
 

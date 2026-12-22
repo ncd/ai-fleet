@@ -22,6 +22,12 @@ export interface LocalPolicy {
    * O8a: repos this node may work on, and how (local decision; the Hub cannot change it).
    * `remote` (O8b, A-3) overrides the fetch URL for tests or SSH deploy keys; it stays local.
    */
+  /**
+   * O8b2-1 (D19): run AI CLIs through a fixed launcher, e.g. `["/usr/bin/sudo", "-n", "-u", "fleet-ai",
+   * "/usr/local/libexec/fleet-ai-launch"]`, so the AI runs as another OS user than the agent (which
+   * holds the Git credential). No shell; the CLI and its arguments follow the launcher's argv.
+   */
+  aiLauncher?: { command: string[] };
   git?: {
     repos: { repo: string; access: RepoAccess; remote?: string }[];
     /** O8c-2: a 0600 file with the node's Git token (D20), used only by the agent's fetch/push over https. */
@@ -89,4 +95,20 @@ export function isInsideRoots(workspace: string, roots: string[]): boolean {
     const root = path.resolve(r);
     return ws === root || ws.startsWith(root + path.sep);
   });
+}
+
+/** O8b2-1: validates the launcher (absolute program, plain arguments, no shell metacharacters needed). */
+export function checkAiLauncher(l: LocalPolicy['aiLauncher']): string[] | null {
+  if (l === undefined) return null;
+  const cmd = l?.command;
+  if (!Array.isArray(cmd) || !cmd.length || cmd.length > 16) throw new Error('aiLauncher.command must be a non-empty argv list');
+  if (!cmd.every((a) => typeof a === 'string' && a.length > 0 && a.length <= 512 && !/[\0\n\r]/.test(a))) throw new Error('aiLauncher.command has an invalid argument');
+  if (!path.isAbsolute(cmd[0]!)) throw new Error('aiLauncher.command[0] must be an absolute path');
+  return [...cmd];
+}
+
+/** The CLI invocation through the launcher: launcher argv, then the CLI program and its fixed arguments. */
+export function applyLauncher(cli: { bin: string; binArgs?: string[] }, launcher: string[] | null): { bin: string; binArgs: string[] } {
+  if (!launcher) return { bin: cli.bin, binArgs: [...(cli.binArgs ?? [])] };
+  return { bin: launcher[0]!, binArgs: [...launcher.slice(1), cli.bin, ...(cli.binArgs ?? [])] };
 }

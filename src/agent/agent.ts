@@ -5,7 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { GitEngine, GitEngineError } from './git/index.ts';
-import { checkAssignment, gitRepos, type LocalPolicy } from './policy.ts';
+import { checkAiLauncher, checkAssignment, gitRepos, type LocalPolicy } from './policy.ts';
 import { AgentStore } from './state.ts';
 import { defaultToolProbe, localResources, probeTools, type ToolProbe } from './capabilities.ts';
 import { stageInputs } from './inputs.ts';
@@ -132,6 +132,7 @@ export class NodeAgent {
     };
     this.redactors = (opts.policy.redactPatterns ?? []).map((p) => new RegExp(p, 'g'));
     gitRepos(opts.policy); // O8a: refuse to start with an invalid Git allowlist (fail closed)
+    checkAiLauncher(opts.policy.aiLauncher); // O8b2-1: an invalid launcher also refuses to start
   }
 
   static async enroll(hubUrl: string, code: string, name: string): Promise<{ nodeId: string; token: string }> {
