@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { Fleet } from '../src/sim/fleet.ts';
 import { sleep } from '../src/shared/http.ts';
-import { IMAGE, FAKE_CLAUDE_IMAGE, buildImage, containerName, docker, dockerAsync, dockerAvailable, dockerRunArgs, removeNode } from '../scripts/docker-node.ts';
+import { fixtureGit, GitServer } from './support/git-server.ts';
+import path from 'node:path';
+import { IMAGE, FAKE_CLAUDE_IMAGE, GIT_READ_IMAGE, GIT_READ_DAEMON_PORT, buildImage, containerName, docker, dockerAsync, dockerAvailable, dockerRunArgs, removeNode } from '../scripts/docker-node.ts';
 
 // REAL-PROCESS, REAL-DOCKER test (opt-in): FLEET_DOCKER_E2E=1 npm run test:docker
 // Real Hub (in this process, bound to 127.0.0.1) + a real Native Agent in a Docker container
@@ -168,5 +170,96 @@ describe('Docker node, mode B (hub_api) — fake Claude CLI through the real gat
     assert.ok(events.some((e) => e.source.startsWith('node:') && e.type === 'state' && e.data.state === 'completed'));
     const tokens = f.hub.store.all<{ revoked: number }>(`SELECT revoked FROM tokens WHERE kind = 'gateway' AND subject_id = ?`, s.id);
     assert.ok(tokens.length >= 1 && tokens.every((t) => t.revoked === 1), 'gateway token revoked');
+  });
+});
+
+// O8b-8: a read-only Git node in Docker. Its repo is served by a git daemon on the host (loopback,
+// fixed port baked into the test image). The node fetches, works in a worktree and commits locally;
+// it has no credential and no publish path, so nothing ever reaches the remote.
+describe('Docker node with Git (O8b-8, read-only)', { skip: enabled ? false : 'set FLEET_DOCKER_E2E=1 (and have Docker running) to run' }, () => {
+  const name = `tg-${randomBytes(3).toString('hex')}`;
+  const APP = 'github.com/acme/app';
+  let f: Fleet;
+  let server: GitServer;
+  let seed: string;
+  let job: string;
+  let nodeId: string;
+  const sh = (cmd: string) => docker(['exec', containerName(name), 'sh', '-c', cmd]);
+  const task = async (id: string) => f.owner.call<any>('task_get', { taskId: id });
+  const gitTask = async (title: string, prompt: string, publish: 'none' | 'branch') => {
+    const t = await f.owner.call<any>('task_create', { jobId: job, title, kind: 'execution', spec: { prompt }, git: { repo: APP, baseRef: 'main', publish } });
+    f.hub.store.run('UPDATE git_workspaces SET base_sha = ? WHERE task_id = ?', seed, t.id); // O8d stand-in
+    f.hub.schedule();
+    return t;
+  };
+
+  before(async () => {
+    buildImage(); // the runtime image must contain git (A-8)
+    buildImage('git-read');
+    removeNode(name);
+    server = await GitServer.start({ daemonPort: GIT_READ_DAEMON_PORT });
+    seed = server.createRepo('acme/app', { files: { 'README.md': '# app\n' } });
+    f = await Fleet.create({ mode: 'node_subscription', nodes: [] });
+    await f.addLocalRunnerAccount();
+    f.hub.store.run(`INSERT INTO github_integration (tenant_id, app_id, installation_id, repos, created_at, updated_at) VALUES (?,?,?,?,?,?)`,
+      f.tenantId, 'app-test', 'inst-test', JSON.stringify([APP]), Date.now(), Date.now());
+    const { code } = await f.owner.call<{ code: string }>('fleet_enrollment_code_create');
+    docker(dockerRunArgs({ name, hubUrl: `http://host.docker.internal:${new URL(f.hubUrl).port}`, enrollCode: code, image: GIT_READ_IMAGE }));
+    const n = await f.waitFor(async () => (await f.owner.call<any[]>('fleet_nodes_list')).find((x) => x.name === name && x.online), 'git docker node online', 60_000);
+    nodeId = n.id;
+    job = (await f.owner.call('job_create', { title: 'docker git', allowedRepos: [APP] })).id;
+  });
+  after(async () => {
+    removeNode(name);
+    await f?.teardown();
+    await server?.stop();
+  });
+
+  it('the runtime image has git; the node has no credential of any kind', () => {
+    assert.match(docker(['run', '--rm', '--entrypoint', 'git', IMAGE, '--version']), /^git version 2\./);
+    assert.match(sh('git --version'), /^git version 2\./);
+    assert.equal(sh('ls -A /nonexistent 2>/dev/null | wc -l'), '0', 'no home directory (no ~/.ssh, ~/.gitconfig, ~/.git-credentials)');
+    assert.equal(sh('env | grep -ciE "token|secret|password|ssh_auth|askpass|gh_|github" || true'), '0');
+    assert.equal(sh('find / -xdev \\( -name ".git-credentials" -o -name "id_rsa*" -o -name "id_ed25519*" \\) 2>/dev/null | wc -l'), '0');
+  });
+
+  it('reports a read-only Git capability (no URLs)', async () => {
+    const caps = await f.waitFor(async () => (await f.owner.call<any[]>('fleet_capabilities', { nodeId }))[0]?.git, 'git caps', 30_000);
+    assert.match(caps.version ?? '', /^2\./);
+    assert.deepEqual(caps.repos, [{ repo: APP, access: 'read' }]);
+    assert.ok(!JSON.stringify(caps).includes('19418') && !JSON.stringify(caps).includes('host.docker.internal'));
+  });
+
+  it('fetches, works in a worktree and commits locally; pushing from inside the container fails', async () => {
+    const http = server.httpUrl('acme/app').replace('127.0.0.1', 'host.docker.internal');
+    const daemon = server.gitUrl('acme/app').replace('127.0.0.1', 'host.docker.internal');
+    // The turn itself tries to push (as a misbehaving AI could): no credential, no receive-pack.
+    const script = [
+      'import os, subprocess',
+      "env = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_ASKPASS='/bin/false', SSH_ASKPASS='/bin/false')",
+      `for url in [${JSON.stringify(daemon)}, ${JSON.stringify(http)}]:`,
+      "    r = subprocess.run(['git', 'push', url, 'HEAD:refs/heads/escape'], env=env, capture_output=True, text=True, timeout=30)",
+      "    print('push', 'ok' if r.returncode == 0 else 'refused')",
+      '',
+    ].join('\n');
+    const t = await gitTask('docker git', `write push.py\n<<<\n${script}>>>\nrun python3 push.py\n`, 'none');
+    const done = await f.waitFor(async () => { const x = await task(t.id); return ['completed', 'failed'].includes(x.status) ? x : null; }, 'git task', 90_000);
+    assert.equal(done.status, 'completed', done.error ?? '');
+    assert.equal(done.session.nodeId, nodeId);
+    assert.match(done.summary, /push refused\s+push refused/);
+    // Local commit on the node, recorded by the Hub; the remote is untouched.
+    const ws = f.hub.store.get<any>('SELECT state, head_sha, branch FROM git_workspaces WHERE task_id = ?', t.id)!;
+    assert.equal(ws.state, 'local_committed');
+    assert.equal(sh(`git --git-dir=/state/git/acme__app.git log -1 --format=%an ${ws.head_sha}`), `AI Fleet (${name})`);
+    assert.equal(server.head('acme/app', 'escape'), null);
+    assert.equal(server.head('acme/app', ws.branch), null);
+    assert.ok(server.pushes.length >= 1 && server.pushes.every((p) => !p.authorized), 'only refused push attempts reached the server');
+    assert.deepEqual(fixtureGit(path.join(server.root, 'acme/app.git'), ['for-each-ref', '--format=%(refname)']).split('\n'), ['refs/heads/main'], 'no new refs on the remote');
+  });
+
+  it('a task that wants to publish is refused at creation: no node may push this repo', async () => {
+    await assert.rejects(
+      f.owner.call('task_create', { jobId: job, title: 'publish', kind: 'execution', spec: { prompt: 'run python3 -c "print(1)"\n' }, git: { repo: APP, baseRef: 'main', publish: 'branch' } }),
+      /not in the node allowlist/);
   });
 });

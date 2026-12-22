@@ -8,3 +8,5 @@
 !docker/node-agent/agent-fake-claude.json
 !test/fixtures/fake-claude.mjs
 !test/fixtures/claude-stream/complete.jsonl
+# test-only image variant (target git-read)
+!docker/node-agent/agent-git-read.json

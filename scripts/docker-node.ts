@@ -73,8 +73,12 @@ export function dockerAvailable(): boolean {
 
 export const FAKE_CLAUDE_IMAGE = 'ai-fleet/node-agent:fake-claude';
 
-export function buildImage(target?: 'fake-claude'): void {
-  const tag = target ? FAKE_CLAUDE_IMAGE : IMAGE;
+/** Test-only: a read-only Git node (O8b-8) whose repo is served by the test's git daemon on port 19418. */
+export const GIT_READ_IMAGE = 'ai-fleet/node-agent:git-read';
+export const GIT_READ_DAEMON_PORT = 19418;
+
+export function buildImage(target?: 'fake-claude' | 'git-read'): void {
+  const tag = target === 'fake-claude' ? FAKE_CLAUDE_IMAGE : target === 'git-read' ? GIT_READ_IMAGE : IMAGE;
   execFileSync('docker', ['build', '-q', '-f', 'docker/node-agent/Dockerfile', ...(target ? ['--target', target] : []), '-t', tag, '.'], { cwd: repoRoot, stdio: 'inherit', timeout: 900_000 });
 }
 
@@ -90,7 +94,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const arg = (k: string) => { const i = rest.indexOf(`--${k}`); return i >= 0 ? rest[i + 1] : undefined; };
   const name = arg('name') ?? 'docker-1';
   switch (cmd) {
-    case 'build': buildImage(); if (rest.includes('--fake-claude')) buildImage('fake-claude'); break;
+    case 'build': buildImage(); if (rest.includes('--fake-claude')) buildImage('fake-claude'); if (rest.includes('--git-read')) buildImage('git-read'); break;
     case 'up': console.log(docker(dockerRunArgs({ name, hubUrl: arg('hub') ?? 'http://host.docker.internal:7700', enrollCode: arg('code') }))); break;
     case 'stop': case 'start': case 'kill': console.log(docker([cmd, containerName(name)])); break;
     case 'rm': removeNode(name); break;

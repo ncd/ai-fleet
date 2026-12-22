@@ -767,3 +767,13 @@ describe('O8B-6 commit after the turn', () => {
     await removeWorktree(home, cache, wt.path);
   });
 });
+
+describe('O8b has no publish path', () => {
+  it('no agent code runs `git push` (publishing arrives with O8c, behind its own checks)', () => {
+    const dir = path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'src', 'agent');
+    const files = execFileSync('find', [dir, '-name', '*.ts'], { encoding: 'utf8' }).split('\n').filter(Boolean);
+    assert.ok(files.length > 10);
+    const offenders = files.filter((f) => /['"`]push['"`]/.test(readFileSync(f, 'utf8')));
+    assert.deepEqual(offenders, []);
+  });
+});

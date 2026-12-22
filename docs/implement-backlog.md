@@ -52,8 +52,8 @@ No task may:
 | O8B-4A | Agent Git never trusts files the AI can write (`.git` file, cache config) | DONE (`73080a5`) |
 | O8B-5 | Secret scan and commit checks | DONE (`cacf73f`) |
 | O8B-6 | Commit after the turn (D24 identity) | DONE (`e8ec218`) |
-| O8B-7 | Session wiring: Git sessions end to end on a node | DONE |
-| O8B-8 | Docker node with Git (read-only) | READY |
+| O8B-7 | Session wiring: Git sessions end to end on a node | DONE (`bb26691`) |
+| O8B-8 | Docker node with Git (read-only) | DONE |
 | O8D-1 | Fake GitHub API (test support) | READY |
 | O8D-2 | App auth (JWT → installation token) and key storage | BLOCKED(O8D-1) |
 | O8D-3 | Installation repo refresh | BLOCKED(O8D-2) |
@@ -378,10 +378,10 @@ Common to all O8b tasks:
     - Default suite 193/193 ×3; ext 23 + 1 skip; no temp-dir leaks.
   - *Not run:* the Docker e2e. The image has no `git` yet (O8B-8).
   - *Open points:*
-    - (1) The commit message uses `task <id>`, because `SessionSpec` has no task title; adding one is a contract change. Using the prompt could leak owner text into the repo.
-    - (2) The base-branch fallback of O8B-3 stays unused (`SessionGit` has no `baseRef`).
+    - (1) The commit message uses `task <id>`, because `SessionSpec` has no task title; adding one is a contract change. Using the prompt could leak owner text into the repo. **Owner 2026-12-22: keep the task id.**
+    - (2) The base-branch fallback of O8B-3 stays unused (`SessionGit` has no `baseRef`). **Owner 2026-12-22: deferred; fetch by SHA is enough.**
 
-### O8B-8 Docker node with Git (read-only) — READY
+### O8B-8 Docker node with Git (read-only) — DONE
 - **Goal:** the node-agent image contains `git` (A-8); a Docker node with `access: read` clones over `git daemon` and stays `local_committed`.
 - **Files:** `docker/node-agent/Dockerfile`, `test/docker-node.test.ts`, `scripts/docker-node.ts`.
 - **Deps:** O8B-7.
@@ -395,6 +395,18 @@ Common to all O8b tasks:
 ---
 
 ## O8c — Publish (plan-o8 16.2.1, 16.13)
+
+- **Result** (owner approved A-8 on 2026-12-22):
+  - The image changes: `docker/node-agent/Dockerfile` installs `git`, and `.dockerignore` gains one entry. Runtime privileges are unchanged.
+  - A new **test-only** target `git-read` uses `agent-git-read.json`: one repo, `access: read`, and a remote at the host's test git daemon on a fixed port, 19418 (`GIT_READ_IMAGE`, `GIT_READ_DAEMON_PORT` in `scripts/docker-node.ts`). `GitServer.start({ daemonPort })`.
+  - *No-push evidence (owner item 2):*
+    - **static:** a default-suite test asserts that no file in `src/agent` invokes `push`;
+    - **policy:** a `publish: branch` task is refused at `task_create` ("not in the node allowlist"), because no node may push the repo;
+    - **runtime:** in the container, the turn itself runs `git push` to both the `git://` daemon and the `http://` backend. Both are refused: there is no credential and no receive-pack. The server records only unauthorized attempts, and its refs are still only `refs/heads/main`.
+    - The container has no home directory, no credential files and no token, secret or askpass env.
+  - The read-only flow works in Docker: capabilities report `{repo, access: read}` with no URL; the turn → a local commit by `AI Fleet (<node>)` → Hub `local_committed`.
+  - *Found and fixed:* an O8B-2 test-server leak. `git daemon` runs `git-daemon` as a child, and killing the parent left the daemon orphaned; earlier checks used the wrong process name. The daemon now runs in its own process group, and `stop()` kills the group.
+  - *Evidence:* Docker e2e 10/10 ×2; default suite 194/194 ×2; ext 23 + 1 skip; `demo:live --check` 7/7; no orphaned `git-daemon` and no temp-dir leaks. The stale `fleet-g1-docker` container and its dangling image were removed (owner item 5).
 
 ### O8C-1 Refspec guard and push — BLOCKED(O8B-7)
 - **Goal:** `git push --porcelain origin <head_sha>:refs/heads/fleet/<job>/<task>`, only for `publish: branch` and `access: push-fleet`.

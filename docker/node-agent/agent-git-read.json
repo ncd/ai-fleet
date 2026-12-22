@@ -1,0 +1,17 @@
+{
+  "hubUrl": "http://host.docker.internal:7700",
+  "name": "docker-git-read",
+  "tokenFile": "/identity/node.token",
+  "stateDir": "/state",
+  "policy": {
+    "allowedModes": ["node_subscription"],
+    "agents": ["script-runner"],
+    "commands": ["python3"],
+    "workspaceRoots": ["/work"],
+    "maxConcurrency": 2,
+    "git": { "repos": [{ "repo": "github.com/acme/app", "access": "read", "remote": "git://host.docker.internal:19418/acme/app.git" }] }
+  },
+  "localAccounts": { "local-runner": { "provider": "local" } },
+  "labels": { "docker": "true", "git": "read" },
+  "network": "unknown"
+}
