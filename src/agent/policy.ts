@@ -27,7 +27,7 @@ export interface LocalPolicy {
    * "/usr/local/libexec/fleet-ai-launch"]`, so the AI runs as another OS user than the agent (which
    * holds the Git credential). No shell; the CLI and its arguments follow the launcher's argv.
    */
-  aiLauncher?: { command: string[] };
+  aiLauncher?: { command: string[]; uidProbe?: string[] };
   git?: {
     repos: { repo: string; access: RepoAccess; remote?: string }[];
     /** O8c-2: a 0600 file with the node's Git token (D20), used only by the agent's fetch/push over https. */
@@ -100,6 +100,7 @@ export function isInsideRoots(workspace: string, roots: string[]): boolean {
 /** O8b2-1: validates the launcher (absolute program, plain arguments, no shell metacharacters needed). */
 export function checkAiLauncher(l: LocalPolicy['aiLauncher']): string[] | null {
   if (l === undefined) return null;
+  if (l?.uidProbe !== undefined) checkArgv(l.uidProbe, 'aiLauncher.uidProbe');
   const cmd = l?.command;
   if (!Array.isArray(cmd) || !cmd.length || cmd.length > 16) throw new Error('aiLauncher.command must be a non-empty argv list');
   if (!cmd.every((a) => typeof a === 'string' && a.length > 0 && a.length <= 512 && !/[\0\n\r]/.test(a))) throw new Error('aiLauncher.command has an invalid argument');
@@ -111,4 +112,37 @@ export function checkAiLauncher(l: LocalPolicy['aiLauncher']): string[] | null {
 export function applyLauncher(cli: { bin: string; binArgs?: string[] }, launcher: string[] | null): { bin: string; binArgs: string[] } {
   if (!launcher) return { bin: cli.bin, binArgs: [...(cli.binArgs ?? [])] };
   return { bin: launcher[0]!, binArgs: [...launcher.slice(1), cli.bin, ...(cli.binArgs ?? [])] };
+}
+
+function checkArgv(cmd: unknown, what: string): string[] {
+  if (!Array.isArray(cmd) || !cmd.length || cmd.length > 16) throw new Error(`${what} must be a non-empty argv list`);
+  if (!cmd.every((a) => typeof a === 'string' && a.length > 0 && a.length <= 512 && !/[\0\n\r]/.test(a))) throw new Error(`${what} has an invalid argument`);
+  if (!path.isAbsolute(cmd[0] as string)) throw new Error(`${what}[0] must be an absolute path`);
+  return [...(cmd as string[])];
+}
+
+/** Drivers that run an AI CLI process (the AI could read anything its OS user can). */
+export const AI_CLI_DRIVERS: readonly string[] = ['claude-code'];
+
+/**
+ * O8b2-2 (TG17): a node that holds a write credential AND runs AI CLIs must run them as another OS
+ * user. The launcher's UID probe must print a UID different from the agent's, else the agent refuses
+ * to start (it never loads the credential). `run` executes an argv and returns stdout (injectable).
+ */
+export async function verifyAiIsolation(policy: LocalPolicy, run: (argv: string[]) => Promise<string>, ownUid = process.getuid?.() ?? -1): Promise<void> {
+  const writes = policy.git?.credentialFile !== undefined;
+  const ai = policy.agents.some((a) => AI_CLI_DRIVERS.includes(a));
+  if (!writes || !ai) return;
+  const probe = policy.aiLauncher?.uidProbe;
+  if (!policy.aiLauncher || !probe) {
+    throw new Error('refusing to start: this node holds a Git write credential and runs AI CLIs, so policy.aiLauncher (with uidProbe) must run them as another OS user (D19/TG17)');
+  }
+  let out: string;
+  try {
+    out = (await run(checkArgv(probe, 'aiLauncher.uidProbe'))).trim();
+  } catch {
+    throw new Error('refusing to start: the aiLauncher uidProbe failed (is the AI user and its sudo rule set up?)');
+  }
+  if (!/^\d{1,10}$/.test(out)) throw new Error('refusing to start: the aiLauncher uidProbe did not print a UID');
+  if (Number(out) === ownUid) throw new Error('refusing to start: AI CLIs would run as the agent\'s own OS user, which holds the Git write credential (TG17)');
 }

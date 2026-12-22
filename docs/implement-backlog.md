@@ -81,8 +81,8 @@ No task may:
 | O8G-2 | Diff and CI from GitHub in the PWA | DONE (`7ee564b`) |
 | O8H-1 | MVP Git flow end to end (fake GitHub) | DONE (`97f55fe`) |
 | O8H-2 | Live demo: Git step on the fake GitHub (headless Chrome) | BLOCKED(O8D-10) |
-| O8B2-1 | AI launcher (run AI CLI as another user) | DONE |
-| O8B2-2 | UID self-check, fail closed | READY |
+| O8B2-1 | AI launcher (run AI CLI as another user) | DONE (`7c8b9c7`) |
+| O8B2-2 | UID self-check, fail closed | DONE |
 | O8B2-3 | Worktree permissions for two users | READY |
 | O8B2-4 | Setup and rotation runbook | BLOCKED(O8B2-3) |
 | G2-RO | Real GitHub, read-only | NEEDS_OWNER_DECISION(DG-G2RO) |
@@ -955,9 +955,14 @@ All against the fake API.
     - an invalid launcher refuses to start.
     - Default suite 251/251 ×2; ext 23 + 1 skip.
 
-### O8B2-2 UID self-check — READY
+### O8B2-2 UID self-check — DONE
 - **Goal:** before loading any write credential, run the launcher's UID probe; if it equals the agent's UID → refuse to load the PAT (TG17), with a clear startup error.
 - **Tests:** a fake launcher with the same / a different UID.
+- **Result** (A-16):
+  - `policy.aiLauncher.uidProbe` (an absolute argv, e.g. `sudo -n -u fleet-ai /usr/bin/id -u`).
+  - `verifyAiIsolation()` runs at the start of `NodeAgent.start()`, before the state, MCP or any Git work. A node with **both** `git.credentialFile` and an AI CLI driver (`claude-code`) refuses to start unless the probe prints a UID different from the agent's. A missing launcher or probe, a failing probe, non-numeric output, or the same UID → a clear "refusing to start" error.
+  - Nodes without a write credential, or with execution drivers only (Docker, script-runner), are unaffected.
+  - *Evidence:* scope cases; probe outcomes (other UID ok; same UID, garbage or failure refused); a real agent with `/usr/bin/id -u` as the probe refuses to start. Default suite 254/254 ×2.
 
 ### O8B2-3 Worktree permissions — READY
 - **Goal:** worktree group `fleet-work`, 2770; cache and `.git` internals 0700.

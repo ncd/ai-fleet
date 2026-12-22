@@ -1,11 +1,12 @@
 import http from 'node:http';
+import { execFile } from 'node:child_process';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { randomBytes } from 'node:crypto';
 import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { GitEngine, GitEngineError } from './git/index.ts';
-import { checkAiLauncher, checkAssignment, gitRepos, type LocalPolicy } from './policy.ts';
+import { checkAiLauncher, checkAssignment, gitRepos, verifyAiIsolation, type LocalPolicy } from './policy.ts';
 import { AgentStore } from './state.ts';
 import { defaultToolProbe, localResources, probeTools, type ToolProbe } from './capabilities.ts';
 import { stageInputs } from './inputs.ts';
@@ -43,7 +44,16 @@ export interface LocalAccount {
 /** Env that would inject a credential instead of selecting a local login profile. */
 const PROFILE_ENV_FORBIDDEN = /(API_KEY|AUTH_TOKEN|SECRET|PASSWORD|BASE_URL)/i;
 
+/** Runs an argv (no shell) and returns stdout; used for the O8b2-2 UID probe. */
+function runArgv(argv: string[]): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(argv[0]!, argv.slice(1), { timeout: 10_000, encoding: 'utf8', env: { PATH: process.env.PATH ?? '/usr/bin:/bin' } }, (err, out) => (err ? reject(err) : resolve(out)));
+  });
+}
+
 export interface AgentOptions {
+  /** Test hook for the O8b2-2 UID probe (default: run the argv). */
+  uidProbeRunner?: (argv: string[]) => Promise<string>;
   hubUrl: string;
   token: string;
   name: string;
@@ -93,7 +103,8 @@ interface LocalSession {
  * sequence-numbered events that survive disconnects and Hub restarts.
  */
 export class NodeAgent {
-  readonly opts: Required<Omit<AgentOptions, 'localAccounts' | 'stateDir' | 'loginProbe' | 'labels' | 'network' | 'toolProbe'>> & {
+  readonly opts: Required<Omit<AgentOptions, 'localAccounts' | 'stateDir' | 'loginProbe' | 'labels' | 'network' | 'toolProbe' | 'uidProbeRunner'>> & {
+    uidProbeRunner?: AgentOptions['uidProbeRunner'];
     localAccounts: Record<string, LocalAccount>; stateDir?: string; loginProbe?: AgentOptions['loginProbe'];
     labels: Record<string, string>; network: 'unrestricted' | 'none' | 'unknown'; toolProbe: ToolProbe;
   };
@@ -146,6 +157,8 @@ export class NodeAgent {
   }
 
   async start(): Promise<void> {
+    // O8b2-2: never run with a write credential while AI CLIs share the agent's OS user.
+    await verifyAiIsolation(this.opts.policy, this.opts.uidProbeRunner ?? runArgv);
     if (this.opts.stateDir) {
       this.store = new AgentStore(this.opts.stateDir);
       this.recover();
