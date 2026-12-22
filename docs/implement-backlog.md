@@ -1082,11 +1082,15 @@ All against the fake API.
 
 ## Gated
 
-- **G2-RO** — NEEDS_OWNER_DECISION(DG-G2RO).
+- **G2-RO** — NEEDS_OWNER_DECISION(DG-G2RO). Execution plan, credentials, test cases T1–T16, cleanup and security review: **docs/plan-g2ro.md**. Readiness items:
+  - **G2RO-R1** (plan, runbook, security review): DONE (docs only).
+  - **G2RO-R2** read-only probe `scripts/g2ro-probe.ts` (test tool, GET only, offline-tested on the fake): NEEDS_OWNER_DECISION (code freeze). Without it, T2's granted permissions, T10 and T11 are not run.
+  - **G2RO-R3** Docker deploy key: the image has no `openssh-client` and `docker-node.ts` cannot pass a key or policy. NEEDS_OWNER_DECISION; the recommendation is a Mac host node for G2-ro, with the Docker path as follow-up G2RO-D (image plus read-only secret mount, an isolation change).
+  - **G2RO-H1** (hardening, after G2-ro): limit installation tokens to the job's repositories (`repositories` in the token request). Backlog, not MVP.
 - **O8B2-S** — NEEDS_OWNER_DECISION(DG-B2).
 - **G2** — NEEDS_OWNER_DECISION(DG-G2).
 
-Scope and acceptance for these: plan-o8 16.13.
+Scope and acceptance for these: plan-o8 16.13; G2-ro in detail: plan-g2ro.md.
 
 ### O9-1…O9-4 Stats — NEEDS_OWNER_DECISION(DG-O9)
 The plan is in plan-o9-stats.md:

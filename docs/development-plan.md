@@ -77,7 +77,7 @@ P1 ─ P2 ─ P3 (independent) ;  P4 push notifications [DG-P4]
 | **O8e** Git dependencies and orchestrator | Dependent base = dependency `remote_head_sha`; brief and tools carry Git | O8c, O8d | A `local_committed` dependency blocks its dependents. No artifact is used as a Git transport. |
 | **O8f** Review and merge | SHA-bound review approvals; Inbox compare/PR links; `merged` from evidence | O8d (O8e for full flow) | Stale review when the branch moves; merge only with `reviewed_sha` contained. |
 | **O8g** PWA Git state | Job page shows repo, branch, verified state, diff and CI from GitHub | O8d, O8f | Headless Chrome checks. |
-| **G2-ro** | Real GitHub, read-only | O8a–O8d + **DG-G2RO** | plan-o8 16.13 |
+| **G2-ro** | Real GitHub, read-only | O8a–O8d + **DG-G2RO** | plan-o8 16.13; execution plan **plan-g2ro.md** (ready, not approved) |
 | **G2** | Real GitHub, write-enabled | O8a–O8g, O8b2 setup + **DG-G2** | plan-o8 16.13 |
 | **O9** Stats | Verified-source statistics in the PWA | **DG-O9**; V3 needs O8d | plan-o9-stats.md |
 | **P1** Hub doctor | Bind-address safety, tailnet URL, config checks | — | A public or `0.0.0.0` bind is flagged (unit test). |
@@ -123,7 +123,7 @@ Everything runs against local bare repos, the fake GitHub API and scripted drive
 ## 6. Decision gates (owner)
 
 The register is in [decision-log.md §3](decision-log.md#3-owner-decision-gates).
-- **DG-G2RO:** real GitHub, read-only (test repo, read-only App, deploy key).
+- **DG-G2RO:** real GitHub, read-only (test repo, read-only App, deploy key). The execution plan is ready in plan-g2ro.md; its §10 lists the decisions.
 - **DG-B2:** create the macOS users and the sudo rule on the real Mac.
 - **DG-G2:** write-enabled run with the PAT.
 - **DG-O9:** approve the O9 proposal.
