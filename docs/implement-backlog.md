@@ -1127,7 +1127,9 @@ All against the fake API.
     - **Since then:** 3 of 3 runs at 289/289; the runs before the fix were 4 of 5 clean.
     - **Next:** every failing run keeps its log (`npm test > log`). Investigate the first recurrence of a run-A-style failure. Close T-6 only after a long clean streak *and* an explanation for run A.
   - **T10c PASS (2026-12-22):** on real GitHub, adding and then removing a bypass actor each moved the ruleset's `updated_at` (07:21:15.065Z → 13:02:53.846Z → 13:03:36.682Z), as seen by the read-only App. The DG-D23B binding holds.
-  - **G2RO-T-pending:** T10b, T12, T13 and T14 wait for owner actions (bypass toggle, key rotation, a runtime key break, an installation scope change).
+  - **T10b PASS (2026-12-22):** on real GitHub, an attested ruleset opened the gate; adding a bypass actor closed it (`attestation_stale`), and removing it again did not reopen it without a new attestation.
+    - Note for G2: the G2-ro Hub was bootstrapped with the placeholder owner `owner@example.invalid`, so the T10b attestation names that placeholder. The G2 Hub must be bootstrapped with the owner's real email.
+  - **G2RO-T-pending:** T12 (deferred: the owner said not to rotate the keys in G2-ro), T13 and T14 wait (bypass toggle, key rotation, a runtime key break, an installation scope change).
   - **G2RO-H1** (hardening, after G2-ro): limit installation tokens to the job's repositories (`repositories` in the token request). Backlog, not MVP.
 - **O8B2-S** — NEEDS_OWNER_DECISION(DG-B2).
 - **G2** — NEEDS_OWNER_DECISION(DG-G2).
