@@ -1460,7 +1460,8 @@ export class Hub {
     if (ws) {
       const gap = !isSha(ws.base_sha) ? GIT_BASE_WAIT
         : !ATTEMPT_RESETTABLE.includes(ws.state) ? `git: workspace is ${ws.state}; a new attempt needs an owner decision (O8d/O8f)`
-        : this.gitScopeGapForTask(t, ws);
+        : this.gitScopeGapForTask(t, ws)
+          ?? (ws.publish === 'branch' && this.gitPublishGate ? this.gitPublishGate(t.tenant_id, ws.repo) : null);
       if (gap) {
         if (t.current_session_id !== null || t.wait_reason !== gap) this.updateTask(t.id, { status: 'queued', current_session_id: null, wait_reason: gap });
         return;
@@ -1624,6 +1625,16 @@ export class Hub {
     });
     if (stopped.length) queueMicrotask(() => this.bus.emit('task'));
     return stopped;
+  }
+
+  /**
+   * O8d-7 (D23): an optional gate for publishing Git tasks (`publish: branch`). When set, such a task
+   * is dispatched only while the gate returns null; otherwise it waits with the gate's reason.
+   * Wired to the ruleset monitor when the GitHub integration is on (O8d-10).
+   */
+  private gitPublishGate: ((tenantId: string, repo: string) => string | null) | null = null;
+  setGitPublishGate(gate: ((tenantId: string, repo: string) => string | null) | null): void {
+    this.gitPublishGate = gate;
   }
 
   /** I3: re-evaluate direct dependents when a task finishes (cascades through cancelTaskRow). */

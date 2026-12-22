@@ -62,8 +62,8 @@ No task may:
 | O8D-3 | Installation repo refresh | DONE (`87c8f26`) |
 | O8D-4 | `base_sha` resolution | DONE (`baa8bab`) |
 | O8D-5 | Push verifier (D25) | DONE (`42e0506`) |
-| O8D-6 | Placement-time scope re-check and revocation | DONE |
-| O8D-7 | Ruleset verification (D23) | READY |
+| O8D-6 | Placement-time scope re-check and revocation | DONE (`423f156`) |
+| O8D-7 | Ruleset verification (D23) | DONE |
 | O8D-8 | PR and CI polling | READY |
 | O8D-9 | Merge verification | BLOCKED(O8D-8) |
 | O8C-1 | Refspec guard and push | DONE (`0aabf30`) |
@@ -696,10 +696,23 @@ All against the fake API.
     - the queued task waits with the reason, then runs once the repo is back.
     - Default suite green.
 
-### O8D-7 Ruleset verification (D23) — READY
+### O8D-7 Ruleset verification (D23) — DONE
 - **Goal:** `ruleset_verified` / `ruleset_unverified` with the exact failing condition (16.5.1). Re-checked at verification points and every 15 min during write-enabled jobs.
 - **AC:** all cases in 16.14 fail closed.
 - **Tests:** each 16.14 case.
+- **Result:**
+  - `src/hub/github/ruleset.ts`:
+    - `checkMainRuleset(client, repo)` reads `rules/branches/main`, then every named `rulesets/:id`.
+    - It passes only when `pull_request`, `non_fast_forward` and `deletion` are each provided by an `active` ruleset, and no applying ruleset (repo or inherited org) has a bypass actor. `bypass_actors` must be present.
+    - Failure reasons are codes: `no_ruleset`, `not_enforced:<rule>`, `missing_rule:<rule>`, `bypass_actor:<type>:ruleset_<id>`, `bypass_actors_not_visible`, `unverifiable:<error>`, `malformed_*`.
+  - `RulesetMonitor` keeps the latest result per repo, reports changes once, and `gate(repo)` enforces "verified and ≤ 5 min old".
+  - *Hub:* `setGitPublishGate(fn)`. `publish: branch` tasks dispatch only while the gate returns null; otherwise they wait with its reason. `publish: none` is never gated. Wired to the monitor and the 15-minute schedule in O8D-10.
+  - The result lives in memory plus an audit trail (no schema change). The G2 start rule ("verified < 5 min") is the gate itself.
+  - *Evidence:* `test/github-ruleset.test.ts` 4/4:
+    - the full set passes, including when spread over two rulesets;
+    - every 16.14 case fails with its reason: evaluate, disabled, each missing rule, 5 bypass actor types, a hidden `bypass_actors`, an org bypass, 403/404/timeout/malformed, and a named ruleset that cannot be read;
+    - freshness;
+    - the Hub gate holds publishing tasks only.
 
 ### O8D-8 PR and CI polling — READY
 - **Goal:** `pr_number`, `pr_state`, `ci_state` every 2 min while the job is open, every 15 min when inactive.
