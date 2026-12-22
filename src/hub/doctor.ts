@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { isIP } from 'node:net';
 import path from 'node:path';
+import { ATTESTATION_FILE, readAttestations } from './github/attestation.ts';
 import { AppKeyError, githubConfigFromEnv, readAppKeyFile } from './github/keyfile.ts';
 
 /**
@@ -83,6 +84,16 @@ export function doctor(input: DoctorInput): Check[] {
     if (existsSync(dataDir)) {
       const c = fileCheck(f, path.join(dataDir, f), { mode: 0o600, required: false });
       if (c.level !== 'ok' || existsSync(path.join(dataDir, f))) out.push(c);
+    }
+  }
+  // DG-D23B: owner attestations of rulesets without bypass actors (an owner statement, not API-verified).
+  const attest = path.join(dataDir, ATTESTATION_FILE);
+  if (existsSync(dataDir) && existsSync(attest)) {
+    try {
+      const list = readAttestations(attest);
+      out.push({ level: 'ok', check: 'ruleset attestations', detail: `${list.length} owner attestation(s) of no bypass actors: ${list.map((a) => `${a.repo}#${a.rulesetId}`).join(', ') || 'none'} (owner statements; any ruleset change voids them)` });
+    } catch (err) {
+      out.push({ level: 'crit', check: 'ruleset attestations', detail: `${(err as Error).message}; publishing stays blocked` });
     }
   }
   const timeout = env.FLEET_NODE_TIMEOUT_MS ? Number(env.FLEET_NODE_TIMEOUT_MS) : 45_000;

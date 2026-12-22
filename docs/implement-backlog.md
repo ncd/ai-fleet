@@ -1106,7 +1106,27 @@ All against the fake API.
       - **(A) recommended:** an owner attestation of "no bypass", bound to the ruleset id and `updated_at`. It is stored on the Hub host (a file, no migration) and expires as soon as GitHub reports a different `updated_at`. The Hub still verifies enforcement and the three rules itself.
       - (B) Administration: write for the App: breaks the read-only App; not recommended.
       - (C) drop the bypass check: weakens D23; not recommended.
-    - NEEDS_OWNER_DECISION (DG-D23B).
+    - **DONE (DG-D23B = A, 2026-12-22):** `src/hub/github/attestation.ts`, `checkMainRuleset(…, attest)` and `RulesetMonitor`/`GitHubIntegration` `attestations`, wired in `hub main`; the `hub attest-ruleset` command; a `doctor` line; runbook §9; plan-o8 16.5.1.
+    - *Evidence:* `test/github-attestation.test.ts` (8):
+      - unattested, other repo or id, and exact match;
+      - the other D23 checks still apply (evaluate, a missing rule, a second ruleset);
+      - a changed `updated_at` → stale, and re-attest;
+      - a deleted or unreadable ruleset, a 500, and a damaged, exposed, symlinked, forged or wrong-version file;
+      - a visible bypass list wins;
+      - the monitor gate opens and closes;
+      - the integration wiring and its audit source;
+      - the preview refusals;
+      - the CLI dry run, confirm, 0600, owner from the DB, refusals, and doctor.
+    - **Independent review** (a separate reviewer on the diff) found 3 issues, all fixed with tests:
+      1. Confirm could attest a version the owner never saw: confirm now requires `--updated-at` equal to the preview's value.
+      2. The claim "any edit moves `updated_at`" was not confirmed on GitHub: it is now stated as an assumption, with owner test T10c before G2.
+      3. A revoked or damaged attestation kept the gate open until the next 4-minute refresh: `gate()` now reads the file again for attestation-based results.
+  - **T-6** (tracked separately, owner request): intermittent default-suite failures. **OPEN; the suite is not classified as fully stable.**
+    - **Run A (after the G2RO-F1 fix):** 8 failures that did not reproduce in the next 4 runs. The log was not kept, so the cause is **unknown**.
+    - **Run B (during DG-D23B, log kept):** 1 failure, `test/mvp-git-flow.test.ts:67`. Cause: a race in the test, not in the product. It read B's `remoteHeadSha`/`diffBaseSha` from a snapshot taken when B *completed*, which can be before B is verified (then both are null), and compared the review link with it. **Fixed:** the test now uses the snapshot taken after B is verified.
+    - **Since then:** 3 of 3 runs at 289/289; the runs before the fix were 4 of 5 clean.
+    - **Next:** every failing run keeps its log (`npm test > log`). Investigate the first recurrence of a run-A-style failure. Close T-6 only after a long clean streak *and* an explanation for run A.
+  - **G2RO-T-pending:** T10b, T10c (does a bypass-list-only edit move `updated_at`? It must be confirmed before G2: DG-D23B rests on it), T12, T13 and T14 wait for owner actions (bypass toggle, key rotation, a runtime key break, an installation scope change).
   - **G2RO-H1** (hardening, after G2-ro): limit installation tokens to the job's repositories (`repositories` in the token request). Backlog, not MVP.
 - **O8B2-S** — NEEDS_OWNER_DECISION(DG-B2).
 - **G2** — NEEDS_OWNER_DECISION(DG-G2).

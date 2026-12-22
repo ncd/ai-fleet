@@ -169,7 +169,7 @@ The Hub verifies, read-only, through the App installation token:
 | Block force push | rule `non_fast_forward` | Present |
 | Block deletion | rule `deletion` | Present |
 | No bypass | `bypass_actors` of **every** ruleset applying to `main` | Empty. Any actor (role, team, app, deploy key, org admin) fails the check |
-| Visibility | The response must include `bypass_actors`, which requires Administration: read | If the field is absent or the call returns 403/404, the result is **unverifiable**, which also fails |
+| Visibility | The response must include `bypass_actors`. **G2-ro showed it does not with Administration: read** (G2RO-F2). | If the field is absent, only an **owner attestation** of this exact ruleset version counts (DG-D23B, below). Otherwise, and on 403/404, the result is **unverifiable**, which also fails. |
 
 - **Result:** `ruleset_verified` (with ruleset ids and `verified_at`), or `ruleset_unverified` (with the exact failing condition).
 - **When it is checked:**
@@ -178,6 +178,13 @@ The Hub verifies, read-only, through the App installation token:
   - every 15 min while a write-enabled job is open.
 
   If a later check fails, the job pauses further publishing (the node is told to stop pushing) and the owner is alerted.
+- **Owner attestation (DG-D23B, 2026-12-22):** GitHub hides `bypass_actors` from a read-only App. The owner may attest that a ruleset has no bypass actors with `npm run hub -- attest-ruleset --repo … --ruleset … --confirm-no-bypass`.
+  - **This is the owner's statement, not an API verification of `bypass_actors`.**
+  - The attestation is stored on the Hub host (`<data dir>/ruleset-attestations.json`, 0600, no database). It is bound to the repo, the ruleset id, the ruleset's `updated_at`, the attestation time and the owner taken from the Hub's user record.
+  - It is used only when the field is hidden. A visible bypass list always wins.
+  - The Hub still verifies on GitHub that the ruleset applies to `main`, is active and provides the three rules.
+  - The CLI attests only the exact `updated_at` the owner was shown (`--updated-at`). A ruleset with a different `updated_at` (an edit; that a bypass-list-only edit moves it is to be confirmed in G2-ro T10c), its deletion, an unreadable ruleset or a damaged attestation file makes the check fail (`attestation_stale`, `no_ruleset`, `unverifiable:*`, `attestation_file_invalid`). Publishing then stays gated until the owner checks and attests again. Every publishing decision reads the attestation file again, so a revoked entry takes effect at once.
+  - The audit records which source each ruleset's "no bypass" came from (`api` or `owner_attestation`).
 - **Legacy branch protection:** classic branch protection, if present, is reported for information only. It is never counted as meeting D23.
 - **Integration only:** the Hub never creates, changes or repairs rulesets. If a ruleset is missing, the owner fixes it in GitHub.
 

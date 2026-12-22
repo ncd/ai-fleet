@@ -1,4 +1,5 @@
 import type { Hub } from '../hub.ts';
+import type { AttestationLookup } from './attestation.ts';
 import { GitHubClient, type KeyProvider } from './client.ts';
 import { GitDetailsReader } from './details.ts';
 import { MergeVerifier } from './merge.ts';
@@ -21,6 +22,8 @@ import { PushVerifier } from './verifier.ts';
 
 export interface IntegrationOptions {
   key: KeyProvider;
+  /** DG-D23B: owner attestations of "no bypass actors" (attestation.ts); without it, hidden bypass actors stay unverified. */
+  attestations?: AttestationLookup;
   baseUrl?: string;
   now?: () => number;
   tickMs?: number;
@@ -54,8 +57,9 @@ export class GitHubIntegration {
     this.merger = new MergeVerifier(hub, this.now);
     this.rulesets = new RulesetMonitor({
       now: this.now,
+      attestations: opts.attestations,
       onChange: (repo, r) => hub.store.run('INSERT INTO audit (tenant_id, actor, action, target, data, ts) VALUES (?,?,?,?,?,?)', null, 'hub:github',
-        r.verified ? 'github.ruleset_verified' : 'github.ruleset_unverified', repo, JSON.stringify(r.verified ? { rulesetIds: r.rulesetIds } : { reason: r.reason }), Date.now()),
+        r.verified ? 'github.ruleset_verified' : 'github.ruleset_unverified', repo, JSON.stringify(r.verified ? { rulesetIds: r.rulesetIds, bypass: r.bypass } : { reason: r.reason }), Date.now()),
     });
   }
 

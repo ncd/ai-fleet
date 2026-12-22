@@ -14,6 +14,10 @@
  *   FLEET_GITHUB_API_URL / FLEET_GITHUB_TENANT   optional API origin (tests) and tenant to bind
  * `doctor` (npm run hub -- doctor): check the configuration above without starting (P1).
  * `backup <file>`, `restore-check <file>`, `retention --days N [--apply]`: database maintenance (P3).
+ * `attest-ruleset --repo github.com/<o>/<r> --ruleset <id> [--confirm-no-bypass --updated-at <value>]`: the owner
+ *   attests that a `main` ruleset has no bypass actors (DG-D23B; GitHub hides them from the read-only App).
+ *   Reads GitHub only. Without the confirm flags it shows the ruleset version and changes nothing; the
+ *   confirmation must repeat that exact `updated_at`, so a ruleset edited in between is never attested.
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
@@ -57,6 +61,57 @@ if (['backup', 'restore-check', 'retention'].includes(process.argv[2] ?? '')) {
 
 // O8d-2b/O8d-10b: the GitHub App configuration is checked before anything is created (fail closed).
 const { AppKeyError, githubConfigFromEnv, readAppKeyFile, appKeyFileProvider } = await import('./github/keyfile.ts');
+const { ATTESTATION_FILE, AttestationError, fileAttestationLookup, previewAttestation, writeAttestation, NO_BYPASS } = await import('./github/attestation.ts');
+
+// DG-D23B: owner attestation of a ruleset with no bypass actors (no server started).
+if (process.argv[2] === 'attest-ruleset') {
+  const argv = process.argv.slice(3);
+  const arg = (k: string) => { const i = argv.indexOf(k); return i >= 0 ? argv[i + 1] : undefined; };
+  try {
+    const cfg = githubConfigFromEnv(process.env);
+    if (!cfg) throw new AttestationError('the GitHub App is not configured (FLEET_GITHUB_APP_KEY_FILE, FLEET_GITHUB_APP_ID, FLEET_GITHUB_INSTALLATION_ID)');
+    readAppKeyFile(cfg.keyFile);
+    const repo = arg('--repo');
+    const rulesetId = Number(arg('--ruleset'));
+    if (!repo || !arg('--ruleset')) throw new AttestationError('usage: npm run hub -- attest-ruleset --repo github.com/<owner>/<name> --ruleset <id> [--confirm-no-bypass --updated-at <value shown by the preview>]');
+    const data = path.resolve(process.env.FLEET_DATA_DIR ?? '.fleet');
+    if (!existsSync(path.join(data, 'hub.db'))) throw new AttestationError(`no Hub database in ${data}; start the Hub once first`);
+    // The attesting owner is the tenant owner recorded in the Hub (not a free-text argument).
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(path.join(data, 'hub.db'), { readOnly: true });
+    const owners = (cfg.tenantId
+      ? db.prepare("SELECT email FROM users WHERE role = 'owner' AND tenant_id = ?").all(cfg.tenantId)
+      : db.prepare("SELECT email FROM users WHERE role = 'owner'").all()) as { email: string }[];
+    db.close();
+    if (owners.length !== 1) throw new AttestationError(owners.length ? 'several owners: set FLEET_GITHUB_TENANT' : 'no owner in the Hub database');
+    const { GitHubClient } = await import('./github/client.ts');
+    const client = new GitHubClient({ appId: cfg.appId, installationId: cfg.installationId, key: appKeyFileProvider(cfg.keyFile), baseUrl: cfg.baseUrl });
+    const p = await previewAttestation(client, repo, rulesetId);
+    console.log(`[hub] ruleset ${p.rulesetId} "${p.name}" on ${p.repo} main: ${p.enforcement}, rules ${p.rules.join(', ')}, updated_at ${p.updatedAt}`);
+    if (p.bypassActors === 'none') {
+      console.log('[hub] GitHub shows this ruleset has no bypass actors: no attestation needed.');
+      process.exit(0);
+    }
+    console.log('[hub] GitHub does not show bypass actors to the read-only App. An attestation is your statement, checked by you on GitHub, not an API check.');
+    console.log('[hub] It stays valid only while the ruleset is unchanged (same updated_at); any change, deletion or failed check blocks publishing.');
+    if (!argv.includes('--confirm-no-bypass')) {
+      console.log('[hub] nothing written. Now check on GitHub: Settings → Rules → Rulesets → this ruleset → Bypass list is empty.');
+      console.log(`[hub] Then confirm this exact version: --confirm-no-bypass --updated-at ${p.updatedAt}`);
+      process.exit(2);
+    }
+    // The confirmation names the version the owner checked; an edit in between moves updated_at.
+    if (arg('--updated-at') !== p.updatedAt) {
+      throw new AttestationError(`the ruleset is now at updated_at ${p.updatedAt}, not the version given with --updated-at; it changed or the value is wrong. Check the bypass list again and confirm the current version`);
+    }
+    const file = path.join(data, ATTESTATION_FILE);
+    writeAttestation(file, { repo: p.repo, rulesetId: p.rulesetId, updatedAt: p.updatedAt, attestedAt: new Date().toISOString(), owner: owners[0]!.email, statement: NO_BYPASS });
+    console.log(`[hub] attested by ${owners[0]!.email}; written to ${file} (0600)`);
+    process.exit(0);
+  } catch (err) {
+    console.error(`[hub] attest-ruleset refused: ${err instanceof AttestationError || err instanceof AppKeyError ? err.message : 'unexpected error'}`);
+    process.exit(1);
+  }
+}
 let githubCfg: ReturnType<typeof githubConfigFromEnv> = null;
 try {
   githubCfg = githubConfigFromEnv(process.env);
@@ -104,7 +159,10 @@ if (githubCfg) {
     console.error(`[hub] refusing to start: GitHub integration: ${(err as Error).message}`);
     process.exit(1);
   }
-  const integration = new GitHubIntegration(hub, { key: appKeyFileProvider(githubCfg.keyFile), baseUrl: githubCfg.baseUrl });
+  const integration = new GitHubIntegration(hub, {
+    key: appKeyFileProvider(githubCfg.keyFile), baseUrl: githubCfg.baseUrl,
+    attestations: fileAttestationLookup(path.join(dataDir, ATTESTATION_FILE)),
+  });
   github = integration;
   console.log(`[hub] GitHub read integration configured (app ${githubCfg.appId}, installation ${githubCfg.installationId}, tenant ${tenant})`);
 } else {

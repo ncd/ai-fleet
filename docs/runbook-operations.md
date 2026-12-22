@@ -111,3 +111,26 @@ On a suspected leak, delete the key in the App settings first; that revokes it e
 - **Recovery after losing the host:** restore the DB (section 6). Then either install the backed-up PEM, or generate a new key in the App settings (deleting the old one) and install it as above. The installation id and the repo scope stay the same.
 - **Recovery after losing the key file only:** generate a new key, install it, and delete the old one in the App settings.
 - **Turning the integration off:** remove the three variables and restart. Git tasks then stay on the no-integration path, as before O8d.
+
+## 9. Ruleset attestation: "no bypass actors" (DG-D23B)
+
+The Hub verifies the `main` ruleset itself (D23): it must apply to `main`, be **Active**, and include require a pull request, block force pushes and restrict deletions. GitHub does **not** show a ruleset's bypass list to the read-only App. So for that one condition the Hub relies on **your attestation**. This is your statement, not something the Hub checked through the API.
+
+**Attest** (on the Hub host, with the Hub's environment):
+1. On GitHub: repo → Settings → Rules → Rulesets → the `main` ruleset. Check that the **Bypass list is empty**. Note the ruleset id from the URL (`…/rules/<id>`).
+2. Preview, which reads GitHub and writes nothing: `npm run hub -- attest-ruleset --repo github.com/<owner>/<name> --ruleset <id>`. It prints the ruleset's name, enforcement, rules and `updated_at`, and refuses if the ruleset does not apply to `main`, is not active, or GitHub does show bypass actors.
+3. **After** the preview, check the bypass list on GitHub (step 1). Then attest that exact version: run the same command with `--confirm-no-bypass --updated-at <the value the preview printed>`.
+   - If the ruleset changed in between, its `updated_at` no longer matches and the command refuses.
+   - The entry goes to `<data dir>/ruleset-attestations.json` (0600). It records the repo, ruleset id, `updated_at`, the time, and the owner email from the Hub's user record.
+4. `npm run hub -- doctor` lists the attestation.
+
+**When it stops counting.** The attestation matches only the exact `updated_at` GitHub reports. An edit that moves `updated_at` therefore voids it.
+
+> Not yet confirmed: whether an edit to **only the bypass list** moves `updated_at` (G2-ro test T10c, owner action). Until then, after any change to a ruleset's bypass list, delete its attestation yourself. Publishing to that repo pauses with `attestation_stale:ruleset_<id>`. Check the bypass list again and re-attest. The same fail-closed pause happens when:
+- the ruleset is deleted;
+- GitHub cannot be read;
+- the attestation file is not 0600, is not owned by the Hub user, or is damaged (`attestation_file_invalid`; `doctor` shows CRIT).
+
+**Revoke:** delete the entry from the file, or the whole file. Publishing stops at once: every publishing decision reads the file again.
+
+**Backup:** the file is not in the DB backup. It is cheap to recreate: attest again.
