@@ -63,8 +63,8 @@ No task may:
 | O8D-4 | `base_sha` resolution | DONE (`baa8bab`) |
 | O8D-5 | Push verifier (D25) | DONE (`42e0506`) |
 | O8D-6 | Placement-time scope re-check and revocation | DONE (`423f156`) |
-| O8D-7 | Ruleset verification (D23) | DONE (`a5b847c`, test fix `see T-3`) |
-| T-3 | O8D-6 scope test raced placement under load | DONE |
+| O8D-7 | Ruleset verification (D23) | DONE (`a5b847c`; test fix `289413d`) |
+| T-3 | O8D-6 scope test raced placement under load | DONE (`289413d`) |
 | O8D-8 | PR and CI polling | READY |
 | O8D-9 | Merge verification | BLOCKED(O8D-8) |
 | O8C-1 | Refspec guard and push | DONE (`0aabf30`) |
