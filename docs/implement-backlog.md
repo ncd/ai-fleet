@@ -1082,10 +1082,14 @@ All against the fake API.
 
 ## Gated
 
-- **G2-RO** — NEEDS_OWNER_DECISION(DG-G2RO). Execution plan, credentials, test cases T1–T16, cleanup and security review: **docs/plan-g2ro.md**. Readiness items:
+- **G2-RO** — **APPROVED 2026-12-22**, waiting for the owner to confirm this machine may hold the App key and the deploy key, and for GitHub steps O-1…O-6. Execution plan, credentials, test cases T1–T16, cleanup and security review: **docs/plan-g2ro.md**. Readiness items:
   - **G2RO-R1** (plan, runbook, security review): DONE (docs only).
-  - **G2RO-R2** read-only probe `scripts/g2ro-probe.ts` (test tool, GET only, offline-tested on the fake): NEEDS_OWNER_DECISION (code freeze). Without it, T2's granted permissions, T10 and T11 are not run.
-  - **G2RO-R3** Docker deploy key: the image has no `openssh-client` and `docker-node.ts` cannot pass a key or policy. NEEDS_OWNER_DECISION; the recommendation is a Mac host node for G2-ro, with the Docker path as follow-up G2RO-D (image plus read-only secret mount, an isolation change).
+  - **G2RO-R2** read-only probe `scripts/g2ro-probe.ts`: **DONE** (owner-approved 2026-12-22).
+    - It uses the Hub's `GitHubClient` and key-file provider through a guard: GET plus the one token POST, a single origin; anything else is refused before sending.
+    - Checks: installation scope = exactly the test repo (T3); the granted token permissions = exactly the six reads, `selected` (T2; a granted write is reported as ABORT); `main` ref shape; raw rule and ruleset shapes plus `checkMainRuleset` (T10); the shapes of compare, commit, pulls and check-runs (T11); request discipline (T16).
+    - The output is check results, SHAs, ids and field types only. `--out` writes 0600.
+    - *Evidence:* `test/g2ro-probe.test.ts` 5/5 on the fake: pass case; over-wide installation; missing ruleset; tampered grants (write, fewer); guard refusals; CLI fail-closed and pass; no key/JWT/token in any output. Default suite 279/279.
+  - **G2RO-R3** Docker deploy key: **decided 2026-12-22: G2-ro runs on a Mac host node.** The Docker path is follow-up G2RO-D: the image has no `openssh-client` and `docker-node.ts` cannot pass a key; fixing that is an isolation change, not approved.
   - **G2RO-H1** (hardening, after G2-ro): limit installation tokens to the job's repositories (`repositories` in the token request). Backlog, not MVP.
 - **O8B2-S** — NEEDS_OWNER_DECISION(DG-B2).
 - **G2** — NEEDS_OWNER_DECISION(DG-G2).
