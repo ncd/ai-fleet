@@ -83,8 +83,9 @@ No task may:
 | O8H-2 | Live demo: Git step on the fake GitHub (headless Chrome) | BLOCKED(O8D-10) |
 | O8B2-1 | AI launcher (run AI CLI as another user) | DONE (`7c8b9c7`) |
 | O8B2-2 | UID self-check, fail closed | DONE (`3d08fe2`) |
-| O8B2-3 | Worktree permissions for two users | DONE |
-| O8B2-4 | Setup and rotation runbook | READY |
+| O8B2-3 | Worktree permissions for two users | DONE (`9d76ae7`) |
+| O8B2-4 | Setup and rotation runbook | DONE |
+| O8B2-5 | Per-turn CLI files and env readable by the AI user | READY |
 | G2-RO | Real GitHub, read-only | NEEDS_OWNER_DECISION(DG-G2RO) |
 | O8B2-S | Real macOS users on the Mac | NEEDS_OWNER_DECISION(DG-B2) |
 | G2 | Real GitHub, write-enabled | NEEDS_OWNER_DECISION(DG-G2) |
@@ -980,7 +981,7 @@ All against the fake API.
     - an executable file → 770.
     - Default suite 255/255 ×2.
 
-### O8B2-4 Runbook — READY
+### O8B2-4 Runbook — DONE
 - **Goal:** `docs/runbook-macos-isolation.md`:
   - users, group, sudoers line;
   - `fleet-ai` Claude login;
@@ -989,6 +990,27 @@ All against the fake API.
 - **Done when:** reviewed (DG-B2 follows).
 
 ---
+- **Result:** `docs/runbook-macos-isolation.md`:
+  - users and group (`dseditgroup`);
+  - the root-owned launcher with `umask 002`;
+  - a sudoers rule allowing only the launcher and `id -u`;
+  - the node policy (`aiLauncher` with `uidProbe`, `credentialFile`, `worktreeGid`, the 2770 work root);
+  - the `fleet-ai` Claude login;
+  - PAT storage;
+  - the 16.10 verification list (must-fail and must-succeed commands, plus the refuse-to-start check);
+  - rotation, revocation and removal.
+  
+  Reviewing and running it is DG-B2. Writing it exposed O8B2-5.
+
+### O8B2-5 Per-turn CLI files and env readable by the AI user — READY
+- **Found:** while writing the runbook. With a launcher, the Claude CLI runs as `fleet-ai`, but the driver writes `--mcp-config` and `settings.json` 0600 into a `fleet-node` temp dir, so the CLI could not read them. `sudo` also resets the env, so profile variables (e.g. `CLAUDE_CONFIG_DIR`) and orchestrator variables would not arrive.
+- **Goal:**
+  - with `aiLauncher`, the driver writes the per-turn files into a 2770 `fleet-work` dir under the workspace root (group-readable 0640, removed after the turn);
+  - env reaches the CLI via an allowlisted `--preserve-env=<names>` list or a per-turn env file the launcher sources;
+  - the MCP bearer tokens in the config are still per-turn and revoked after (unchanged).
+- **AC:** a fake launcher that drops to another identity (simulated by checking the file modes, group and env it receives) can read both files; nothing is world-readable; files are removed after the turn.
+- **Security/compat:** without `aiLauncher`, nothing changes.
+
 
 ## Gated
 
