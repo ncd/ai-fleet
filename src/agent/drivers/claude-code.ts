@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, lchown, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { parseRateLimit } from '../../shared/quota.ts';
@@ -75,19 +75,54 @@ export interface ClaudeCodeDriverOptions {
   extraArgs?: string[];
   /** Optional raw stream-json tap (diagnostics / fixture capture). */
   onRawLine?: (sessionId: string, line: string) => void;
+  /**
+   * O8b2-5: the CLI runs as another OS user through a launcher (D19). Per-turn files go into a
+   * group-readable dir under `root` (group `gid`), the env travels in a file named by the first
+   * launcher argument `--fleet-env=<file>`, and new workspaces are shared with the group (2770).
+   */
+  isolation?: { root: string; gid: number; launcherArgc: number };
 }
+
+/** Env names the launcher may export from the per-turn env file (A-17). */
+export const LAUNCHER_ENV_NAMES = /^(CLAUDE_CONFIG_DIR|CLAUDE_CODE_[A-Z0-9_]+|ANTHROPIC_BASE_URL|ANTHROPIC_AUTH_TOKEN|NO_COLOR|LANG)$/;
 
 export class ClaudeCodeDriver implements SessionDriver {
   bin: string;
   binArgs: string[];
   extraArgs: string[];
   onRawLine?: (sessionId: string, line: string) => void;
+  isolation?: { root: string; gid: number; launcherArgc: number };
 
   constructor(opts: ClaudeCodeDriverOptions = {}) {
     this.bin = opts.bin ?? 'claude';
     this.binArgs = opts.binArgs ?? [];
     this.extraArgs = opts.extraArgs ?? [];
     this.onRawLine = opts.onRawLine;
+    this.isolation = opts.isolation;
+  }
+
+  /** A per-turn dir: private (0700) normally; group-readable (2750, gid) for an isolated CLI. */
+  private async turnDir(): Promise<string> {
+    const iso = this.isolation;
+    if (!iso) return mkdtemp(path.join(tmpdir(), 'fleet-mcp-'));
+    if (await mkdir(iso.root, { recursive: true, mode: 0o700 })) {
+      // A missing workspace root is created shared with the AI user's group (as the runbook sets it up).
+      await lchown(iso.root, process.getuid?.() ?? -1, iso.gid);
+      await chmod(iso.root, 0o2770);
+    }
+    const d = await mkdtemp(path.join(iso.root, '.fleet-turn-'));
+    await lchown(d, process.getuid?.() ?? -1, iso.gid);
+    await chmod(d, 0o2750);
+    return d;
+  }
+
+  /** Write a per-turn file: 0600 normally; 0640 with the shared group for an isolated CLI. */
+  private async turnFile(file: string, content: string): Promise<void> {
+    await writeFile(file, content, { mode: this.isolation ? 0o640 : 0o600 });
+    if (this.isolation) {
+      await lchown(file, process.getuid?.() ?? -1, this.isolation.gid);
+      await chmod(file, 0o640);
+    }
   }
 
   async run(ctx: DriverContext): Promise<DriverOutcome> {
@@ -101,7 +136,7 @@ export class ClaudeCodeDriver implements SessionDriver {
     let tmp: string | null = null;
     if (ctx.mcp || ctx.fleet) {
       // Tokens go into a 0600 file in a private temp dir (never argv), deleted after the turn.
-      tmp = await mkdtemp(path.join(tmpdir(), 'fleet-mcp-'));
+      tmp = await this.turnDir();
       const file = path.join(tmp, 'mcp.json');
       const servers: Record<string, unknown> = {};
       const allowed: string[] = [];
@@ -113,11 +148,11 @@ export class ClaudeCodeDriver implements SessionDriver {
         servers[FLEET_MCP_SERVER] = { type: 'http', url: ctx.fleet.url, headers: { Authorization: `Bearer ${ctx.fleet.token}` } };
         allowed.push(...ctx.fleet.tools.map((t) => `mcp__${FLEET_MCP_SERVER}__${t}`));
       }
-      await writeFile(file, JSON.stringify({ mcpServers: servers }), { mode: 0o600 });
+      await this.turnFile(file, JSON.stringify({ mcpServers: servers }));
       // Orchestrator: no local tools at all, only the AI Fleet MCP tools below (G1 condition).
       if (ctx.fleet) {
         const settingsFile = path.join(tmp, 'settings.json');
-        await writeFile(settingsFile, JSON.stringify(ORCHESTRATOR_SETTINGS), { mode: 0o600 });
+        await this.turnFile(settingsFile, JSON.stringify(ORCHESTRATOR_SETTINGS));
         // A bare tool name in --disallowedTools removes it from the model's context (docs).
         args.push(...ORCHESTRATOR_LOCKDOWN_ARGS, '--settings', settingsFile, '--disallowedTools', ...ORCHESTRATOR_HIDDEN_NODE_TOOLS);
       }
@@ -127,14 +162,30 @@ export class ClaudeCodeDriver implements SessionDriver {
     }
 
     // The workspace may not exist yet (relative workspaces are created on first use).
-    await mkdir(ctx.spec.workspace, { recursive: true, mode: 0o700 });
+    const created = await mkdir(ctx.spec.workspace, { recursive: true, mode: 0o700 });
+    if (created && this.isolation) {
+      // O8b2-5: a new workspace is shared with the AI user's group (Git worktrees are shared by O8b2-3).
+      await lchown(ctx.spec.workspace, process.getuid?.() ?? -1, this.isolation.gid);
+      await chmod(ctx.spec.workspace, 0o2770);
+    }
     const env = scrubbedEnv(ctx.fleet ? { ...ctx.access.env, ...ORCHESTRATOR_ENV } : ctx.access.env);
     if (ctx.mode === 'hub_api' && !env.CLAUDE_CONFIG_DIR) {
       // Mode B: an empty, per-session config dir — no host login, settings, hooks or plugins.
       env.CLAUDE_CONFIG_DIR = path.join(ctx.spec.workspace, '.fleet-claude-config');
       await mkdir(env.CLAUDE_CONFIG_DIR, { recursive: true, mode: 0o700 });
     }
-    const child = spawn(this.bin, [...this.binArgs, ...args], { cwd: ctx.spec.workspace, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    // O8b2-5: an isolated CLI gets its env through a per-turn file (sudo resets the environment).
+    const launcherArgs: string[] = [];
+    if (this.isolation) {
+      tmp ??= await this.turnDir();
+      const lines = Object.entries(env).filter(([k, v]) => LAUNCHER_ENV_NAMES.test(k) && typeof v === 'string' && !/[\n\r\0]/.test(v)).map(([k, v]) => `${k}=${v}`);
+      const envFile = path.join(tmp, 'env');
+      await this.turnFile(envFile, lines.length ? `${lines.join('\n')}\n` : '');
+      launcherArgs.push(`--fleet-env=${envFile}`);
+    }
+    // `--fleet-env` goes right after the launcher's own argv, before the CLI's fixed arguments.
+    const n = this.isolation ? this.isolation.launcherArgc : this.binArgs.length;
+    const child = spawn(this.bin, [...this.binArgs.slice(0, n), ...launcherArgs, ...this.binArgs.slice(n), ...args], { cwd: ctx.spec.workspace, env, stdio: ['ignore', 'pipe', 'pipe'] });
     // A failed spawn (missing CLI, bad cwd…) must fail this session, never crash the agent.
     let spawnError: Error | null = null;
     child.on('error', (err) => { spawnError = err; });

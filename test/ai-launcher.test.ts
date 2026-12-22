@@ -17,7 +17,8 @@ describe('O8B2-1 AI launcher', () => {
   it('validates the launcher and composes argv without a shell', () => {
     assert.equal(checkAiLauncher(undefined), null);
     const l = checkAiLauncher({ command: ['/usr/bin/sudo', '-n', '-u', 'fleet-ai', '/usr/local/libexec/fleet-ai-launch'] });
-    assert.deepEqual(applyLauncher({ bin: 'claude', binArgs: ['--x'] }, l), { bin: '/usr/bin/sudo', binArgs: ['-n', '-u', 'fleet-ai', '/usr/local/libexec/fleet-ai-launch', 'claude', '--x'] });
+    assert.deepEqual(applyLauncher({ bin: 'claude', binArgs: ['--x'] }, l), { bin: '/usr/bin/sudo', binArgs: ['-n', '-u', 'fleet-ai', '/usr/local/libexec/fleet-ai-launch', '--x'] },
+      'the launcher is the CLI: the configured CLI path is not passed (A-17)');
     assert.deepEqual(applyLauncher({ bin: 'claude' }, null), { bin: 'claude', binArgs: [] }, 'default unchanged');
     for (const bad of [{ command: [] }, { command: ['sudo'] }, { command: ['/bin/x', 'a\nb'] }, { command: 'sudo -u x' as unknown as string[] }]) {
       assert.throws(() => checkAiLauncher(bad), /aiLauncher/, JSON.stringify(bad));
@@ -28,7 +29,7 @@ describe('O8B2-1 AI launcher', () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'launcher-'));
     const log = path.join(dir, 'launcher.log');
     const launcher = path.join(dir, 'launch.sh');
-    writeFileSync(launcher, `#!/bin/sh\nprintf '%s\\n' "$@" > "${log}"\nenv | cut -d= -f1 | sort > "${log}.env"\nexec "$@"\n`, { mode: 0o755 });
+    writeFileSync(launcher, `#!/bin/sh\nprintf '%s\\n' "$@" > "${log}"\nenv | cut -d= -f1 | sort > "${log}.env"\nexec "${process.execPath}" "$@"\n`, { mode: 0o755 });
     const f = await Fleet.create({ mode: 'node_subscription', nodes: [{ name: 'ai', claudeCode: [FAKE, 'hold'] }] });
     try {
       const d = f.agent('ai').opts.drivers['claude-code'] as ClaudeCodeDriver;
@@ -39,7 +40,7 @@ describe('O8B2-1 AI launcher', () => {
       const done = await f.waitFor(async () => { const t = await f.owner.call<any>('task_get', { taskId: orchestrator.id }); return ['completed', 'failed'].includes(t.status) ? t : null; }, 'orchestrator', 30_000);
       assert.equal(done.status, 'completed', done.error ?? '');
       const argv = readFileSync(log, 'utf8').split('\n');
-      assert.deepEqual(argv.slice(0, 3), [process.execPath, FAKE, 'pipeline'], 'the launcher received the CLI and its arguments');
+      assert.deepEqual(argv.slice(0, 2), [FAKE, 'pipeline'], 'the launcher received the CLI arguments');
       const envNames = readFileSync(`${log}.env`, 'utf8').split('\n');
       assert.ok(!envNames.includes('FLEET_TEST_SECRET_FOR_LAUNCHER'), 'the agent env is still scrubbed through the launcher');
       assert.throws(() => new NodeAgent({ ...f.agentOptions.get('ai')!, policy: { ...f.agentOptions.get('ai')!.policy, aiLauncher: { command: ['relative/launcher'] } } }), /absolute path/);
@@ -87,6 +88,45 @@ describe('O8B2-2 UID self-check', () => {
         policy: { ...base, workspaceRoots: [dir], git: { repos: [], credentialFile: token }, aiLauncher: { command: ['/usr/bin/env'], uidProbe: ['/usr/bin/id', '-u'] } } });
       await assert.rejects(a.start(), /agent's own OS user/);
     } finally {
+      await f.teardown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('O8B2-5 per-turn files and env for an isolated CLI', () => {
+  it('turn files are group-readable in a shared dir, env travels in a file, and everything is removed after the turn', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'iso-'));
+    const log = path.join(dir, 'launch.log');
+    const launcher = path.join(dir, 'launch.sh');
+    // Records what an isolated launcher sees, then drops --fleet-env and runs the (fake) CLI.
+    writeFileSync(launcher, [
+      '#!/bin/sh',
+      'envarg="$1"; shift',
+      `echo "$envarg" > "${log}"`,
+      'f="${envarg#--fleet-env=}"',
+      `cat "$f" >> "${log}"; ls -ln "$(dirname "$f")" >> "${log}"`,
+      `exec "${process.execPath}" "$@"`, ''].join('\n'), { mode: 0o755 });
+    const f = await Fleet.create({ mode: 'node_subscription', nodes: [{ name: 'ai', claudeCode: [FAKE, 'hold'] }] });
+    try {
+      const gid = process.getgid!();
+      const d = f.agent('ai').opts.drivers['claude-code'] as ClaudeCodeDriver;
+      Object.assign(d, applyLauncher({ bin: process.execPath, binArgs: [FAKE, 'pipeline'] }, checkAiLauncher({ command: [launcher], gid })), { isolation: { root: f.workspaceRoot, gid, launcherArgc: 0 } });
+      process.env.FLEET_TEST_SECRET_FOR_LAUNCHER = 'must-not-pass';
+      const { orchestrator } = await f.owner.call('orchestrate', { goal: 'sum', maxTasks: 5 });
+      const done = await f.waitFor(async () => { const t = await f.owner.call<any>('task_get', { taskId: orchestrator.id }); return ['completed', 'failed'].includes(t.status) ? t : null; }, 'orchestrator', 30_000);
+      assert.equal(done.status, 'completed', done.error ?? '');
+      const seen = readFileSync(log, 'utf8');
+      assert.match(seen, new RegExp(`^--fleet-env=${f.workspaceRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/\\.fleet-turn-[^/]+/env\\n`));
+      assert.match(seen, /CLAUDE_CODE_DISABLE_AUTO_MEMORY=1/, 'orchestrator env reaches the CLI');
+      assert.doesNotMatch(seen, /FLEET_TEST_SECRET_FOR_LAUNCHER|PATH=/, 'only allowlisted names');
+      for (const name of ['env', 'mcp.json', 'settings.json']) {
+        assert.match(seen, new RegExp(`-rw-r-----@?\\s+1\\s+\\d+\\s+${gid}\\s.*${name.replace('.', '\\.')}`), `${name}: 0640 with the shared group`);
+      }
+      const { readdirSync } = await import('node:fs');
+      assert.deepEqual(readdirSync(f.workspaceRoot).filter((n) => n.startsWith('.fleet-turn-')), [], 'turn dirs removed');
+    } finally {
+      delete process.env.FLEET_TEST_SECRET_FOR_LAUNCHER;
       await f.teardown();
       rmSync(dir, { recursive: true, force: true });
     }

@@ -27,7 +27,7 @@ export interface LocalPolicy {
    * "/usr/local/libexec/fleet-ai-launch"]`, so the AI runs as another OS user than the agent (which
    * holds the Git credential). No shell; the CLI and its arguments follow the launcher's argv.
    */
-  aiLauncher?: { command: string[]; uidProbe?: string[] };
+  aiLauncher?: { command: string[]; uidProbe?: string[]; gid?: number };
   git?: {
     repos: { repo: string; access: RepoAccess; remote?: string }[];
     /** O8c-2: a 0600 file with the node's Git token (D20), used only by the agent's fetch/push over https. */
@@ -108,6 +108,7 @@ export function isInsideRoots(workspace: string, roots: string[]): boolean {
 export function checkAiLauncher(l: LocalPolicy['aiLauncher']): string[] | null {
   if (l === undefined) return null;
   if (l?.uidProbe !== undefined) checkArgv(l.uidProbe, 'aiLauncher.uidProbe');
+  if (l?.gid !== undefined && (!Number.isInteger(l.gid) || l.gid < 0)) throw new Error('aiLauncher.gid must be a numeric group id');
   const cmd = l?.command;
   if (!Array.isArray(cmd) || !cmd.length || cmd.length > 16) throw new Error('aiLauncher.command must be a non-empty argv list');
   if (!cmd.every((a) => typeof a === 'string' && a.length > 0 && a.length <= 512 && !/[\0\n\r]/.test(a))) throw new Error('aiLauncher.command has an invalid argument');
@@ -115,10 +116,13 @@ export function checkAiLauncher(l: LocalPolicy['aiLauncher']): string[] | null {
   return [...cmd];
 }
 
-/** The CLI invocation through the launcher: launcher argv, then the CLI program and its fixed arguments. */
+/**
+ * The CLI invocation through the launcher (A-17): the launcher IS the CLI (it execs a fixed program,
+ * e.g. /opt/homebrew/bin/claude), so the configured CLI path is not passed; its fixed arguments are.
+ */
 export function applyLauncher(cli: { bin: string; binArgs?: string[] }, launcher: string[] | null): { bin: string; binArgs: string[] } {
   if (!launcher) return { bin: cli.bin, binArgs: [...(cli.binArgs ?? [])] };
-  return { bin: launcher[0]!, binArgs: [...launcher.slice(1), cli.bin, ...(cli.binArgs ?? [])] };
+  return { bin: launcher[0]!, binArgs: [...launcher.slice(1), ...(cli.binArgs ?? [])] };
 }
 
 function checkArgv(cmd: unknown, what: string): string[] {

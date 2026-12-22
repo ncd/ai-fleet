@@ -84,8 +84,8 @@ No task may:
 | O8B2-1 | AI launcher (run AI CLI as another user) | DONE (`7c8b9c7`) |
 | O8B2-2 | UID self-check, fail closed | DONE (`3d08fe2`) |
 | O8B2-3 | Worktree permissions for two users | DONE (`9d76ae7`) |
-| O8B2-4 | Setup and rotation runbook | DONE |
-| O8B2-5 | Per-turn CLI files and env readable by the AI user | READY |
+| O8B2-4 | Setup and rotation runbook | DONE (`abe2d3f`) |
+| O8B2-5 | Per-turn CLI files and env readable by the AI user | DONE |
 | G2-RO | Real GitHub, read-only | NEEDS_OWNER_DECISION(DG-G2RO) |
 | O8B2-S | Real macOS users on the Mac | NEEDS_OWNER_DECISION(DG-B2) |
 | G2 | Real GitHub, write-enabled | NEEDS_OWNER_DECISION(DG-G2) |
@@ -1002,7 +1002,7 @@ All against the fake API.
   
   Reviewing and running it is DG-B2. Writing it exposed O8B2-5.
 
-### O8B2-5 Per-turn CLI files and env readable by the AI user — READY
+### O8B2-5 Per-turn CLI files and env readable by the AI user — DONE
 - **Found:** while writing the runbook. With a launcher, the Claude CLI runs as `fleet-ai`, but the driver writes `--mcp-config` and `settings.json` 0600 into a `fleet-node` temp dir, so the CLI could not read them. `sudo` also resets the env, so profile variables (e.g. `CLAUDE_CONFIG_DIR`) and orchestrator variables would not arrive.
 - **Goal:**
   - with `aiLauncher`, the driver writes the per-turn files into a 2770 `fleet-work` dir under the workspace root (group-readable 0640, removed after the turn);
@@ -1010,6 +1010,21 @@ All against the fake API.
   - the MCP bearer tokens in the config are still per-turn and revoked after (unchanged).
 - **AC:** a fake launcher that drops to another identity (simulated by checking the file modes, group and env it receives) can read both files; nothing is world-readable; files are removed after the turn.
 - **Security/compat:** without `aiLauncher`, nothing changes.
+- **Result** (A-17):
+  - **Fixed an O8B2-1 bug:** `applyLauncher` passed the CLI path to the launcher, but the runbook launcher execs a fixed program. The launcher now *is* the CLI: `launcher… [--fleet-env=<file>] <CLI fixed args> <turn args>`.
+  - `ClaudeCodeDriver.isolation {root, gid, launcherArgc}`, set by `main.ts` when `aiLauncher.gid` is configured:
+    - per-turn files (`mcp.json`, `settings.json`, `env`) go into `<root>/.fleet-turn-*`: 2750, `lchown` to the group, files 0640, removed after the turn; a missing root is created 2770;
+    - the env file holds only allowlisted names (`CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_*`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `NO_COLOR`, `LANG`);
+    - `--fleet-env=<file>` is inserted right after the launcher's own argv;
+    - new non-Git workspaces are 2770 with the group.
+  - Without a launcher and gid, nothing changes.
+  - The runbook launcher parses `--fleet-env` and exports allowlisted names only. The policy example gains `gid`, and the gap note is removed.
+  - *Evidence:* a real orchestrator turn through a recording launcher:
+    - the first argument is `--fleet-env=<root>/.fleet-turn-*/env`;
+    - the env holds `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` and `LANG` only (no canary, no PATH);
+    - `env`, `mcp.json` and `settings.json` are 0640 with the shared gid;
+    - the turn dir is gone afterwards.
+    - Default suite 256/256 ×2; ext 23 + 1 skip.
 
 
 ## Gated

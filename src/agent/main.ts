@@ -56,7 +56,10 @@ const cfg = JSON.parse(readFileSync(configPath, 'utf8')) as AgentConfig;
 // O8b2-1: AI CLIs (sessions and login probes) run through the policy's launcher, if any.
 const claudeCli = (() => {
   const raw = cfg.drivers?.['claude-code'] ?? {};
-  return { ...raw, ...applyLauncher({ bin: raw.bin ?? 'claude', binArgs: raw.binArgs }, checkAiLauncher(cfg.policy.aiLauncher)) };
+  const launcher = checkAiLauncher(cfg.policy.aiLauncher);
+  const gid = cfg.policy.aiLauncher?.gid;
+  return { ...raw, ...applyLauncher({ bin: raw.bin ?? 'claude', binArgs: raw.binArgs }, launcher),
+    ...(launcher && gid !== undefined ? { isolation: { root: expand(cfg.policy.workspaceRoots[0]!), gid, launcherArgc: launcher.length - 1 } } : {}) };
 })();
 const profileEnv = (a: LocalAccount) => Object.fromEntries(Object.entries(a.env ?? {}).map(([k, v]) => [k, expandPath(v)]));
 function expandPath(p: string): string { return p.startsWith('~/') ? path.join(homedir(), p.slice(2)) : p; }

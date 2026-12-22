@@ -29,8 +29,17 @@ The agent (as `fleet-node`) starts AI CLIs only through one fixed command. There
 
 ```sh
 #!/bin/sh
-# AI Fleet launcher: runs the Claude CLI as fleet-ai with a fixed program path.
+# AI Fleet launcher: runs the Claude CLI as fleet-ai. The launcher IS the CLI (A-17): the agent
+# passes only the CLI's arguments, preceded by --fleet-env=<file> for sessions.
 umask 002                      # files the AI creates stay group-writable in fleet-work worktrees
+case "$1" in
+  --fleet-env=*)
+    f="${1#--fleet-env=}"; shift
+    # Export only allowlisted names; the file is written by the agent for this turn (0640, fleet-work).
+    while IFS='=' read -r k v; do
+      case "$k" in CLAUDE_CONFIG_DIR|CLAUDE_CODE_*|ANTHROPIC_BASE_URL|ANTHROPIC_AUTH_TOKEN|NO_COLOR|LANG) export "$k=$v" ;; esac
+    done < "$f" ;;
+esac
 exec /opt/homebrew/bin/claude "$@"
 ```
 
@@ -51,7 +60,8 @@ The second program, `/usr/bin/id -u`, is the UID probe (O8B2-2). Nothing else is
   "workspaceRoots": ["/Users/Shared/ai-fleet/work"],
   "aiLauncher": {
     "command": ["/usr/bin/sudo", "-n", "-u", "fleet-ai", "/usr/local/libexec/fleet-ai-launch"],
-    "uidProbe": ["/usr/bin/sudo", "-n", "-u", "fleet-ai", "/usr/bin/id", "-u"]
+    "uidProbe": ["/usr/bin/sudo", "-n", "-u", "fleet-ai", "/usr/bin/id", "-u"],
+    "gid": 501
   },
   "git": {
     "credentialFile": "/Users/fleet-node/.config/ai-fleet/github-token",
@@ -62,6 +72,7 @@ The second program, `/usr/bin/id -u`, is the UID probe (O8B2-2). Nothing else is
 ```
 
 - `/Users/Shared/ai-fleet/work`: owner `fleet-node`, group `fleet-work`, mode `2770`.
+- `aiLauncher.gid` is the `fleet-work` gid. With it, the per-turn files the CLI reads (`--mcp-config`, `settings.json` and the env file) go into a `.fleet-turn-*` dir under the first workspace root (2750, 0640 files, removed after the turn), and new non-Git workspaces are 2770 (O8B2-5).
 - The agent refuses to start if the probe prints its own UID, fails, or is missing while a credential is configured (O8B2-2).
 - New worktrees get group `fleet-work` with 2770 directories. Caches stay `0700` under `fleet-node`'s state dir (O8B2-3).
 
@@ -118,6 +129,6 @@ Then start the agent as `fleet-node`: it must start (the probe passes). Temporar
 - **Suspected exposure:** revoke the PAT in GitHub first, then stop the agent and rotate. Check the repo's ruleset and recent pushes.
 - **Remove isolation** (only together with removing the PAT): delete `/etc/sudoers.d/ai-fleet` and the launcher, then remove `aiLauncher` and `credentialFile` from the policy.
 
-## 8. Known gaps tracked in the backlog
+## 8. Notes
 
-- **O8B2-5:** when the AI runs as `fleet-ai`, the files the CLI must read are written by the agent as `fleet-node` 0600 in a private temp dir. These are the per-turn `--mcp-config` and `settings.json`. Until O8B2-5 lands, an isolated node cannot run orchestrator turns or the node MCP, and the session env (profile variables) does not pass through `sudo`. Do not enable isolation for orchestrator nodes before O8B2-5.
+- The login probe runs `claude auth status` through the launcher without an env file, so `fleet-ai` uses its own default Claude config. A node account's `env` (e.g. `CLAUDE_CONFIG_DIR`) applies to sessions only.
