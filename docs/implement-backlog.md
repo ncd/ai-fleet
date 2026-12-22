@@ -1147,12 +1147,13 @@ All against the fake API.
       - Round 2: the revocation query could rewrite finished tasks; the start drop could mislabel a started session, and was not in a transaction.
       - All fixed with tests.
     - **Not covered (owner to confirm scope):** D23 gates dispatch only. A quota-paused publishing session that auto-resumes, a running session, and an attempt assigned before the gate closed but not yet delivered are not stopped by D23. Scope revocation does cover running and assigned attempts.
-  - **T14:**
-    - Partial pass: scope refreshed at 13:21:40 (≤ 10 min); a new task on the removed repo was refused.
-    - **Fail:** the waiting attempt ran (G2RO-F3).
-    - Restore of the installation pending (owner).
+  - **T14 PASS on re-run (2026-12-22, after `6b24054`):**
+    - A waiting attempt on a removed repo stayed queued with the scope reason; the node came online and assigned nothing.
+    - New tasks were refused.
+    - After the restore, the same task ran.
+    - The refresh cadence (10 min) is stretched by host sleep. The ops runbook already asks for the Hub to run as a service; a sleeping laptop delays every GitHub check.
   - **T12 = DEFERRED_BY_OWNER** (2026-12-22): not PASS. No rotation or replacement of any credential in G2-ro.
-  - **G2RO-T-pending:** T13; the T14 restore (bypass toggle, key rotation, a runtime key break, an installation scope change).
+  - **G2RO-T-pending:** T13 (bypass toggle, key rotation, a runtime key break, an installation scope change).
   - **G2RO-H1** (hardening, after G2-ro): limit installation tokens to the job's repositories (`repositories` in the token request). Backlog, not MVP.
 - **O8B2-S** — NEEDS_OWNER_DECISION(DG-B2).
 - **G2** — NEEDS_OWNER_DECISION(DG-G2).
