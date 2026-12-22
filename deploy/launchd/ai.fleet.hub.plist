@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- AI Fleet Hub (template). Replace the placeholders, then see docs/runbook-operations.md.
+     No secrets here: the master key and the owner token live in FLEET_DATA_DIR (0600). -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>ai.fleet.hub</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__NODE__</string>
+    <string>--disable-warning=ExperimentalWarning</string>
+    <string>__REPO__/src/hub/main.ts</string>
+  </array>
+  <key>WorkingDirectory</key><string>__REPO__</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>FLEET_HUB_HOST</key><string>__TAILSCALE_IP__</string>
+    <key>FLEET_HUB_PORT</key><string>7700</string>
+    <key>FLEET_DATA_DIR</key><string>__DATA_DIR__</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>Umask</key><integer>63</integer>
+  <key>StandardOutPath</key><string>__LOG_DIR__/hub.log</string>
+  <key>StandardErrorPath</key><string>__LOG_DIR__/hub.err.log</string>
+</dict>
+</plist>

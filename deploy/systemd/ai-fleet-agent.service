@@ -1,0 +1,21 @@
+# AI Fleet Native Agent (template). No secrets here: the node token is in the token file (0600).
+[Unit]
+Description=AI Fleet Native Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__AGENT_USER__
+WorkingDirectory=__REPO__
+ExecStart=__NODE__ --disable-warning=ExperimentalWarning __REPO__/src/agent/main.ts __AGENT_CONFIG__
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=15
+KillSignal=SIGTERM
+UMask=0077
+# No NoNewPrivileges=: an agent with an aiLauncher uses sudo to run the AI as another user (O8b2).
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

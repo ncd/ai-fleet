@@ -91,8 +91,8 @@ No task may:
 | G2 | Real GitHub, write-enabled | NEEDS_OWNER_DECISION(DG-G2) |
 | O9-1…4 | Stats | NEEDS_OWNER_DECISION(DG-O9) |
 | P1 | Hub doctor | DONE (`b970864`) |
-| P2 | Service units and runbook | READY |
-| P3 | Backup, restore and retention | DONE |
+| P2 | Service units and runbook | DONE |
+| P3 | Backup, restore and retention | DONE (`b4886b3`) |
 | P4 | Web Push notifications | NEEDS_OWNER_DECISION(DG-P4) |
 
 ---
@@ -1069,10 +1069,24 @@ The plan is in plan-o9-stats.md:
     - A manual run on this machine is clean. Default suite 259/259.
   - The GitHub line changes when O8D-10b lands.
 
-### P2 Service units and runbook — READY
+### P2 Service units and runbook — DONE
 - **Goal:** launchd plists and systemd units (templates) for the Hub and the agent, plus `docs/runbook-operations.md` (install, upgrade, logs, rotate tokens).
 - **AC:** templates are validated by a test (well-formed plist/unit, no secrets inline).
 - **Note:** installing them is an owner action.
+- **Result:**
+  - `deploy/launchd/ai.fleet.{hub,agent}.plist` and `deploy/systemd/ai-fleet-{hub,agent}.service`: placeholders only, no secrets, umask 077, restart on failure.
+    - The Hub binds `__TAILSCALE_IP__`.
+    - The systemd Hub runs `doctor` as `ExecStartPre`.
+    - The agent unit has no `NoNewPrivileges`, because the O8b2 launcher uses sudo.
+  - `docs/runbook-operations.md`: placeholders, doctor first, install (LaunchAgents/LaunchDaemons, systemd), first-start bootstrap, upgrade, logs and health, backup/restore/retention, and rotating node/owner tokens, the PAT and the master key.
+  - *Evidence:* `test/deploy-templates.test.ts`:
+    - `plutil -lint` OK;
+    - unit sections present;
+    - no secret or assignment patterns, no `0.0.0.0`, no personal paths;
+    - every placeholder is documented;
+    - doctor gates the Hub;
+    - the agent keeps sudo possible.
+    - Default suite 264/264.
 
 ### P3 Backup, restore and retention — DONE
 - **Goal:**

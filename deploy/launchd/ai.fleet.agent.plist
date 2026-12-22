@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- AI Fleet Native Agent (template). Runs as the fleet-node user when OS-user isolation is set up
+     (docs/runbook-macos-isolation.md). No secrets here: the node token is in the token file (0600). -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>ai.fleet.agent</string>
+  <key>UserName</key><string>__AGENT_USER__</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__NODE__</string>
+    <string>--disable-warning=ExperimentalWarning</string>
+    <string>__REPO__/src/agent/main.ts</string>
+    <string>__AGENT_CONFIG__</string>
+  </array>
+  <key>WorkingDirectory</key><string>__REPO__</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>ExitTimeOut</key><integer>15</integer>
+  <key>Umask</key><integer>63</integer>
+  <key>StandardOutPath</key><string>__LOG_DIR__/agent.log</string>
+  <key>StandardErrorPath</key><string>__LOG_DIR__/agent.err.log</string>
+</dict>
+</plist>

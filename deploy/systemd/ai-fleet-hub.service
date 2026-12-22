@@ -1,0 +1,27 @@
+# AI Fleet Hub (template). Replace the placeholders, then see docs/runbook-operations.md.
+# No secrets here: the master key and the owner token live in FLEET_DATA_DIR (0600).
+[Unit]
+Description=AI Fleet Hub
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__HUB_USER__
+WorkingDirectory=__REPO__
+Environment=FLEET_HUB_HOST=__TAILSCALE_IP__
+Environment=FLEET_HUB_PORT=7700
+Environment=FLEET_DATA_DIR=__DATA_DIR__
+ExecStartPre=__NODE__ --disable-warning=ExperimentalWarning __REPO__/src/hub/main.ts doctor
+ExecStart=__NODE__ --disable-warning=ExperimentalWarning __REPO__/src/hub/main.ts
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=__DATA_DIR__
+
+[Install]
+WantedBy=multi-user.target
