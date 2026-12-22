@@ -94,11 +94,11 @@ P1 ─ P2 ─ P3 (independent) ;  P4 push notifications [DG-P4]
 | Group | Tasks | State |
 |---|---|---|
 | GitHub read integration | O8D-2a → O8D-3 → O8D-4 → O8D-5 → O8D-8 → O8D-9; O8D-6; O8D-7; O8D-10a | **Done** |
-| Key storage and wiring | O8D-2b → O8D-10b → O8H-2 | O8D-2b, O8D-10b **Done** (DG-KEY = B); O8H-2 READY |
+| Key storage and wiring | O8D-2b → O8D-10b → O8H-2 | **Done** (DG-KEY = B) |
 | Git dependencies, orchestrator | O8E-1 → O8E-2 | **Done** |
 | Review and merge | O8F-1 → O8F-2 | **Done** |
 | PWA Git state | O8G-1 → O8G-2 | **Done** |
-| MVP acceptance | O8H-1 e2e **Done**; O8H-2 live-demo step READY | |
+| MVP acceptance | O8H-1 e2e and O8H-2 live-demo Git step **Done** (`demo:live --check` 8/8) | |
 | Isolation (code) | O8B2-1…5 | **Done** |
 | Docker deploy key | O8C-2b | **Done** |
 | Operations | P1, P2, P3 | **Done** |

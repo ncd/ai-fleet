@@ -1,4 +1,4 @@
-// The 7-step LIVE demo, driven through the real PWA in headless Chrome (CDP, no dependencies).
+// The 8-step LIVE demo, driven through the real PWA in headless Chrome (CDP, no dependencies).
 // Usage: FLEET_TOKEN=… node scripts/ui-check/live-demo.mjs <hub-app-url> <evidence-dir>
 // Real Hub + real agents (Mac process + Docker container) + real python3. The token is typed into
 // the sign-in form and never printed. Docker commands are async (never block anything).
@@ -145,8 +145,34 @@ await step(7, 'Node, session and event history in the PWA', async () => {
   return { nodeHistory: history, tasks };
 });
 
+await step(8, 'Git: a task publishes a branch, the Hub verifies it on (fake) GitHub, review in the Inbox, merge recorded', async () => {
+  const repo = process.env.FLEET_DEMO_GIT_REPO ?? 'github.com/acme/app';
+  const job = await call('job_create', { title: 'Git demo: add notes', allowedRepos: [repo] });
+  const task = await call('task_create', { jobId: job.id, title: 'Add NOTES.md', kind: 'execution', spec: { prompt: 'write NOTES.md\n<<<\n# Notes\nWritten by a fleet task.\n>>>\n' }, git: { repo, baseRef: 'main', publish: 'branch' } });
+  await go(`#/jobs/${job.id}`);
+  // Node claims are shown as unverified; the line turns green only when the Hub found the commit on GitHub.
+  await waitEval(`return !!document.querySelector('[data-git="remote_published"]')`, 'verified on GitHub', 90000);
+  const t = await call('task_get', { taskId: task.id });
+  if (!t.git.verified || t.git.remoteHeadSha !== t.git.headSha) throw new Error(`git ${JSON.stringify(t.git)}`);
+  await ev(`document.querySelector('[data-live="git-details"]').click(); return true`);
+  await waitEval(`return document.querySelector('[data-git-details]')?.innerText.includes('NOTES.md')`, 'diff from GitHub lists NOTES.md');
+  await shot('8-git-verified');
+  await go('#/inbox');
+  await waitEval(`return !!document.querySelector('form[data-approval] [data-git-links]')`, 'review with SHA-bound links in the Inbox', 30000);
+  const compare = await ev(`return document.querySelector('form[data-approval] [data-git-links] a').href`);
+  if (!compare.endsWith(`${t.git.diffBaseSha}...${t.git.remoteHeadSha}`)) throw new Error(`compare link ${compare}`);
+  await shot('8-git-review');
+  await ev(`const f = document.querySelector('form[data-approval]'); f.querySelector('input[name=choice]').checked = true; f.querySelector('[data-live="answer"]').click(); return true`);
+  // The demo plays the owner merging on GitHub; the Hub must find the merge on its own.
+  await go(`#/jobs/${job.id}`);
+  await waitEval(`return !!document.querySelector('[data-git="merged"]')`, 'merged (verified on GitHub)', 90000);
+  const m = await call('task_get', { taskId: task.id });
+  await shot('8-git-merged');
+  return { repo, branch: m.git.branch, verifiedSha: t.git.remoteHeadSha.slice(0, 7), reviewedSha: m.git.reviewedSha?.slice(0, 7), mergeSha: m.git.mergeSha?.slice(0, 7), state: m.git.state };
+});
+
 writeFileSync(path.join(outDir, 'evidence.json'), JSON.stringify(evidence, null, 2));
 const failed = Object.values(evidence).filter((e) => !e.ok).length;
-console.log(`\n${7 - failed}/7 steps passed · ${jsErrors.length ? `JS errors: ${jsErrors.join(' | ')}` : 'no JS errors'} · evidence: ${outDir}`);
+console.log(`\n${8 - failed}/8 steps passed · ${jsErrors.length ? `JS errors: ${jsErrors.join(' | ')}` : 'no JS errors'} · evidence: ${outDir}`);
 ws.close(); chrome.kill();
 process.exit(failed || jsErrors.length ? 1 : 0);

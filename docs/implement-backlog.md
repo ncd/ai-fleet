@@ -80,7 +80,8 @@ No task may:
 | O8G-1 | PWA Git state on the job page | DONE (`4611e66`) |
 | O8G-2 | Diff and CI from GitHub in the PWA | DONE (`7ee564b`) |
 | O8H-1 | MVP Git flow end to end (fake GitHub) | DONE (`97f55fe`) |
-| O8H-2 | Live demo: Git step on the fake GitHub (headless Chrome) | READY |
+| O8H-2 | Live demo: Git step on the fake GitHub (headless Chrome) | DONE |
+| T-4 | PWA job page: "up to undefined tasks" on direct jobs; Hub reviews labelled as the orchestrator's question | READY |
 | O8B2-1 | AI launcher (run AI CLI as another user) | DONE (`7c8b9c7`) |
 | O8B2-2 | UID self-check, fail closed | DONE (`3d08fe2`) |
 | O8B2-3 | Worktree permissions for two users | DONE (`9d76ae7`) |
@@ -963,11 +964,32 @@ All against the fake API.
   A, never reviewed, stays `remote_published`. Every step is in the audit trail: `git.base_resolved`, `git.remote_published`, `git.base_from_dependency`, `git.review_requested`, `git.reviewed`, `git.merged`. The integration schedulers are stood in by a loop (O8D-10 wires the real ones). Default suite 247/247 ×2.
 - **Split:** O8H-2, the `demo:live` Git step. It needs the integration wired in `hub main` (O8D-10), so it is BLOCKED behind DG-KEY.
 
-### O8H-2 Live demo Git step — READY
+### O8H-2 Live demo Git step — DONE
 - **Goal:** `demo:live` gains a step that runs the O8H-1 flow against a fake GitHub started by the demo, and checks the job page (Git line, links, Diff & CI panel) in headless Chrome.
 - **AC:** `demo:live --check` passes with the new step; no real GitHub, credentials or AI.
+- **Result:**
+  - `scripts/demo-live.ts` starts a local git daemon with `acme/app` and a fake GitHub API over it (installation 77, a D23-compliant `main` ruleset).
+  - It writes a throwaway App key into `.fleet-demo/github/app.pem` (0700/0600) and starts the Hub with `FLEET_GITHUB_*`. This is the production path of O8D-2b/O8D-10b, not a test hook.
+  - `mac-1` gets a `push-fleet` policy for the repo over the daemon.
+  - A watcher plays the owner merging on GitHub once a branch is `reviewed` (fast-forward `main` plus a merged PR); the Hub must find the merge on its own.
+  - Step 8 in `scripts/ui-check/live-demo.mjs`:
+    1. a task writes `NOTES.md` and publishes;
+    2. the job page turns "verified on GitHub" only after the Hub's check;
+    3. "Diff & CI from GitHub" lists `NOTES.md`;
+    4. the Inbox review carries the SHA-bound compare link and is approved in the PWA;
+    5. the job page shows `merged`, with verified = reviewed = merge SHA.
+- **Evidence:** `demo:live --check` **8/8**, no JS errors (step 8 in 18 s); no leftover git daemon or `fleet-*` container.
 
 ## O8b2 — OS-user isolation (D19)
+
+### T-4 PWA wording on direct jobs and Hub reviews — READY
+- **Found in:** the O8H-2 screenshot.
+  - A job created without an orchestrator shows "up to undefined tasks".
+  - The notice says "The orchestrator is waiting for you" even when the pending question is a Hub review (`hub:review`).
+- **AC:**
+  - no "undefined" in the job header;
+  - the notice names reviews as reviews;
+  - a UI unit test covers both.
 
 ### O8B2-1 AI launcher — DONE
 - **Goal:** local policy `aiLauncher: { user, command }`. The agent starts AI CLIs as `sudo -n -u <user> <command> <args>` (fixed command, no shell). The default is unchanged (same user).
