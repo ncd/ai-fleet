@@ -57,22 +57,25 @@ describe('O8H-1 MVP Git flow end to end', () => {
       assert.equal(done.a.git.state, 'remote_published');
       assert.equal(done.b.git.baseSha, done.a.git.remoteHeadSha, 'B built on A\'s verified head');
       assert.match(done.b.summary, /feature v1/);
-      await f.waitFor(async () => { await integration(); return (await tasks()).b.git.state === 'remote_published' || null; }, 'b verified', 20_000);
+      // T-6: B's verified SHAs come from this snapshot. `done` may predate B's verification.
+      const verified = await f.waitFor(async () => { await integration(); const t = await tasks(); return t.b.git.state === 'remote_published' ? t : null; }, 'b verified', 20_000);
+      const vb = verified.b.git;
+      assert.ok(vb.remoteHeadSha && vb.diffBaseSha);
       const orch = await f.waitFor(async () => { const x = await f.owner.call<any>('task_get', { taskId: orchestrator.id }); return x.status === 'completed' ? x : null; }, 'orchestrator', 30_000);
       assert.match(orch.summary, /git chain: a=completed, b=completed/);
 
       // The owner reviews B (it contains A) in the Inbox, then merges B's PR in GitHub.
       const reviews = (await f.owner.call<any[]>('approval_list', { jobId: job.id, status: 'pending' })).filter((r) => r.requestedBy === 'hub:review');
       const rb = reviews.find((r) => r.taskId === done.b.id);
-      assert.ok(rb && rb.git.links.compare.endsWith(`${done.b.git.diffBaseSha}...${done.b.git.remoteHeadSha}`));
+      assert.ok(rb && rb.git.links.compare.endsWith(`${vb.diffBaseSha}...${vb.remoteHeadSha}`));
       await f.owner.call('approval_answer', { approvalId: rb.id, choices: [rb.options[0].id] });
       assert.equal((await tasks()).b.git.state, 'reviewed');
       const bare = path.join(git.root, 'acme/app.git');
-      fixtureGit(bare, ['update-ref', 'refs/heads/main', done.b.git.remoteHeadSha]); // the owner's merge (fast-forward)
-      gh.addPull('acme/app', { number: 1, state: 'closed', title: 'b', head: { ref: done.b.git.branch, sha: done.b.git.remoteHeadSha }, base: { ref: 'main' },
-        merged_at: new Date().toISOString(), merge_commit_sha: done.b.git.remoteHeadSha });
+      fixtureGit(bare, ['update-ref', 'refs/heads/main', vb.remoteHeadSha]); // the owner's merge (fast-forward)
+      gh.addPull('acme/app', { number: 1, state: 'closed', title: 'b', head: { ref: vb.branch, sha: vb.remoteHeadSha }, base: { ref: 'main' },
+        merged_at: new Date().toISOString(), merge_commit_sha: vb.remoteHeadSha });
       const merged = await f.waitFor(async () => { await integration(); const t = await tasks(); return t.b.git.state === 'merged' ? t : null; }, 'merged', 20_000);
-      assert.equal(merged.b.git.mergeSha, done.b.git.remoteHeadSha);
+      assert.equal(merged.b.git.mergeSha, vb.remoteHeadSha);
       // A was never reviewed: it stays verified but not merged, even though main now contains it.
       assert.equal(merged.a.git.state, 'remote_published');
 
