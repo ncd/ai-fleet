@@ -89,9 +89,10 @@ describe('O8D-2a GitHub client and App auth', () => {
     const counting = client({ fetch: (async (...a: Parameters<typeof fetch>) => { inFlight++; max = Math.max(max, inFlight); try { return await realFetch(...a); } finally { inFlight--; } }) as typeof fetch });
     await Promise.all(Array.from({ length: 5 }, () => counting.get(repoPath('github.com/acme/app', 'commits', 'main'))));
     assert.equal(max, 1);
-    for (const p of ['repos/x', '/repos/../app', '/repos/a b', '/x#y']) await assert.rejects(c.get(p), code('bad_request'), p);
+    for (const p of ['repos/x', '/repos/../app', '/repos/%2e%2e/app', '/repos/./x', '/repos/a b', '/x#y']) await assert.rejects(c.get(p), code('bad_request'), p);
     assert.throws(() => repoPath('https://github.com/acme/app'), code('bad_request'));
     assert.equal(repoPath('github.com/Acme/App', 'git/ref/heads', 'fleet/x y'), '/repos/acme/app/git/ref/heads/fleet/x%20y');
+    assert.equal(repoPath('github.com/acme/app', 'compare', `${'a'.repeat(40)}...${'b'.repeat(40)}`), `/repos/acme/app/compare/${'a'.repeat(40)}...${'b'.repeat(40)}`);
     assert.throws(() => client({ appId: 'abc' }), code('bad_request'));
     assert.throws(() => client({ baseUrl: 'https://api.github.com/x' }), code('bad_request'));
   });

@@ -230,8 +230,9 @@ export class FakeGitHub {
       const ref = decodeURIComponent(m[1]!);
       const sha = await this.revParse(full, ref);
       if (!sha) return /^[0-9a-f]{7,64}$/.test(ref) ? send(422, { message: `No commit found for SHA: ${ref}` }) : notFound();
-      const [tree, parents, message] = (await this.git(full, ['show', '-s', '--format=%T%n%P%n%B', sha])).split('\n');
-      return send(200, { sha, commit: { tree: { sha: tree }, message: message ?? '' }, parents: (parents ?? '').split(' ').filter(Boolean).map((p) => ({ sha: p })) });
+      const [tree, parents, an, ae, cn, ce, message] = (await this.git(full, ['show', '-s', '--format=%T%n%P%n%an%n%ae%n%cn%n%ce%n%B', sha])).split('\n');
+      return send(200, { sha, commit: { tree: { sha: tree }, message: message ?? '', author: { name: an, email: ae }, committer: { name: cn, email: ce } },
+        parents: (parents ?? '').split(' ').filter(Boolean).map((p) => ({ sha: p })) });
     }
     if ((m = /^git\/ref\/heads\/(.+)$/.exec(rest))) {
       const branch = decodeURIComponent(m[1]!);

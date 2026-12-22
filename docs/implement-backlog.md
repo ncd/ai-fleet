@@ -60,21 +60,21 @@ No task may:
 | O8D-2b | App key storage on the Hub | NEEDS_OWNER_DECISION(DB migration vs key file) |
 | O8D-10 | Hub wiring: enable the integration when a key is configured | BLOCKED(O8D-2b, O8D-4) |
 | O8D-3 | Installation repo refresh | DONE (`87c8f26`) |
-| O8D-4 | `base_sha` resolution | DONE |
-| O8D-5 | Push verifier (D25) | READY |
+| O8D-4 | `base_sha` resolution | DONE (`baa8bab`) |
+| O8D-5 | Push verifier (D25) | DONE |
 | O8D-6 | Placement-time scope re-check and revocation | READY |
 | O8D-7 | Ruleset verification (D23) | READY |
-| O8D-8 | PR and CI polling | BLOCKED(O8D-5) |
+| O8D-8 | PR and CI polling | READY |
 | O8D-9 | Merge verification | BLOCKED(O8D-8) |
 | O8C-1 | Refspec guard and push | DONE (`0aabf30`) |
 | O8C-2 | Fleet credential helper and canary | DONE (`b04dbb5`) |
 | O8C-2b | Docker read-only deploy key for fetch (D21, `GIT_SSH_COMMAND`) | READY |
 | O8C-3 | Identity guard before push | DONE (`39e59a3`) |
-| O8E-1 | Dependencies by `remote_head_sha` | BLOCKED(O8D-5) |
+| O8E-1 | Dependencies by `remote_head_sha` | READY |
 | O8E-2 | Orchestrator brief and tools for Git | BLOCKED(O8E-1) |
-| O8F-1 | SHA-bound review approvals | BLOCKED(O8D-5) |
+| O8F-1 | SHA-bound review approvals | READY |
 | O8F-2 | Inbox compare / open-PR links | BLOCKED(O8F-1) |
-| O8G-1 | PWA Git state on the job page | BLOCKED(O8D-5) |
+| O8G-1 | PWA Git state on the job page | READY |
 | O8G-2 | Diff and CI from GitHub in the PWA | BLOCKED(O8G-1, O8D-8) |
 | O8H-1 | MVP Git flow end to end (fake GitHub) and live-demo step | BLOCKED(O8E-2, O8F-2, O8D-9) |
 | O8B2-1 | AI launcher (run AI CLI as another user) | READY |
@@ -650,7 +650,7 @@ All against the fake API.
     - `test/github-resolve.test.ts` 3/3; default suite 220/220.
   - *Follow-up (O8D-10):* the wait reason `GIT_BASE_WAIT` still says "not configured". With the integration on, it should say "resolving" or "retrying (code)".
 
-### O8D-5 Push verifier (D25) — READY
+### O8D-5 Push verifier (D25) — DONE
 - **Goal:** after `publish_claimed`, check at 5/15/45 s and then every 2 min. On evidence (ref exists, SHA equals head, base is an ancestor via compare `ahead|identical`, fleet author recorded for audit only) → `remote_published` with `remote_head_sha`, `diff_base_sha` and `verified_at`. After 10 min → `publish_unverified`, still checking every 15 min.
 - **Files:** `src/hub/github/verifier.ts` (new), `src/hub/hub.ts`.
 - **AC:**
@@ -665,6 +665,23 @@ All against the fake API.
   - 5xx, 403 and malformed JSON;
   - a forged claim stays unverified.
 
+- **Result:**
+  - `src/hub/github/verifier.ts` `PushVerifier.run(tenant, client)`:
+    - D25 schedule from the claim time (`updated_at`): 5/15/45 s, then every 2 min; `publish_unverified` every 15 min. A new head restarts the schedule.
+    - Evidence:
+      - `git/ref/heads/<branch>` equals `head_sha`;
+      - `compare base...head` is `ahead` or `identical`, with merge base = `base_sha` (a 404 = the base is not in the repo → not evidence);
+      - the commit author goes to audit only.
+    - → `remote_published` with `remote_head_sha`, `diff_base_sha`, `verified_at`, written with compare-and-set on state + head. Audits `git.remote_published` and `git.publish_unverified`.
+    - Missing evidence or errors go to `last_error` (a code). Only a **completed** check without evidence may time a claim out after 10 min; errors never move a state. A rate limit stops the run.
+  - The client's path guard was fixed to reject only `.`/`..` segments, including encoded ones, because compare's `a...b` was being refused.
+  - *Evidence:*
+    - a real push confirmed at exactly +5 s;
+    - the schedule `[5, 15, 45, 165, 285]` s, unverified at 10 min, then 15-minute checks;
+    - a 502 past 10 min keeps `publish_claimed`, and it recovers when GitHub answers;
+    - an unrelated base → `base_not_ancestor`;
+    - `test/github-verifier.test.ts` 3/3; default suite 223/223.
+
 ### O8D-6 Placement-time scope re-check and revocation — READY
 - **Goal:** MINOR-2 / A-10: re-validate job grant ∩ installation at placement; cancel running attempts whose repo left the scope.
 - **AC:** a queued attempt waits with the reason; a running one is cancelled and its claims refused; audited.
@@ -675,7 +692,7 @@ All against the fake API.
 - **AC:** all cases in 16.14 fail closed.
 - **Tests:** each 16.14 case.
 
-### O8D-8 PR and CI polling — BLOCKED(O8D-5)
+### O8D-8 PR and CI polling — READY
 - **Goal:** `pr_number`, `pr_state`, `ci_state` every 2 min while the job is open, every 15 min when inactive.
 - **Tests:** cadence on a fake clock; error injection.
 
@@ -687,7 +704,7 @@ All against the fake API.
 
 ## O8e — Git dependencies and orchestrator
 
-### O8E-1 Dependencies by `remote_head_sha` — BLOCKED(O8D-5)
+### O8E-1 Dependencies by `remote_head_sha` — READY
 - **Goal:** a dependent Git task on the same repo gets `base_sha` = the dependency's `remote_head_sha`. A dependency that is only `local_committed` (or `publish_unverified`) keeps it blocked, with a reason.
 - **AC:** D9 is preserved; a cross-repo dependency gives no base.
 - **Tests:** chain A→B; A unverified blocks B.
@@ -701,7 +718,7 @@ All against the fake API.
 
 ## O8f — Review and merge (D18)
 
-### O8F-1 SHA-bound review approvals — BLOCKED(O8D-5)
+### O8F-1 SHA-bound review approvals — READY
 - **Goal:** on `remote_published`, an Inbox approval "review" bound to `remote_head_sha`. Answering it sets `reviewed` and `reviewed_sha`; a branch move makes the review stale (→ `remote_published`).
 - **Tests:** stale on a move; a replayed answer is refused.
 
@@ -713,7 +730,7 @@ All against the fake API.
 
 ## O8g — PWA Git state
 
-### O8G-1 Job page Git state — BLOCKED(O8D-5)
+### O8G-1 Job page Git state — READY
 - **Goal:** per task:
   - repo and branch;
   - local (unverified) vs verified with time;

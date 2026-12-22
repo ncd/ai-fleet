@@ -75,7 +75,8 @@ export class GitHubClient {
 
   /** A GET on the installation's behalf, serialized with every other request of this client. */
   get<T>(path: string): Promise<GitHubResponse<T>> {
-    if (!path.startsWith('/') || path.includes('..') || /[\s#]/.test(path)) return Promise.reject(new GitHubError('bad_request', 'invalid API path'));
+    const segments = path.split('?')[0]!.split('/').map((x) => { try { return decodeURIComponent(x); } catch { return '..'; } });
+    if (!path.startsWith('/') || segments.some((x) => x === '..' || x === '.') || /[\s#]/.test(path)) return Promise.reject(new GitHubError('bad_request', 'invalid API path'));
     const run = this.queue.then(() => this.getNow<T>(path));
     this.queue = run.catch(() => undefined);
     return run;
