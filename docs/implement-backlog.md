@@ -85,13 +85,13 @@ No task may:
 | O8B2-2 | UID self-check, fail closed | DONE (`3d08fe2`) |
 | O8B2-3 | Worktree permissions for two users | DONE (`9d76ae7`) |
 | O8B2-4 | Setup and rotation runbook | DONE (`abe2d3f`) |
-| O8B2-5 | Per-turn CLI files and env readable by the AI user | DONE |
+| O8B2-5 | Per-turn CLI files and env readable by the AI user | DONE (`012bbe8`) |
 | G2-RO | Real GitHub, read-only | NEEDS_OWNER_DECISION(DG-G2RO) |
 | O8B2-S | Real macOS users on the Mac | NEEDS_OWNER_DECISION(DG-B2) |
 | G2 | Real GitHub, write-enabled | NEEDS_OWNER_DECISION(DG-G2) |
 | O9-1…4 | Stats | NEEDS_OWNER_DECISION(DG-O9) |
-| P1 | Hub doctor | READY |
-| P2 | Service units and runbook | BLOCKED(P1) |
+| P1 | Hub doctor | DONE |
+| P2 | Service units and runbook | READY |
 | P3 | Backup, restore and retention | READY |
 | P4 | Web Push notifications | NEEDS_OWNER_DECISION(DG-P4) |
 
@@ -1046,13 +1046,30 @@ The plan is in plan-o9-stats.md:
 
 ## Productization
 
-### P1 Hub doctor — READY
+### P1 Hub doctor — DONE
 - **Goal:** `npm run hub -- doctor`: warn on a non-loopback, non-tailnet bind; show the tailnet URL when `tailscale` is present; check the master key, the DB path permissions and the mode flags; warn when the node heartbeat timeout is below 10 s (T-1).
 - **Files:** `src/hub/doctor.ts` (new), `src/hub/main.ts`.
 - **AC:** `0.0.0.0` / a public bind is flagged; no network calls except the local `tailscale status --json` (optional).
 - **Tests:** unit tests for the bind classifier.
+- **Result:**
+  - `src/hub/doctor.ts`: `classifyBind` returns loopback, tailnet (100.64/10, `fd7a:115c:a1e0::/48`), private, any, public or hostname.
+  - `doctor(env)` checks:
+    - **bind:** ok for loopback or tailnet; warn for LAN or a hostname; crit for any or public;
+    - **port;**
+    - **files:** data dir 0700; `master.key` 0600 and 32 bytes; `hub.db`, `-wal`, `-shm` and `owner.token` 0600, owned by the Hub user, not symlinks;
+    - **flags:** node timeout < 10 s (T-1), mode B enabled, bootstrap email left set, missing UI dir;
+    - **GitHub:** the integration state.
+  - The optional local `tailscale status --json` gives the tailnet address and the `/app/` URL.
+  - CLI: `npm run hub -- doctor` runs before `main.ts` creates anything and exits 1 on any crit.
+  - *Evidence:* `test/doctor.test.ts`:
+    - 16 bind cases;
+    - perms, key length and flags;
+    - tailnet parsing;
+    - the CLI exits 1 for `0.0.0.0` and 0 for loopback, and creates no files.
+    - A manual run on this machine is clean. Default suite 259/259.
+  - The GitHub line changes when O8D-10b lands.
 
-### P2 Service units and runbook — BLOCKED(P1)
+### P2 Service units and runbook — READY
 - **Goal:** launchd plists and systemd units (templates) for the Hub and the agent, plus `docs/runbook-operations.md` (install, upgrade, logs, rotate tokens).
 - **AC:** templates are validated by a test (well-formed plist/unit, no secrets inline).
 - **Note:** installing them is an owner action.

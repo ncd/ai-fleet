@@ -8,11 +8,20 @@
  *   FLEET_NODE_TIMEOUT_MS / FLEET_LOST_AFTER_MS / FLEET_TICK_MS   optional timing overrides
  *   FLEET_UI_DIR                PWA directory served at /app/ (empty string disables)
  *   FLEET_EXT_HUB_API=1         enable the dormant mode B extension (Hub-owned API keys + gateway); off by default
+ * `doctor` (npm run hub -- doctor): check the configuration above without starting (P1).
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { Hub } from './hub.ts';
+
+// P1: `doctor` only reads the configuration (it creates nothing) and exits 1 on a critical finding.
+if (process.argv[2] === 'doctor') {
+  const { doctor, formatChecks, readTailscale } = await import('./doctor.ts');
+  const checks = doctor({ env: process.env, tailscale: await readTailscale() });
+  console.log(formatChecks(checks));
+  process.exit(checks.some((c) => c.level === 'crit') ? 1 : 0);
+}
 
 const dataDir = path.resolve(process.env.FLEET_DATA_DIR ?? '.fleet');
 mkdirSync(dataDir, { recursive: true, mode: 0o700 });
