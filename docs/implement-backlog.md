@@ -41,8 +41,8 @@ No task may:
 |---|---|---|
 | O8A | Contracts, schema, scope checks | DONE (`b85bcba`) |
 | O8A-R | Review fixes (fencing, refused claims, CAS, capability filter, baseRef) | DONE (`ba81375`) |
-| O8A-F1 | Precise node scope at `task_create` | READY (low) |
-| O8A-F2 | Migration test on a pre-O8a database | READY (low) |
+| O8A-F1 | Precise node scope at `task_create` | DONE |
+| O8A-F2 | Migration test on a pre-O8a database | DONE |
 | O8B-1 | Safe Git runner | DONE (`b454554`) |
 | T-1 | Flaky V3 test: graceful-stop state assertion under load | DONE (`e3224f3`) |
 | T-2 | Flaky O4 test: CLI cancel delayed by endpoint antivirus | DONE (`c911b72`) |
@@ -91,7 +91,7 @@ No task may:
 | G2 | Real GitHub, write-enabled | NEEDS_OWNER_DECISION(DG-G2) |
 | O9-1…4 | Stats | NEEDS_OWNER_DECISION(DG-O9) |
 | P1 | Hub doctor | DONE (`b970864`) |
-| P2 | Service units and runbook | DONE |
+| P2 | Service units and runbook | DONE (`fcbd041`) |
 | P3 | Backup, restore and retention | DONE (`b4886b3`) |
 | P4 | Web Push notifications | NEEDS_OWNER_DECISION(DG-P4) |
 
@@ -99,21 +99,28 @@ No task may:
 
 ## O8A follow-ups
 
-### O8A-F1 Precise node scope at `task_create` — READY (low)
+### O8A-F1 Precise node scope at `task_create` — DONE
 - **Goal:** the node scope used at `task_create` is limited to the nodes that could actually take the task, instead of every node in the tenant (O8a MINOR-1): respect the pin, the grant's `allowedNodeIds` and `requires.nodeIds`; offline nodes still count.
 - **Files:** `src/hub/hub.ts` (`nodeRepos`, `gitScopeGap`); `test/git-contracts.test.ts`.
 - **Deps:** —
 - **AC:** a repo allowed only on a node that the pin or grant excludes is refused with `node allowlist`.
 - **Tests:** a pinned node without the repo while another node has it → refused; a token with `allowedNodeIds` excluding the only Git node → refused.
 - **Security/compat:** stricter only; no API change.
+- **Result:** in `createTask`, the node scope is the pin ∩ the grant's `allowedNodeIds` ∩ `requires.nodeIds`; `nodeRepos(…, nodeIds)` filters to those nodes, and offline nodes still count. *Evidence:* pinned to a node without the repo → refused; pinned to the Git node, or unpinned → ok; a token whose nodes exclude the Git node → refused, with both → ok; an offline Git node still counts. Committed together with O8A-F2 (same test file).
 
-### O8A-F2 Migration test on a pre-O8a database — READY (low)
+### O8A-F2 Migration test on a pre-O8a database — DONE
 - **Goal:** prove that the additive migration works on a database created by the pre-O8a schema, with data in it (MINOR-7).
 - **Files:** `test/git-contracts.test.ts` (embedded fixture SQL copied from the `eef5ac5` schema).
 - **Deps:** —
 - **AC:** opening the old database adds both tables; existing jobs, tasks and tokens are unchanged.
 - **Tests:** as in the AC.
 - **Security/compat:** test only.
+- **Result:** `test/fixtures/store-pre-o8a.ts` is a verbatim copy of `src/hub/store.ts` at `eef5ac5`. The test creates a database with it, with a tenant, user, job, task and tokens, then opens it with the current `Store`:
+  - the Git tables are added;
+  - every old table is kept;
+  - tenants, users, jobs, tasks and tokens are byte-identical;
+  - the new table works;
+  - re-opening is idempotent.
 
 ---
 

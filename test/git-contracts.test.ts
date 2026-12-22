@@ -495,3 +495,71 @@ describe('O8a node: allowlist enforcement before any work', () => {
     }
   });
 });
+
+describe('O8a-F1 precise node scope at task_create', () => {
+  it('only nodes that could take the task count for the node allowlist', async () => {
+    const f = await Fleet.create({ mode: 'node_subscription', nodes: [
+      { name: 'git-node', policy: { git: { repos: [{ repo: APP, access: 'push-fleet', remote: NOWHERE }] } } },
+      { name: 'plain' },
+    ] });
+    try {
+      f.hub.store.run(`INSERT INTO github_integration (tenant_id, app_id, installation_id, repos, created_at, updated_at) VALUES (?,?,?,?,?,?)`, f.tenantId, 'a', 'i', JSON.stringify([APP]), Date.now(), Date.now());
+      await f.waitFor(async () => (await f.owner.call<any[]>('fleet_capabilities')).find((n) => n.git), 'git caps');
+      const job = (await f.owner.call('job_create', { title: 'scope', allowedRepos: [APP] })).id;
+      const mk = (client: McpClient, extra: Record<string, unknown>) => client.call<any>('task_create', { jobId: job, title: 'x', kind: 'execution', spec: { prompt: PY }, git: { repo: APP, baseRef: 'main' }, ...extra });
+      const plain = f.nodeIds.get('plain')!;
+      const gitNode = f.nodeIds.get('git-node')!;
+      await rejects(mk(f.owner, { nodeId: plain }), 'repo_not_allowed', /node allowlist/);
+      assert.equal((await mk(f.owner, { nodeId: gitNode })).git.state, 'pending');
+      assert.equal((await mk(f.owner, {})).git.state, 'pending', 'unpinned: any node counts');
+      const onlyPlain = new McpClient(`${f.hubUrl}/mcp`, f.hub.issueJobToken(job, { allowedRepos: [APP], allowedNodeIds: [plain] }));
+      await rejects(mk(onlyPlain, {}), 'repo_not_allowed', /node allowlist/);
+      const both = new McpClient(`${f.hubUrl}/mcp`, f.hub.issueJobToken(job, { allowedRepos: [APP], allowedNodeIds: [plain, gitNode] }));
+      assert.equal((await mk(both, {})).git.state, 'pending');
+      // Offline nodes still count (they may come back).
+      await f.agent('git-node').stop();
+      assert.equal((await mk(f.owner, { nodeId: gitNode })).git.state, 'pending');
+    } finally {
+      await f.teardown();
+    }
+  });
+});
+
+describe('O8a-F2 additive migration from a pre-O8a database', () => {
+  it('opening an O8.0 database adds the Git tables and leaves existing rows unchanged', async () => {
+    const { Store: OldStore } = await import('./fixtures/store-pre-o8a.ts');
+    const dir = mkdtempSync(path.join(tmpdir(), 'pre-o8a-'));
+    try {
+      const file = path.join(dir, 'hub.db');
+      const old = new OldStore(file);
+      const now = Date.now();
+      old.run(`INSERT INTO tenants (id, name, created_at) VALUES ('t1', 'default', ?)`, now);
+      old.run(`INSERT INTO users (id, tenant_id, email, role) VALUES ('u1', 't1', 'owner@example.invalid', 'owner')`);
+      old.run(`INSERT INTO jobs (id, tenant_id, title, status, created_by, created_at, updated_at) VALUES ('j1', 't1', 'old job', 'open', 'u1', ?, ?)`, now, now);
+      old.run(`INSERT INTO tasks (id, tenant_id, job_id, key, title, kind, spec, status, created_by, created_at, updated_at)
+        VALUES ('k1', 't1', 'j1', 'a', 'old task', 'execution', '{"agent":"script-runner","workspace":"w","prompt":"x"}', 'completed', 'u1', ?, ?)`, now, now);
+      const tables = (s: { all: (sql: string) => unknown[] }) => (s.all(`SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name`) as { name: string }[]).map((r) => r.name);
+      const before = tables(old);
+      assert.ok(!before.includes('git_workspaces') && !before.includes('github_integration'), 'a real pre-O8a schema');
+      const snapshot = (s: { all: (sql: string) => unknown[] }) => JSON.stringify(['tenants', 'users', 'jobs', 'tasks', 'tokens'].map((t) => s.all(`SELECT * FROM ${t} ORDER BY rowid`)));
+      const rowsBefore = snapshot(old);
+      old.close();
+
+      const cur = new Store(file);
+      const after = tables(cur);
+      for (const t of before) assert.ok(after.includes(t), `kept ${t}`);
+      assert.ok(after.includes('git_workspaces') && after.includes('github_integration'));
+      assert.equal(snapshot(cur), rowsBefore, 'existing rows unchanged');
+      // The new tables work on the migrated database.
+      cur.run(`INSERT INTO github_integration (tenant_id, app_id, installation_id, repos, created_at, updated_at) VALUES ('t1', '5', '7', '[]', ?, ?)`, now, now);
+      assert.equal(cur.all('SELECT * FROM github_integration').length, 1);
+      cur.db.close();
+      // Opening it again is idempotent.
+      const again = new Store(file);
+      assert.deepEqual(tables(again), after);
+      again.db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

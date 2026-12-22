@@ -1327,7 +1327,13 @@ export class Hub {
     if (git) {
       if (internal.role) throw new ToolError('invalid_spec', 'the orchestrator task cannot have a Git workspace');
       if (inputs.length) throw new ToolError('invalid_spec', 'Git tasks take code from GitHub, never from Hub artifact inputs (D9)');
-      const gap = this.gitScopeGap(ctx, job, git);
+      // O8a-F1: the nodes that could take this task: the pin ∩ the grant's nodes ∩ requires.nodeIds.
+      let candidates: string[] | null = null;
+      const narrow = (ids: readonly string[] | undefined | null) => { if (ids) candidates = candidates ? candidates.filter((x) => ids.includes(x)) : [...ids]; };
+      narrow(args.nodeId ? [String(args.nodeId)] : null);
+      narrow(grant?.allowedNodeIds);
+      narrow((requires as { nodeIds?: string[] }).nodeIds);
+      const gap = this.gitScopeGap(ctx, job, git, candidates);
       if (gap) throw new ToolError('repo_not_allowed', `repo ${git.repo} is not in the ${gap}`);
       // O8e-1: a Git task builds on at most one Git dependency of the same repo, whose verified head
       // becomes its base; that dependency must publish, or the base could never be verified.
@@ -1919,8 +1925,10 @@ export class Hub {
   }
 
   /** Repos some node of the tenant allows (with enough access for the publish mode). */
-  private nodeRepos(tenantId: string, publish: 'none' | 'branch'): string[] {
+  private nodeRepos(tenantId: string, publish: 'none' | 'branch', nodeIds: readonly string[] | null = null): string[] {
+    // O8a-F1: only nodes that could take the task (pin, grant, requires) count; offline ones still do.
     return [...new Set(this.store.all<NodeRow>('SELECT * FROM nodes WHERE tenant_id = ?', tenantId)
+      .filter((n) => !nodeIds || nodeIds.includes(n.id))
       .flatMap((n) => (parseCaps(n.capabilities).git?.repos ?? []).filter((r) => publish === 'none' || r.access === 'push-fleet').map((r) => r.repo)))];
   }
 
@@ -1931,9 +1939,9 @@ export class Hub {
   }
 
   /** D-O8a.1 at creation: job grant (∩ the job token's own grant) ∩ installation ∩ node allowlists. */
-  private gitScopeGap(ctx: HubCtx, job: JobRow, git: TaskGitSpec): string | null {
+  private gitScopeGap(ctx: HubCtx, job: JobRow, git: TaskGitSpec, nodeIds: readonly string[] | null = null): string | null {
     const scope = ctx.job ? this.tokenRepos(ctx) : (JSON.parse(job.grant ?? '{}') as JobGrant).allowedRepos;
-    return repoScopeGap(git.repo, { job: scope, installation: this.installationRepos(job.tenant_id), nodes: this.nodeRepos(job.tenant_id, git.publish) });
+    return repoScopeGap(git.repo, { job: scope, installation: this.installationRepos(job.tenant_id), nodes: this.nodeRepos(job.tenant_id, git.publish, nodeIds) });
   }
 
   /** The same scopes re-checked before every attempt (a grant or installation may have changed). */
