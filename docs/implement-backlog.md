@@ -56,13 +56,13 @@ No task may:
 | O8B-8 | Docker node with Git (read-only) | DONE (`7c025e9`) |
 | O8D-1 | Fake GitHub API (test support) | DONE (`ea082d9`) |
 | O8D-2 | App auth and key storage | SPLIT → O8D-2a / O8D-2b |
-| O8D-2a | GitHub client and App auth (key from an injected provider) | DONE |
+| O8D-2a | GitHub client and App auth (key from an injected provider) | DONE (`b0cff4e`) |
 | O8D-2b | App key storage on the Hub | NEEDS_OWNER_DECISION(DB migration vs key file) |
 | O8D-10 | Hub wiring: enable the integration when a key is configured | BLOCKED(O8D-2b, O8D-4) |
-| O8D-3 | Installation repo refresh | READY |
-| O8D-4 | `base_sha` resolution | BLOCKED(O8D-3) |
+| O8D-3 | Installation repo refresh | DONE |
+| O8D-4 | `base_sha` resolution | READY |
 | O8D-5 | Push verifier (D25) | BLOCKED(O8D-4) |
-| O8D-6 | Placement-time scope re-check and revocation | BLOCKED(O8D-3) |
+| O8D-6 | Placement-time scope re-check and revocation | READY |
 | O8D-7 | Ruleset verification (D23) | READY |
 | O8D-8 | PR and CI polling | BLOCKED(O8D-5) |
 | O8D-9 | Merge verification | BLOCKED(O8D-8) |
@@ -608,12 +608,25 @@ All against the fake API.
 - **Goal:** `hub main` builds the GitHub integration when a key is configured. That means the refresh, resolver, verifier and pollers on their schedules; without a key, everything stays off (as today).
 - **AC:** no key → no GitHub calls (asserted); key configured → the schedulers start; `doctor` (P1) reports the integration state.
 
-### O8D-3 Installation repo refresh — READY
+### O8D-3 Installation repo refresh — DONE
 - **Goal:** refresh `github_integration.repos` from `/installation/repositories` (canonical ids) on a schedule and on demand.
 - **AC:** removed repos disappear from the scope; an error keeps the last good list and records the error.
 - **Tests:** add/remove a repo in the fake; error injection.
+- **Result:**
+  - `src/hub/github/repos.ts` `refreshInstallationRepos(store, tenant, client)`:
+    - pages `/installation/repositories` (100 per page, at most 20 pages) and normalizes every name;
+    - replaces `github_integration.repos` with compare-and-set (an existing column, no schema change);
+    - audits `github.repos_refreshed {added, removed}` only on change;
+    - on any error keeps the last good list and audits `github.refresh_failed {code}`;
+    - checks that the installation matches.
+  - Scheduling is wired in O8D-10.
+  - *Evidence:*
+    - add, then remove, flips the O8a `task_create` scope check (`GitHub installation`);
+    - 230 repos across 3 pages;
+    - 502, malformed and rate-limited responses keep the list;
+    - `test/github-repos.test.ts` 3/3.
 
-### O8D-4 `base_sha` resolution — BLOCKED(O8D-3)
+### O8D-4 `base_sha` resolution — READY
 - **Goal:** for each pending Git workspace without `base_sha`, resolve `base_ref` on GitHub, store the SHA, and let the O8a gate dispatch.
 - **AC:**
   - a full-SHA `baseRef` must exist (`commits/:sha`);
@@ -638,7 +651,7 @@ All against the fake API.
   - 5xx, 403 and malformed JSON;
   - a forged claim stays unverified.
 
-### O8D-6 Placement-time scope re-check and revocation — BLOCKED(O8D-3)
+### O8D-6 Placement-time scope re-check and revocation — READY
 - **Goal:** MINOR-2 / A-10: re-validate job grant ∩ installation at placement; cancel running attempts whose repo left the scope.
 - **AC:** a queued attempt waits with the reason; a running one is cancelled and its claims refused; audited.
 - **Tests:** revoke the installation mid-run.
