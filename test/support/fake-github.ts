@@ -185,7 +185,9 @@ export class FakeGitHub {
         const granted = inst.permissions[k];
         if (!granted || (v === 'write' && granted !== 'write')) return send(422, { message: 'The permissions requested are not granted to this installation.' });
       }
-      const token = `ghs_${randomBytes(27).toString('base64url').replace(/[-_]/g, 'x').slice(0, 36)}`;
+      // The format GitHub issued in G2-ro (G2RO-F1): `ghs_` + dot-separated base64url parts, 383 chars.
+      const part = (n: number) => randomBytes(n).toString('base64url').slice(0, n);
+      const token = `ghs_${part(250)}.${part(86)}.${part(41)}`;
       const expiresAt = this.now() + this.tokenTtlMs;
       this.tokens.set(token, { installationId: inst.id, expiresAt });
       return send(201, { token, expires_at: new Date(expiresAt).toISOString(), permissions: asked, repository_selection: 'selected' });

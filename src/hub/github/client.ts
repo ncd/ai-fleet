@@ -47,6 +47,7 @@ export interface GitHubResponse<T> { data: T; status: number; link: string | nul
 
 const API_VERSION = '2022-11-28';
 const REFRESH_MARGIN_MS = 5 * 60 * 1000;
+export const TOKEN_FORMAT = /^[A-Za-z0-9_.-]{20,4096}$/;
 
 export class GitHubClient {
   readonly appId: string;
@@ -104,7 +105,9 @@ export class GitHubClient {
       JSON.stringify({ permissions: READ_PERMISSIONS }));
     const value = res.data.token;
     const expiresAt = Date.parse(String(res.data.expires_at));
-    if (typeof value !== 'string' || !/^[\w-]{20,255}$/.test(value) || !Number.isFinite(expiresAt)) throw new GitHubError('malformed', 'unexpected installation token response');
+    // G2RO-F1: real tokens are `ghs_` plus dot-separated base64url parts, 383 characters in 2026-12;
+    // GitHub does not fix the length. Accept that alphabet only: nothing that could break a header.
+    if (typeof value !== 'string' || !TOKEN_FORMAT.test(value) || !Number.isFinite(expiresAt)) throw new GitHubError('malformed', 'unexpected installation token response');
     this.token = { value, expiresAt };
     return value;
   }

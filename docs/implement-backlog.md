@@ -1094,7 +1094,11 @@ All against the fake API.
     - GitHub returned a `ghs_` token of 383 characters containing `.`. `GitHubClient.installationToken()` accepts only `^[\w-]{20,255}$`, so every Hub read fails with `malformed: unexpected installation token response` (fail closed). The fake issues old-style tokens, so no test caught it.
     - The granted permissions were correct: exactly the six reads, `selected`.
     - Proposed fix: accept `^[A-Za-z0-9_.-]{20,4096}$` (still no whitespace or header-breaking characters). Make the fake issue new-style tokens, and add a client test.
-    - NEEDS_OWNER_DECISION: a product code change during G2-ro. It blocks T3–T6, T8, T10, T11 and the Hub part of T7/T9.
+    - **DONE (owner-approved 2026-12-22):**
+      - `TOKEN_FORMAT = /^[A-Za-z0-9_.-]{20,4096}$/` in `client.ts`;
+      - the fake now issues the real shape (`ghs_` plus three dot-separated base64url parts, 383 chars);
+      - a client test covers the new and old formats and refuses whitespace, CRLF, `:` and oversize, plus a tampered token response.
+  - **T-5** (found while fixing F1): the O8D-2a client test used `timeoutMs: 500` for every request and timed out under full-suite load (1 in 3 runs on the old code). DONE: 5 s by default, 500 ms only for the hang case. Default suite 280/280 on 6 of 7 runs; one run with 8 failures did not reproduce in 4 more runs (host load, as in T-2).
   - **G2RO-H1** (hardening, after G2-ro): limit installation tokens to the job's repositories (`repositories` in the token request). Backlog, not MVP.
 - **O8B2-S** — NEEDS_OWNER_DECISION(DG-B2).
 - **G2** — NEEDS_OWNER_DECISION(DG-G2).

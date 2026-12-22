@@ -14,7 +14,8 @@ describe('O8D-2a GitHub client and App auth', () => {
   let seed: string;
   let clock = Date.now();
   const client = (over: Partial<ConstructorParameters<typeof GitHubClient>[0]> = {}) =>
-    new GitHubClient({ appId: APP_ID, installationId: '7', key: () => keys.privateKeyPem, baseUrl: gh.url, now: () => clock, timeoutMs: 500, ...over });
+    new GitHubClient({ appId: APP_ID, installationId: '7', key: () => keys.privateKeyPem, baseUrl: gh.url, now: () => clock, timeoutMs: 5000, ...over });
+  // T-5: 500 ms was too tight under full-suite load (the fake runs `git` per request); only the hang case needs it.
   const code = (c: string) => (e: unknown) => e instanceof GitHubError && e.code === c;
 
   before(async () => {
@@ -58,7 +59,7 @@ describe('O8D-2a GitHub client and App auth', () => {
     gh.inject(/commits\/main$/, { malformed: true });
     await assert.rejects(c.get(repoPath('github.com/acme/app', 'commits', 'main')), code('malformed'));
     gh.inject(/commits\/main$/, { hang: true });
-    await assert.rejects(c.get(repoPath('github.com/acme/app', 'commits', 'main')), code('timeout'));
+    await assert.rejects(client({ timeoutMs: 500 }).get(repoPath('github.com/acme/app', 'commits', 'main')), code('timeout'));
     // A revoked token: one auth error, then a fresh token works.
     gh.revokeTokens();
     await assert.rejects(c.get(repoPath('github.com/acme/app', 'commits', 'main')), code('auth'));
@@ -66,6 +67,26 @@ describe('O8D-2a GitHub client and App auth', () => {
     // Bounded bodies.
     await assert.rejects(client({ maxBodyBytes: 10 }).get(repoPath('github.com/acme/app', 'commits', 'main')), code('malformed'));
     await assert.rejects(client({ baseUrl: 'http://127.0.0.1:9' }).get('/installation/repositories'), code('network'));
+  });
+
+  it('accepts GitHub\'s current installation-token format and refuses anything header-unsafe (G2RO-F1)', async () => {
+    const { TOKEN_FORMAT } = await import('../src/hub/github/client.ts');
+    // The shape seen on real GitHub in G2-ro: 383 chars with dots. The fake issues the same.
+    assert.ok(TOKEN_FORMAT.test(`ghs_${'a'.repeat(250)}.${'B_-'.repeat(28)}xx.${'9'.repeat(41)}`));
+    assert.ok(TOKEN_FORMAT.test(`ghs_${'x'.repeat(36)}`), 'the older format still passes');
+    for (const bad of ['ghs_short', `ghs_${'a'.repeat(30)} x`, `ghs_${'a'.repeat(30)}\r\nX-Evil: 1`, `ghs_${'a'.repeat(30)}:`, 'ghs_' + 'a'.repeat(4093)]) {
+      assert.equal(TOKEN_FORMAT.test(bad), false, JSON.stringify(bad.slice(0, 40)));
+    }
+    assert.equal((await client().get<any>(repoPath('github.com/acme/app', 'commits', 'main'))).status, 200);
+    assert.ok(gh.tokenRequests.length > 0);
+    // A token GitHub would never send is refused before any use.
+    const tampered = client({ fetch: (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const res = await fetch(input, init);
+      if (!/access_tokens$/.test(new URL(String(input)).pathname)) return res;
+      const body = (await res.json()) as Record<string, unknown>;
+      return new Response(JSON.stringify({ ...body, token: 'ghs_abc def ghi jkl mno pqr' }), { status: res.status, headers: res.headers });
+    }) as typeof fetch });
+    await assert.rejects(tampered.get('/installation/repositories'), code('malformed'));
   });
 
   it('never leaks the key, the JWT or a token through errors', async () => {

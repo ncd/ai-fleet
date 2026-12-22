@@ -38,7 +38,7 @@ describe('O8D-1 fake GitHub API', () => {
   it('exchanges a valid App JWT for a scoped installation token; refuses bad JWTs and write permissions', async () => {
     const ok = await token();
     assert.equal(ok.status, 201);
-    assert.match(ok.body.token, /^ghs_[A-Za-z0-9]{36}$/);
+    assert.match(ok.body.token, /^ghs_[A-Za-z0-9_-]{250}\.[A-Za-z0-9_-]{86}\.[A-Za-z0-9_-]{41}$/, "the format real GitHub issued in G2-ro");
     assert.ok(Date.parse(ok.body.expires_at) > Date.now());
     assert.equal(ok.body.permissions.contents, 'read');
     const other = testAppKeys();
