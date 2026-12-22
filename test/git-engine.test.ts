@@ -7,6 +7,7 @@ import path from 'node:path';
 import { ensureGitHome, gitEnv, GitError, runGit, untrusted, type GitRunOptions } from '../src/agent/git/run.ts';
 import { cachePath, fetchBase, GitCacheError, remoteFor, withRepoLock } from '../src/agent/git/cache.ts';
 import { createWorktree, removeWorktree, worktreeGit, WorktreeError } from '../src/agent/git/worktree.ts';
+import { CHECK_LIMITS, checkChanges, containsSecret, stagedChanges, type StagedEntry } from '../src/agent/git/checks.ts';
 import { applyGitClaim, sanitizeGitClaim, type GitClaim } from '../src/hub/git-guard.ts';
 import { gitRepos, repoRemote, type LocalPolicy } from '../src/agent/policy.ts';
 import { fixtureGit, fixtureGitAsync, GitServer, supportsSha256, TEST_CREDENTIAL } from './support/git-server.ts';
@@ -500,5 +501,133 @@ describe('O8B-4A agent Git never trusts files the AI can write', () => {
     await assert.rejects(worktreeGit(home, { ...wt, gitDir: path.join(dir, 'evil', '.git') }, ['status']), tamperedErr);
     await worktreeGit(home, wt, ['status', '--porcelain']);
     await removeWorktree(home, cache, wt.path);
+  });
+});
+
+describe('O8B-5 secret scan and commit checks', () => {
+  // Canaries are assembled at runtime: no secret-shaped literal lives in this repo.
+  const j = (...p: string[]) => p.join('');
+  const CANARY = {
+    github: j('gh', 'p_', 'C4nary', 'A'.repeat(32)),
+    githubPat: j('github', '_pat_', '11ABCDEFG0', 'x'.repeat(60)),
+    aws: j('AK', 'IA', 'CANARY0123456789'),
+    awsSecret: j('aws_secret_access_key = ', 'Q'.repeat(20), 'w'.repeat(20)),
+    privateKey: j('-----BEGIN ', 'OPENSSH PRIVATE', ' KEY-----\nb3BlbnNzaC1rZXk\n-----END OPENSSH PRIVATE KEY-----'),
+    rsaKey: j('-----BEGIN ', 'RSA PRIVATE', ' KEY-----'),
+    slack: j('xo', 'xb-', '1234567890-CANARY'),
+    anthropic: j('sk-', 'ant-', 'api03-', 'C'.repeat(30)),
+    openai: j('sk-', 'proj-', 'Canary', '9'.repeat(30)),
+    assignment: j('password = "', 'Zq8', 'canaryValue1234', '"'),
+  };
+  const file = (p: string, text: string, mode = '100644'): StagedEntry => ({ path: p, mode, size: Buffer.byteLength(text), content: Buffer.from(text) });
+
+  it('detects every pattern family and never echoes the match or the path', () => {
+    for (const [family, secret] of Object.entries(CANARY)) {
+      assert.ok(containsSecret(`const x = 1;\n${secret}\n`), family);
+      const r = checkChanges([file('src/ok.ts', 'export {};\n'), file(`config/${family}-CANARY-PATH.env`, `# conf\n${secret}\n`)]);
+      assert.deepEqual(r, { ok: false, code: 'secret_detected', files: 1 }, family);
+      const json = JSON.stringify(r);
+      assert.ok(!json.includes(secret) && !json.includes('CANARY'), `${family}: no match text or path in the result`);
+    }
+  });
+
+  it('passes ordinary code, placeholders and environment lookups', () => {
+    const benign = [
+      'const token = process.env.GITHUB_TOKEN;',
+      'password = os.environ["DB_PASSWORD"]',
+      'api_key: "<your-api-key-here>"',
+      'secret = "changeme-changeme-changeme"',
+      'password = "hunter2"',
+      'const sk = "sk-short";',
+      'AKIA is the prefix of an AWS access key id',
+      'ghp_ prefix alone',
+      '-----BEGIN PUBLIC KEY-----',
+      'token: "xxxxxxxxxxxxxxxxxxxxxxxx"',
+      'const asiapacificregion1 = 1; // lowercase identifiers are not key ids',
+    ].join('\n');
+    assert.equal(containsSecret(benign), false);
+    assert.deepEqual(checkChanges([file('src/app.py', benign), file('README.md', '# hi\n'), file('bin/run.sh', '#!/bin/sh\necho hi\n', '100755')]), { ok: true, files: 3 });
+    assert.deepEqual(checkChanges([]), { ok: true, files: 0 });
+  });
+
+  it('refuses symlinks that are absolute or leave the worktree, and paths through .git', () => {
+    const link = (p: string, target: string) => file(p, target, '120000');
+    for (const [p, target] of [['passwd', '/etc/passwd'], ['up', '../../x'], ['a/b/up', '../../../x'], ['dot', '.'], ['win', 'C:\\Windows'], ['back', '..\\..\\x']]) {
+      assert.equal((checkChanges([link(p, target)]) as { code: string }).code, 'symlink_escape', `${p} -> ${target}`);
+    }
+    assert.equal((checkChanges([link('cfg', '.git/config')]) as { code: string }).code, 'git_path');
+    assert.deepEqual(checkChanges([link('docs/readme', '../README.md'), link('a/b/c', '../../x')]), { ok: true, files: 2 });
+    for (const p of ['.git/config', 'sub/.GIT/hooks/pre-commit', 'x/.git./y', 'GIT~1/config']) {
+      assert.equal((checkChanges([file(p, 'x')]) as { code: string }).code, 'git_path', p);
+    }
+    assert.equal((checkChanges([{ path: 'vendor/lib', mode: '160000', size: 0 }]) as { code: string }).code, 'submodule');
+    assert.equal((checkChanges([file('.gitmodules', '[submodule "x"]')]) as { code: string }).code, 'submodule');
+    assert.equal((checkChanges([file('.github/workflows/ci.yml', 'on: push')]) as { code: string }).code, 'workflow_change');
+    assert.equal((checkChanges([file('.husky/pre-commit', '#!/bin/sh', '100755')]) as { code: string }).code, 'hook_file');
+    assert.deepEqual(checkChanges([file('.husky/README.md', 'docs')]), { ok: true, files: 1 }, 'a non-executable file there is fine');
+    assert.deepEqual(checkChanges([file('.github/CODEOWNERS', '* @x')]), { ok: true, files: 1 });
+  });
+
+  it('enforces the size and count limits', () => {
+    const big: StagedEntry = { path: 'big.bin', mode: '100644', size: CHECK_LIMITS.fileBytes + 1 };
+    assert.deepEqual(checkChanges([file('a', 'a'), big]), { ok: false, code: 'file_too_large', files: 1 });
+    const many = Array.from({ length: CHECK_LIMITS.files + 1 }, (_, i) => file(`f${i}`, 'x'));
+    assert.equal((checkChanges(many) as { code: string }).code, 'too_many_files');
+    const chunk = Math.floor(CHECK_LIMITS.fileBytes);
+    const total = Array.from({ length: Math.ceil(CHECK_LIMITS.totalBytes / chunk) + 1 }, (_, i) => ({ path: `p${i}`, mode: '100644', size: chunk }));
+    assert.equal((checkChanges(total) as { code: string }).code, 'total_too_large');
+  });
+
+  describe('on a real worktree', () => {
+    let server: GitServer;
+    let dir: string;
+    let home: string;
+    let wt: Awaited<ReturnType<typeof createWorktree>>;
+    let seed: string;
+    before(async () => {
+      server = await GitServer.start();
+      dir = mkdtempSync(path.join(tmpdir(), 'o8b-checks-'));
+      const stateDir = path.join(dir, 'state');
+      home = ensureGitHome(stateDir);
+      const root = path.join(dir, 'ws');
+      mkdirSync(root);
+      seed = server.createRepo('acme/chk', { files: { 'README.md': '# chk\n', 'old.txt': 'old\n' } });
+      const cache = await fetchBase({ stateDir, home, repo: 'github.com/acme/chk', baseSha: seed, remote: server.gitUrl('acme/chk') });
+      wt = await createWorktree({ home, cache, repo: 'github.com/acme/chk', branch: 'fleet/55555555-5555-4555-8555-555555555555/66666666-6666-4666-8666-666666666666',
+        baseSha: seed, workspace: path.join(root, 'w'), roots: [root] });
+    });
+    after(async () => {
+      await server.stop();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    it('reads staged additions and modifications (not deletions) and blocks a planted secret', async () => {
+      writeFileSync(path.join(wt.path, 'README.md'), '# chk\nmore\n');
+      writeFileSync(path.join(wt.path, 'new.ts'), 'export const a = 1;\n');
+      symlinkSync('README.md', path.join(wt.path, 'link'));
+      rmSync(path.join(wt.path, 'old.txt'));
+      await worktreeGit(home, wt, ['add', '-A']);
+      const staged = await stagedChanges(home, wt, seed);
+      assert.deepEqual(staged.map((e) => [e.path, e.mode]).sort(), [['README.md', '100644'], ['link', '120000'], ['new.ts', '100644']]);
+      assert.equal(staged.find((e) => e.path === 'new.ts')!.size, 20);
+      assert.deepEqual(checkChanges(staged), { ok: true, files: 3 });
+
+      writeFileSync(path.join(wt.path, 'leak.env'), `TOKEN=${CANARY.github}\n`);
+      symlinkSync('/etc/passwd', path.join(wt.path, 'pw'));
+      await worktreeGit(home, wt, ['add', '-A']);
+      assert.deepEqual(checkChanges(await stagedChanges(home, wt, seed)), { ok: false, code: 'symlink_escape', files: 1 });
+      rmSync(path.join(wt.path, 'pw'));
+      await worktreeGit(home, wt, ['add', '-A']);
+      assert.deepEqual(checkChanges(await stagedChanges(home, wt, seed)), { ok: false, code: 'secret_detected', files: 1 });
+    });
+
+    it('does not read blobs over the size limit', async () => {
+      writeFileSync(path.join(wt.path, 'big.bin'), Buffer.alloc(CHECK_LIMITS.fileBytes + 1, 0x61));
+      await worktreeGit(home, wt, ['add', '-A']);
+      const big = (await stagedChanges(home, wt, seed)).find((e) => e.path === 'big.bin')!;
+      assert.equal(big.size, CHECK_LIMITS.fileBytes + 1);
+      assert.equal(big.content, undefined);
+      assert.equal((checkChanges([big]) as { code: string }).code, 'file_too_large');
+    });
   });
 });

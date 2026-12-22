@@ -49,9 +49,9 @@ No task may:
 | O8B-2 | Test Git server (daemon + http-backend) | DONE (`22c8ac6`) |
 | O8B-3 | Bare cache and fetch at an exact SHA | DONE (`c46b54a`) |
 | O8B-4 | Worktree per task | DONE (`8636b67`) |
-| O8B-4A | Agent Git never trusts files the AI can write (`.git` file, cache config) | DONE |
-| O8B-5 | Secret scan and commit checks | READY |
-| O8B-6 | Commit after the turn (D24 identity) | BLOCKED(O8B-5) |
+| O8B-4A | Agent Git never trusts files the AI can write (`.git` file, cache config) | DONE (`73080a5`) |
+| O8B-5 | Secret scan and commit checks | DONE |
+| O8B-6 | Commit after the turn (D24 identity) | READY |
 | O8B-7 | Session wiring: Git sessions end to end on a node | BLOCKED(O8B-6) |
 | O8B-8 | Docker node with Git (read-only) | BLOCKED(O8B-7) |
 | O8D-1 | Fake GitHub API (test support) | READY |
@@ -273,7 +273,7 @@ Common to all O8b tasks:
     - `test/git-engine.test.ts` 22/22; default suite 177/177 ×2; ext 23 + 1 skip.
   - *Residual:* a process the AI leaves running could still change files between the check and the command, and the AI can read other caches as the same OS user. Both are O8b2 isolation.
 
-### O8B-5 Secret scan and commit checks — READY
+### O8B-5 Secret scan and commit checks — DONE
 - **Goal:** pre-commit checks run by the agent (not the AI): secret patterns (A-7), size limits, no symlink escaping the worktree, nothing under `.git`, no new executable hooks.
 - **Files:** `src/agent/git/checks.ts` (new).
 - **Deps:** O8B-1.
@@ -288,8 +288,22 @@ Common to all O8b tasks:
   - an oversized file is refused;
   - no match text appears in the result (canary).
 - **Security/compat:** pure function over the staged tree.
+- **Result:**
+  - `src/agent/git/checks.ts`:
+    - `checkChanges(entries)` is a pure function. It returns `{ok, files}` or `{ok: false, code, files}`: a code and a count, never text or paths.
+    - `containsSecret` covers the A-7 families: GitHub tokens and fine-grained PATs, AWS key ids, `aws_secret_access_key`, private-key blocks, Slack tokens and webhooks, Anthropic, OpenAI, and quoted `password`/`secret`/`api_key`/`token` literals of 16+ characters mixing two character classes. Placeholders (`<…>`, `${`, `changeme`, `xxxx`, `example`) are skipped.
+    - `stagedChanges(home, wt, parentSha)` reads `diff --cached --raw -z --no-renames` and blob sizes from `ls-tree -l` of `write-tree`. It reads blobs only up to the limit, all through `worktreeGit` (O8B-4A).
+  - *Codes, in order:*
+    - `git_path`: `.git`, `.git.`, `GIT~1`, also as a symlink target;
+    - `submodule`: a gitlink or `.gitmodules`;
+    - `workflow_change`: `.github/workflows/`, because D20 credentials have no Workflows permission, so it fails early rather than at push;
+    - `hook_file`: an executable file in `.githooks/`, `.husky/` or `.git-hooks/`;
+    - `symlink_escape`: an absolute, drive or backslash target, or one that leaves the worktree;
+    - `too_many_files`, `total_too_large`, `file_too_large`, `secret_detected`.
+  - *Evidence:* every family is detected, with canaries assembled at runtime (no secret-shaped literal in the repo), and the result JSON has neither the match nor the path. Benign code and env lookups pass. Symlink, path and limit cases are covered, and a real worktree is read (deletions ignored, oversized blobs not read). `test/git-engine.test.ts` 28/28; default suite 183/183 ×2; ext 23 + 1 skip.
+  - *Self-review:* the AWS key-id pattern was case-insensitive (`asia…` identifiers would match), so it was split. Running the scanner over this repo flags only deliberate test canaries (`TEST_CREDENTIAL`, script-runner and policy canaries).
 
-### O8B-6 Commit after the turn — BLOCKED(O8B-5)
+### O8B-6 Commit after the turn — READY
 - **Goal:** after a turn that changed files: `git add -A`, run the checks, commit with `AI Fleet (<node>) <ai-fleet-<node>@noreply.invalid>` as author and committer, unsigned; emit the `commit` claim (`parentSha`, `headSha`, counts).
 - **Files:** `src/agent/git/commit.ts` (new).
 - **Deps:** O8B-4A, O8B-5.
