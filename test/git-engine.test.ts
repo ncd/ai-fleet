@@ -7,6 +7,7 @@ import path from 'node:path';
 import { ensureGitHome, gitEnv, GitError, runGit, untrusted, type GitRunOptions } from '../src/agent/git/run.ts';
 import { cachePath, fetchBase, GitCacheError, remoteFor, withRepoLock } from '../src/agent/git/cache.ts';
 import { createWorktree, removeWorktree, worktreeGit, WorktreeError } from '../src/agent/git/worktree.ts';
+import { commitMessage, commitTurn, fleetIdentity, sanitizeNodeName } from '../src/agent/git/commit.ts';
 import { CHECK_LIMITS, checkChanges, containsSecret, stagedChanges, type StagedEntry } from '../src/agent/git/checks.ts';
 import { applyGitClaim, sanitizeGitClaim, type GitClaim } from '../src/hub/git-guard.ts';
 import { gitRepos, repoRemote, type LocalPolicy } from '../src/agent/policy.ts';
@@ -629,5 +630,140 @@ describe('O8B-5 secret scan and commit checks', () => {
       assert.equal(big.content, undefined);
       assert.equal((checkChanges([big]) as { code: string }).code, 'file_too_large');
     });
+  });
+});
+
+describe('O8B-6 commit after the turn', () => {
+  let server: GitServer;
+  let dir: string;
+  let home: string;
+  let root: string;
+  let cache: string;
+  let seed: string;
+  const REPO = 'github.com/acme/turns';
+  const JOB = '77777777-7777-4777-8777-777777777777';
+  const branch = (n: number) => `fleet/${JOB}/88888888-8888-4888-8888-${String(n).padStart(12, '0')}`;
+  const make = (n: number) => createWorktree({ home, cache, repo: REPO, branch: branch(n), baseSha: seed, workspace: path.join(root, String(n)), roots: [root] });
+  const turn = (wt: Awaited<ReturnType<typeof make>>, parentSha: string) => commitTurn({ home, wt, repo: REPO, parentSha, nodeName: 'Mac Mini #1', taskTitle: 'Add the\nfeature\u202e' });
+  before(async () => {
+    server = await GitServer.start();
+    dir = mkdtempSync(path.join(tmpdir(), 'o8b-commit-'));
+    const stateDir = path.join(dir, 'state');
+    home = ensureGitHome(stateDir);
+    root = path.join(dir, 'ws');
+    mkdirSync(root);
+    seed = server.createRepo('acme/turns', { files: { 'README.md': '# turns\n', 'gone.txt': 'x\n' } });
+    cache = await fetchBase({ stateDir, home, repo: REPO, baseSha: seed, remote: server.gitUrl('acme/turns') });
+  });
+  after(async () => {
+    await server.stop();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('sanitizes the node identity and the message', () => {
+    assert.equal(sanitizeNodeName('Mac Mini #1'), 'mac-mini-1');
+    assert.equal(sanitizeNodeName('../../evil@x'), 'evil-x');
+    assert.equal(sanitizeNodeName('—'), 'node');
+    assert.deepEqual(fleetIdentity('Mac Mini #1'), { name: 'AI Fleet (mac-mini-1)', email: 'ai-fleet-mac-mini-1@noreply.invalid' });
+    assert.equal(commitMessage('Add the\nfeature\u202e'), 'fleet: Add the feature\n\nCommitted by AI Fleet after an agent turn.\n');
+    assert.equal(commitMessage(''), 'fleet: task\n\nCommitted by AI Fleet after an agent turn.\n');
+    assert.equal(commitMessage('x'.repeat(100)).split('\n')[0]!.length, 'fleet: '.length + 72);
+  });
+
+  it('commits each changed turn as a chain the Hub guard accepts; an empty turn makes no commit', async () => {
+    const wt = await make(1);
+    let row = { repo: REPO, branch: branch(1), state: 'pending' as const as any, base_sha: seed, head_sha: null as string | null };
+    const apply = (c: unknown) => {
+      const r = applyGitClaim(row, sanitizeGitClaim(c as Record<string, unknown>) as GitClaim);
+      assert.ok(!('refused' in r), JSON.stringify(r));
+      row = { ...row, state: (r as any).state, head_sha: (r as any).headSha };
+    };
+    apply(wt.claim);
+
+    writeFileSync(path.join(wt.path, 'a.txt'), 'one\ntwo\n');
+    rmSync(path.join(wt.path, 'gone.txt'));
+    const c1 = await turn(wt, seed);
+    assert.equal(c1.kind, 'commit');
+    if (c1.kind !== 'commit') return;
+    assert.deepEqual({ ...c1, headSha: 'h' }, { kind: 'commit', repo: REPO, branch: branch(1), parentSha: seed, headSha: 'h', files: 2, insertions: 2, deletions: 1 });
+    apply(c1);
+    assert.equal(row.state, 'local_committed');
+
+    const empty = await turn(wt, c1.headSha);
+    assert.deepEqual(empty, { kind: 'completion', repo: REPO, branch: branch(1), headSha: c1.headSha });
+    apply(empty);
+
+    writeFileSync(path.join(wt.path, 'a.txt'), 'one\ntwo\nthree\n');
+    const c2 = await turn(wt, c1.headSha);
+    assert.equal(c2.kind, 'commit');
+    if (c2.kind !== 'commit') return;
+    assert.equal(c2.parentSha, c1.headSha);
+    apply(c2);
+    // Replaying the first commit claim is refused by the chain.
+    assert.deepEqual(applyGitClaim(row, sanitizeGitClaim(c1 as unknown as Record<string, unknown>) as GitClaim), { refused: 'parent_mismatch' });
+
+    const cache_ = (args: string[]) => fixtureGit(cache, args);
+    assert.equal(cache_(['rev-parse', `refs/heads/${branch(1)}`]), c2.headSha);
+    assert.equal(cache_(['log', '-1', '--format=%an <%ae>|%cn <%ce>', c2.headSha]), 'AI Fleet (mac-mini-1) <ai-fleet-mac-mini-1@noreply.invalid>|AI Fleet (mac-mini-1) <ai-fleet-mac-mini-1@noreply.invalid>');
+    assert.equal(cache_(['log', '-1', '--format=%B', c2.headSha]), 'fleet: Add the feature\n\nCommitted by AI Fleet after an agent turn.');
+    assert.equal(cache_(['rev-list', '--count', `${seed}..${c2.headSha}`]), '2');
+    await removeWorktree(home, cache, wt.path);
+  });
+
+  it('a planted secret blocks the commit; the claim has a code and a count only', async () => {
+    const wt = await make(2);
+    const canary = ['gh', 'p_', 'TurnCanary', 'Z'.repeat(30)].join('');
+    writeFileSync(path.join(wt.path, 'creds-CANARYPATH.env'), `TOKEN=${canary}\n`);
+    writeFileSync(path.join(wt.path, 'ok.txt'), 'fine\n');
+    const r = await turn(wt, seed);
+    assert.deepEqual(r, { kind: 'failed', repo: REPO, branch: branch(2), stage: 'secret_scan', reason: 'secret_detected', files: 1 });
+    assert.ok(!JSON.stringify(r).includes(canary) && !JSON.stringify(r).includes('CANARYPATH'));
+    assert.deepEqual(sanitizeGitClaim(r as unknown as Record<string, unknown>), r, 'the claim survives the Hub sanitizer as is');
+    assert.equal(fixtureGit(cache, ['rev-parse', `refs/heads/${branch(2)}`]), seed, 'no commit');
+    await removeWorktree(home, cache, wt.path);
+  });
+
+  it('the AI cannot commit past the checks or switch branches', async () => {
+    const wt = await make(3);
+    // The AI commits a secret itself (plain git in its worktree), then cleans the file up.
+    const canary = ['AK', 'IA', 'TURNCANARY012345'].join('');
+    writeFileSync(path.join(wt.path, 'k.txt'), `${canary}\n`);
+    fixtureGit(wt.path, ['add', '-A']);
+    fixtureGit(wt.path, ['commit', '-q', '-m', 'ai commit']);
+    const r = await turn(wt, seed);
+    assert.equal(r.kind, 'failed');
+    assert.equal((r as any).reason, 'secret_detected', 'the AI commit was squashed back and checked');
+    assert.equal(fixtureGit(cache, ['rev-parse', `refs/heads/${branch(3)}`]), seed, 'its commit does not stand');
+    rmSync(path.join(wt.path, 'k.txt'));
+    writeFileSync(path.join(wt.path, 'k.txt'), 'clean\n');
+    const ok = await turn(wt, seed);
+    assert.equal(ok.kind, 'commit');
+    assert.equal((ok as any).parentSha, seed);
+    assert.ok(!fixtureGit(cache, ['log', '--format=%s', `refs/heads/${branch(3)}`]).includes('ai commit'));
+
+    fixtureGit(wt.path, ['checkout', '-q', '-b', 'other']);
+    assert.deepEqual(await turn(wt, (ok as any).headSha), { kind: 'failed', repo: REPO, branch: branch(3), stage: 'commit', reason: 'branch_switched' });
+    fixtureGit(wt.path, ['checkout', '-q', branch(3)]);
+    await removeWorktree(home, cache, wt.path);
+  });
+
+  it('never signs, even if the fleet Git config asked for it', async () => {
+    const wt = await make(4);
+    const cfg = path.join(home, 'gitconfig');
+    const clean = readFileSync(cfg, 'utf8');
+    const marker = path.join(dir, 'GPG-RAN');
+    const gpg = path.join(dir, 'fake-gpg.sh');
+    writeFileSync(gpg, `#!/bin/sh\ntouch "${marker}"\nexit 1\n`, { mode: 0o755 });
+    writeFileSync(cfg, `${clean}[commit]\n\tgpgSign = true\n[gpg]\n\tprogram = ${gpg}\n`);
+    try {
+      writeFileSync(path.join(wt.path, 's.txt'), 's\n');
+      const r = await turn(wt, seed);
+      assert.equal(r.kind, 'commit');
+      assert.equal(existsSync(marker), false, 'gpg never ran');
+      assert.ok(!fixtureGit(cache, ['cat-file', 'commit', (r as any).headSha]).includes('gpgsig'));
+    } finally {
+      writeFileSync(cfg, clean);
+    }
+    await removeWorktree(home, cache, wt.path);
   });
 });

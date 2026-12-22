@@ -50,9 +50,9 @@ No task may:
 | O8B-3 | Bare cache and fetch at an exact SHA | DONE (`c46b54a`) |
 | O8B-4 | Worktree per task | DONE (`8636b67`) |
 | O8B-4A | Agent Git never trusts files the AI can write (`.git` file, cache config) | DONE (`73080a5`) |
-| O8B-5 | Secret scan and commit checks | DONE |
-| O8B-6 | Commit after the turn (D24 identity) | READY |
-| O8B-7 | Session wiring: Git sessions end to end on a node | BLOCKED(O8B-6) |
+| O8B-5 | Secret scan and commit checks | DONE (`cacf73f`) |
+| O8B-6 | Commit after the turn (D24 identity) | DONE |
+| O8B-7 | Session wiring: Git sessions end to end on a node | READY |
 | O8B-8 | Docker node with Git (read-only) | BLOCKED(O8B-7) |
 | O8D-1 | Fake GitHub API (test support) | READY |
 | O8D-2 | App auth (JWT → installation token) and key storage | BLOCKED(O8D-1) |
@@ -303,7 +303,7 @@ Common to all O8b tasks:
   - *Evidence:* every family is detected, with canaries assembled at runtime (no secret-shaped literal in the repo), and the result JSON has neither the match nor the path. Benign code and env lookups pass. Symlink, path and limit cases are covered, and a real worktree is read (deletions ignored, oversized blobs not read). `test/git-engine.test.ts` 28/28; default suite 183/183 ×2; ext 23 + 1 skip.
   - *Self-review:* the AWS key-id pattern was case-insensitive (`asia…` identifiers would match), so it was split. Running the scanner over this repo flags only deliberate test canaries (`TEST_CREDENTIAL`, script-runner and policy canaries).
 
-### O8B-6 Commit after the turn — READY
+### O8B-6 Commit after the turn — DONE
 - **Goal:** after a turn that changed files: `git add -A`, run the checks, commit with `AI Fleet (<node>) <ai-fleet-<node>@noreply.invalid>` as author and committer, unsigned; emit the `commit` claim (`parentSha`, `headSha`, counts).
 - **Files:** `src/agent/git/commit.ts` (new).
 - **Deps:** O8B-4A, O8B-5.
@@ -320,7 +320,23 @@ Common to all O8b tasks:
   - not signed even when the user's global config says `commit.gpgsign=true`.
 - **Security/compat:** —
 
-### O8B-7 Session wiring — BLOCKED(O8B-6)
+- **Result:**
+  - `src/agent/git/commit.ts`: `commitTurn()` → a `commit`, `completion` or `failed` claim.
+    - It checks that HEAD is the task branch (else `failed`/`commit`/`branch_switched`). If the AI committed during the turn, it runs `reset --soft` to the agent's known parent, so AI commits never stand and their content is checked.
+    - Then `add -A`, an empty diff → `completion`, then the O8B-5 checks (`secret_scan`/`checks` stage + code + count).
+    - Then `write-tree`, `commit-tree --no-gpg-sign`, and `update-ref` with the old value (CAS), plus `--shortstat` counts. All of it goes through `worktreeGit` (O8B-4A).
+  - `fleetIdentity`/`sanitizeNodeName` implement D24 (`[a-z0-9-]`, at most 40 characters). `commitMessage` is a fixed template: one line, control and bidi characters removed, a 72-character title.
+  - *Evidence:*
+    - a chain of 2 commits plus an empty turn is accepted by `sanitizeGitClaim` + `applyGitClaim`, and a replayed claim → `parent_mismatch`;
+    - the identity and message are exact;
+    - a planted secret → no commit, and the claim carries neither the secret nor the path;
+    - an AI commit holding a secret is caught and does not stand;
+    - a branch switch is refused;
+    - with `commit.gpgSign=true` and a fake `gpg.program` in the fleet config, gpg never runs and the commit has no `gpgsig`.
+    - `test/git-engine.test.ts` 33/33; default suite 188/188 ×2; ext 23 + 1 skip.
+  - Session wiring (sending claims, failing the session) is O8B-7.
+
+### O8B-7 Session wiring — READY
 - **Goal:** replace `git_engine_unavailable`: an assignment with `spec.git` prepares the cache and worktree, runs the driver with the worktree as its workspace, commits after each turn, and ends with a `completion` claim.
 - **Files:** `src/agent/agent.ts`, `src/agent/git/index.ts`.
 - **Deps:** O8B-6.
