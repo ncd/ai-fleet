@@ -8,7 +8,7 @@ import { commitTurn, fleetIdentity, type TurnClaim } from './commit.ts';
 import { ensureGitHome, GitError, runGit } from './run.ts';
 import { createWorktree, removeWorktree, WorktreeError } from './worktree.ts';
 import { publishBranch, type PushClaim } from './push.ts';
-import { CredentialError, credentialHelper, type CredentialHelper } from './credential.ts';
+import { CredentialError, credentialHelper, sshFetchEnv, type CredentialHelper } from './credential.ts';
 import { remoteFor } from './cache.ts';
 
 /**
@@ -98,6 +98,14 @@ export class GitEngine {
     return credentialHelper(file, url, root);
   }
 
+  /** O8c-2b: the deploy-key env for a fetch over ssh (never passed to push). */
+  private sshEnv(repo: string): Record<string, string> | undefined {
+    const g = this.policy.git;
+    if (!g?.sshKeyFile || !g.knownHostsFile) return undefined;
+    if (remoteFor(repo, repoRemote(this.policy, repo)).protocol !== 'ssh') return undefined;
+    return sshFetchEnv(g.sshKeyFile, g.knownHostsFile);
+  }
+
   /** Forget a finished session's record (its worktree stays for inspection and publishing). */
   forget(sessionId: string): void {
     try {
@@ -117,7 +125,7 @@ export class GitEngine {
     try {
       const cred = this.credential(git.repo);
       try {
-        cache = await fetchBase({ stateDir: this.stateDir, home: this.home, repo: git.repo, baseSha: git.baseSha, remote: repoRemote(this.policy, git.repo), config: cred?.config });
+        cache = await fetchBase({ stateDir: this.stateDir, home: this.home, repo: git.repo, baseSha: git.baseSha, remote: repoRemote(this.policy, git.repo), config: cred?.config, env: this.sshEnv(git.repo) });
       } finally {
         cred?.dispose();
       }

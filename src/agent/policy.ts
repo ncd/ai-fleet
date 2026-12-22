@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { isSha, isValidFleetBranch, normalizeRepo, type RepoAccess } from '../shared/git.ts';
 import { remoteFor } from './git/cache.ts';
-import { checkCredentialFile } from './git/credential.ts';
+import { checkCredentialFile, checkSshFiles } from './git/credential.ts';
 import type { ExecutionMode, SessionAssignment } from '../shared/types.ts';
 
 /**
@@ -26,6 +26,9 @@ export interface LocalPolicy {
     repos: { repo: string; access: RepoAccess; remote?: string }[];
     /** O8c-2: a 0600 file with the node's Git token (D20), used only by the agent's fetch/push over https. */
     credentialFile?: string;
+    /** O8c-2b: a read-only deploy key and pinned host keys for fetching over ssh (Docker, D21). Never used to push. */
+    sshKeyFile?: string;
+    knownHostsFile?: string;
   };
 }
 
@@ -53,6 +56,10 @@ export function checkAssignment(policy: LocalPolicy, a: SessionAssignment, activ
 export function gitRepos(policy: LocalPolicy): { repo: string; access: RepoAccess }[] {
   // Fail closed at start: a configured credential file must be private (the token is never echoed).
   if (policy.git?.credentialFile !== undefined) checkCredentialFile(policy.git.credentialFile);
+  if (policy.git?.sshKeyFile !== undefined || policy.git?.knownHostsFile !== undefined) {
+    if (!policy.git?.sshKeyFile || !policy.git?.knownHostsFile) throw new Error('git.sshKeyFile and git.knownHostsFile go together');
+    checkSshFiles(policy.git.sshKeyFile, policy.git.knownHostsFile);
+  }
   return (policy.git?.repos ?? []).map((r) => {
     const repo = normalizeRepo(r.repo);
     if (!repo || (r.access !== 'read' && r.access !== 'push-fleet')) throw new Error(`invalid policy.git.repos entry: ${JSON.stringify(r.repo).slice(0, 120)}`);

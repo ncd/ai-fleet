@@ -59,7 +59,7 @@ No task may:
 | O8D-2a | GitHub client and App auth (key from an injected provider) | DONE (`b0cff4e`) |
 | O8D-2b | App key storage on the Hub | NEEDS_OWNER_DECISION(DB migration vs key file) |
 | O8D-10 | Hub wiring | SPLIT → O8D-10a / O8D-10b |
-| O8D-10a | Scheduled integration (`GitHubIntegration`, key from a provider) | DONE |
+| O8D-10a | Scheduled integration (`GitHubIntegration`, key from a provider) | DONE (`76710dd`) |
 | O8D-10b | `hub main`: start the integration from the configured key | BLOCKED(O8D-2b) |
 | O8D-3 | Installation repo refresh | DONE (`87c8f26`) |
 | O8D-4 | `base_sha` resolution | DONE (`baa8bab`) |
@@ -71,7 +71,7 @@ No task may:
 | O8D-9 | Merge verification | DONE (`f741e9c`) |
 | O8C-1 | Refspec guard and push | DONE (`0aabf30`) |
 | O8C-2 | Fleet credential helper and canary | DONE (`b04dbb5`) |
-| O8C-2b | Docker read-only deploy key for fetch (D21, `GIT_SSH_COMMAND`) | READY |
+| O8C-2b | Docker read-only deploy key for fetch (D21, `GIT_SSH_COMMAND`) | DONE |
 | O8C-3 | Identity guard before push | DONE (`39e59a3`) |
 | O8E-1 | Dependencies by `remote_head_sha` | DONE (`21b3d91`) |
 | O8E-2 | Orchestrator brief and tools for Git | DONE (`865ffa3`) |
@@ -483,7 +483,7 @@ Common to all O8b tasks:
     - Default suite 209/209 ×2; ext 23 + 1 skip; Docker e2e 10/10.
   - *Split out:* O8C-2b, the Docker SSH deploy key (read-only fetch of private repos).
 
-### O8C-2b Docker read-only deploy key for fetch — READY
+### O8C-2b Docker read-only deploy key for fetch — DONE
 - **Goal:** a Docker node fetches a private repo with a read-only deploy key (D21). It uses `GIT_SSH_COMMAND="ssh -i <key> -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=<pinned>"`, and only the agent's fetch subprocess gets it.
 - **Files:** `src/agent/git/credential.ts`, `src/agent/policy.ts` (`git.sshKeyFile`, `git.knownHostsFile`), the Docker e2e.
 - **AC:**
@@ -492,6 +492,18 @@ Common to all O8b tasks:
   - pinned host keys only.
 - **Tests:** an SSH fetch from a local `sshd` would add infrastructure, so unit-test the env and the guards, plus the existing Docker read-only e2e.
 - **Security/compat:** the real deploy key is part of DG-G2RO.
+- **Result:**
+  - `policy.git.sshKeyFile` + `knownHostsFile`. They must be set together; checked at start by `gitRepos` and again at use.
+    - Key: a regular file, owned by the agent's UID, 0600, ≤ 16 KB.
+    - `known_hosts`: a regular file, not group/other-writable.
+    - Both paths: absolute and plain characters only, because `GIT_SSH_COMMAND` is shell-parsed.
+  - `sshFetchEnv()` gives `ssh -F /dev/null -i <key> -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=<pinned> -o GlobalKnownHostsFile=/dev/null -o PasswordAuthentication=no -o ForwardAgent=no -o ClearAllForwardings=yes`.
+  - `GitEngine` passes it to `fetchBase` (new `env` option) only for ssh remotes. `publish()` never uses it; a static test asserts this.
+  - *Evidence:*
+    - a fake `ssh` in PATH records exactly that key and options, and that no `SSH_AUTH_SOCK` gets through;
+    - each file rule refuses, and so does a half-configured policy.
+    - Default suite 249/249 ×2; Docker e2e 10/10.
+  - A real SSH fetch with a real deploy key is part of DG-G2RO.
 
 ### O8C-3 Identity guard before push — DONE
 - **Goal:** every commit in `base_sha..head_sha` has the node's fleet author and committer (D24), else the push is refused.

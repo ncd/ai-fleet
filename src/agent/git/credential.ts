@@ -73,3 +73,37 @@ export function credentialHelper(file: string, url: string, tmpRoot: string): Cr
     dispose: () => rmSync(dir, { recursive: true, force: true }),
   };
 }
+
+/**
+ * O8c-2b: a read-only SSH deploy key (D21, Docker nodes) for the agent's fetch over ssh only.
+ * Same file rules as the token; host keys are pinned (no TOFU, no agent, no user ssh config).
+ * The paths go into GIT_SSH_COMMAND (shell-parsed by Git), so only plain path characters pass.
+ */
+const PLAIN_PATH = /^\/[A-Za-z0-9._\/-]+$/;
+
+export function checkSshFiles(keyFile: string, knownHostsFile: string): void {
+  for (const [f, what] of [[keyFile, 'git.sshKeyFile'], [knownHostsFile, 'git.knownHostsFile']] as const) {
+    if (typeof f !== 'string' || !PLAIN_PATH.test(f) || f.includes('..')) throw new CredentialError(`${what} must be an absolute path of plain characters`);
+    let st;
+    try {
+      st = lstatSync(f);
+    } catch {
+      throw new CredentialError(`${what} does not exist`);
+    }
+    if (!st.isFile()) throw new CredentialError(`${what} must be a regular file (not a symlink)`);
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid() && f === keyFile) throw new CredentialError("git.sshKeyFile must be owned by the agent's user");
+    if (f === keyFile && (st.mode & 0o077) !== 0) throw new CredentialError('git.sshKeyFile must not be readable by group or others (chmod 600)');
+    if (f === knownHostsFile && (st.mode & 0o022) !== 0) throw new CredentialError('git.knownHostsFile must not be writable by group or others');
+    if (st.size > 16 * 1024) throw new CredentialError(`${what} is too large`);
+  }
+}
+
+/** `GIT_SSH_COMMAND` for one fetch: this key only, pinned host keys, no agent, no prompts. */
+export function sshFetchEnv(keyFile: string, knownHostsFile: string): { GIT_SSH_COMMAND: string } {
+  checkSshFiles(keyFile, knownHostsFile);
+  return {
+    GIT_SSH_COMMAND: ['ssh', '-F', '/dev/null', '-i', keyFile, '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none', '-o', 'BatchMode=yes',
+      '-o', 'StrictHostKeyChecking=yes', '-o', `UserKnownHostsFile=${knownHostsFile}`, '-o', 'GlobalKnownHostsFile=/dev/null', '-o', 'PasswordAuthentication=no',
+      '-o', 'ForwardAgent=no', '-o', 'ClearAllForwardings=yes'].join(' '),
+  };
+}

@@ -779,6 +779,10 @@ describe('Only O8c publishes', () => {
     assert.deepEqual(offenders, ['git/push.ts']);
     const src = readFileSync(path.join(dir, 'git', 'push.ts'), 'utf8');
     assert.ok(!/['"`]--force|['"`]-f['"`]|--mirror|--all['"`]|--tags['"`]|--delete/.test(src), 'no force, mirror, all, tags or delete flags');
+    // O8c-2b: the read-only deploy key is never part of a push.
+    const engine = readFileSync(path.join(dir, 'git', 'index.ts'), 'utf8');
+    const publish = engine.slice(engine.indexOf('async publish('), engine.indexOf('head(sessionId'));
+    assert.ok(publish.length > 100 && !/sshEnv|GIT_SSH_COMMAND/.test(publish) && !/GIT_SSH_COMMAND/.test(src));
   });
 });
 
@@ -1003,6 +1007,56 @@ describe('O8C-2 fleet credential helper', () => {
       assert.deepEqual(execFileSync('find', [dir, '-name', 'cred-*'], { encoding: 'utf8' }).trim(), '', 'helpers removed');
     } finally {
       writeFileSync(cfg, clean);
+    }
+  });
+});
+
+describe('O8C-2b read-only SSH deploy key for fetch', () => {
+  it('fetches over ssh with only the deploy key and pinned host keys; file rules fail closed', async () => {
+    const { checkSshFiles, sshFetchEnv } = await import('../src/agent/git/credential.ts');
+    const dir = realpathSync(mkdtempSync(path.join(tmpdir(), 'o8c2b-')));
+    const savedPath = process.env.PATH;
+    try {
+      const key = path.join(dir, 'deploy_key');
+      const known = path.join(dir, 'known_hosts');
+      writeFileSync(key, '-----BEGIN OPENSSH PRIVATE KEY-----\nnot-a-real-key\n-----END OPENSSH PRIVATE KEY-----\n', { mode: 0o600 });
+      writeFileSync(known, 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n', { mode: 0o644 });
+      const env = sshFetchEnv(key, known).GIT_SSH_COMMAND;
+      for (const opt of ['-F /dev/null', `-i ${key}`, 'IdentitiesOnly=yes', 'IdentityAgent=none', 'BatchMode=yes', 'StrictHostKeyChecking=yes', `UserKnownHostsFile=${known}`, 'GlobalKnownHostsFile=/dev/null']) {
+        assert.ok(env.includes(opt), opt);
+      }
+      // A fake ssh records how Git invokes it (no network).
+      const bin = path.join(dir, 'bin');
+      mkdirSync(bin);
+      const log = path.join(dir, 'ssh.log');
+      writeFileSync(path.join(bin, 'ssh'), `#!/bin/sh\necho "$@" >> "${log}"\necho "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "${log}"\nexit 255\n`, { mode: 0o755 });
+      process.env.PATH = `${bin}:${savedPath}`;
+      process.env.SSH_AUTH_SOCK = '/tmp/should-not-pass';
+      const stateDir = path.join(dir, 'state');
+      const home = ensureGitHome(stateDir);
+      await assert.rejects(fetchBase({ stateDir, home, repo: 'github.com/acme/app', baseSha: 'a'.repeat(40), remote: 'git@github.com:acme/app.git', env: { GIT_SSH_COMMAND: env } }),
+        (e: unknown) => e instanceof GitCacheError && e.code === 'fetch_failed');
+      const seen = readFileSync(log, 'utf8');
+      assert.match(seen, new RegExp(`-i ${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+      assert.match(seen, /IdentitiesOnly=yes/);
+      assert.match(seen, /git@github\.com/);
+      assert.match(seen, /SSH_AUTH_SOCK=\n/, 'no agent socket reaches ssh');
+      // File rules.
+      chmodSync(key, 0o640);
+      assert.throws(() => checkSshFiles(key, known), /chmod 600/);
+      chmodSync(key, 0o600);
+      chmodSync(known, 0o666);
+      assert.throws(() => checkSshFiles(key, known), /not be writable/);
+      chmodSync(known, 0o644);
+      assert.throws(() => checkSshFiles(path.join(dir, "it's"), known), /plain characters/);
+      symlinkSync(key, path.join(dir, 'link'));
+      assert.throws(() => checkSshFiles(path.join(dir, 'link'), known), /regular file/);
+      assert.throws(() => gitRepos({ allowedModes: [], agents: [], workspaceRoots: [], maxConcurrency: 1, git: { repos: [], sshKeyFile: key } }), /go together/);
+      gitRepos({ allowedModes: [], agents: [], workspaceRoots: [], maxConcurrency: 1, git: { repos: [], sshKeyFile: key, knownHostsFile: known } });
+    } finally {
+      process.env.PATH = savedPath;
+      delete process.env.SSH_AUTH_SOCK;
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
