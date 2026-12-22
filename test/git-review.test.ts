@@ -58,6 +58,9 @@ describe('O8F-1 SHA-bound review approvals', () => {
     assert.match(r.question, new RegExp(`branch ${ws(id).branch.replace(/\//g, '\\/')}`));
     assert.equal(ws(id).review_approval_id, r.id);
     assert.deepEqual(f.hub.openReviews(f.tenantId), [], 'one review per head');
+    // O8f-2: the review carries the verified Git view with SHA-bound links.
+    assert.equal(r.git.links.compare, `https://github.com/acme/app/compare/${r.git.diffBaseSha}...${sha}`);
+    assert.match(r.git.links.pr, /\/compare\/main\.\.\.fleet\/.+\?expand=1$/);
     // A job token can never answer it (owner only).
     await f.owner.call('approval_answer', { approvalId: r.id, choices: [`approve-${sha}`] });
     assert.deepEqual([ws(id).state, ws(id).reviewed_sha], ['reviewed', sha]);
@@ -90,5 +93,33 @@ describe('O8F-1 SHA-bound review approvals', () => {
     await assert.rejects(f.owner.call('approval_answer', { approvalId: r.id, choices: [r.options[0].id] }), /stale_review/);
     assert.equal(ws(id).state, 'remote_published');
     assert.equal((await f.owner.call<any>('approval_get', { approvalId: r.id }).catch(() => null))?.status ?? (await reviews()).find((a) => a.id === r.id).status, 'cancelled');
+  });
+});
+
+describe('O8F-2 SHA-bound GitHub links', () => {
+  const B = 'fleet/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222';
+  const [base, head] = ['a'.repeat(40), 'b'.repeat(40)];
+
+  it('builds compare and PR links only from verified values', async () => {
+    const { gitLinks } = await import('../src/shared/git.ts');
+    assert.deepEqual(gitLinks({ repo: 'github.com/Acme/App', branch: B, diffBaseSha: base, remoteHeadSha: head }), {
+      compare: `https://github.com/acme/app/compare/${base}...${head}`,
+      pr: `https://github.com/acme/app/compare/main...${B}?expand=1`,
+    });
+    assert.equal(gitLinks({ repo: APP, branch: B, diffBaseSha: base, remoteHeadSha: head, prNumber: 7 }).pr, 'https://github.com/acme/app/pull/7');
+    assert.deepEqual(gitLinks({ repo: APP, branch: B, diffBaseSha: null, remoteHeadSha: null }), { compare: null, pr: null }, 'nothing before verification');
+    assert.deepEqual(gitLinks({ repo: 'https://evil.example/x', branch: B, diffBaseSha: base, remoteHeadSha: head }), { compare: null, pr: null });
+    assert.deepEqual(gitLinks({ repo: APP, branch: 'main', diffBaseSha: base, remoteHeadSha: head }), { compare: null, pr: null });
+  });
+
+  it('the Inbox renders them escaped, in a new tab without opener', async () => {
+    const { gitLinksRow } = await import(String(new URL('../ui/js/live/inbox.js', import.meta.url)));
+    const html = gitLinksRow({ diffBaseSha: base, remoteHeadSha: head, prNumber: 3, prState: 'open', ciState: 'failure',
+      links: { compare: `https://github.com/acme/app/compare/${base}...${head}`, pr: 'https://github.com/acme/app/pull/3?x="><script>' } });
+    assert.match(html, /href="https:\/\/github\.com\/acme\/app\/compare\/a{40}\.\.\.b{40}" target="_blank" rel="noopener noreferrer">Diff aaaaaaa…bbbbbbb</);
+    assert.match(html, />PR #3 \(open\)</);
+    assert.match(html, /CI failure/);
+    assert.ok(!html.includes('"><script>'), 'escaped');
+    assert.equal(gitLinksRow({ links: { compare: null, pr: null } }), '');
   });
 });

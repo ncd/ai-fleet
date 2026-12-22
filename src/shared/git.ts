@@ -84,3 +84,18 @@ export function repoScopeGap(repo: RepoId, scopes: { job: readonly string[] | un
   if (!scopes.nodes?.includes(repo)) return 'node allowlist';
   return null;
 }
+
+/**
+ * O8f-2: SHA-bound GitHub web links for a task branch (opened by the owner in a browser; the Hub
+ * never calls them). `compare` shows exactly diffBase…head; `pr` is the task's PR, or GitHub's
+ * "open a pull request" page for the branch. Null when the inputs are not verified values.
+ */
+export function gitLinks(w: { repo: string; branch: string; diffBaseSha: string | null; remoteHeadSha: string | null; prNumber?: number | null }): { compare: string | null; pr: string | null } {
+  const id = normalizeRepo(w.repo);
+  if (!id || !isValidFleetBranch(w.branch)) return { compare: null, pr: null };
+  const web = `https://${id}`;
+  const compare = isSha(w.diffBaseSha) && isSha(w.remoteHeadSha) ? `${web}/compare/${w.diffBaseSha}...${w.remoteHeadSha}` : null;
+  const pr = Number.isInteger(w.prNumber) && (w.prNumber as number) > 0 ? `${web}/pull/${w.prNumber}`
+    : isSha(w.remoteHeadSha) ? `${web}/compare/main...${w.branch.split('/').map(encodeURIComponent).join('/')}?expand=1` : null;
+  return { compare, pr };
+}

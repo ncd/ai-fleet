@@ -73,8 +73,8 @@ No task may:
 | O8C-3 | Identity guard before push | DONE (`39e59a3`) |
 | O8E-1 | Dependencies by `remote_head_sha` | DONE (`21b3d91`) |
 | O8E-2 | Orchestrator brief and tools for Git | DONE (`865ffa3`) |
-| O8F-1 | SHA-bound review approvals | DONE |
-| O8F-2 | Inbox compare / open-PR links | READY |
+| O8F-1 | SHA-bound review approvals | DONE (`1ffe8fc`) |
+| O8F-2 | Inbox compare / open-PR links | DONE |
 | O8G-1 | PWA Git state on the job page | READY |
 | O8G-2 | Diff and CI from GitHub in the PWA | BLOCKED(O8G-1, O8D-8) |
 | O8H-1 | MVP Git flow end to end (fake GitHub) and live-demo step | BLOCKED(O8E-2, O8F-2, O8D-9) |
@@ -825,9 +825,21 @@ All against the fake API.
     - an answer after an unseen move → `stale_review`.
     - Default suite 241/241 ×2; ext 23 + 1 skip.
 
-### O8F-2 Inbox compare / open-PR links — READY
+### O8F-2 Inbox compare / open-PR links — DONE
 - **Goal:** SHA-bound GitHub URLs (compare `diff_base_sha...remote_head_sha`, open PR) in the approval and the PWA.
 - **Tests:** URL shape; UI check.
+- **Result:**
+  - `gitLinks()` in `src/shared/git.ts` is pure and only takes verified values:
+    - `compare`: `https://github.com/<o>/<r>/compare/<diff_base>...<remote_head>`;
+    - `pr`: `/pull/<n>` when known, else `compare/main...<branch>?expand=1`;
+    - null before verification or for a non-canonical repo or non-fleet branch.
+  - `gitView` (`task_get`/`task_list`) adds `reviewedSha`, `prNumber`, `prState`, `ciState`, `mergeSha` and `links`. Review approvals carry `git` (that view).
+  - Inbox: `gitLinksRow()` renders Diff / PR / CI buttons, escaped, `target=_blank rel="noopener noreferrer"`. The Hub never calls these URLs.
+  - *Evidence:*
+    - URL shapes and refusals;
+    - the review approval carries the links (e2e);
+    - UI HTML escaped, with rel/target;
+    - default suite 243/243 ×2; `demo:live --check` 7/7.
 
 ---
 

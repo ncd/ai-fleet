@@ -9,7 +9,7 @@ import { assertMasterKey, decryptSecret, encryptSecret } from './secrets.ts';
 import { buildHubTools } from './tools.ts';
 import { handoffBrief, ORCHESTRATOR_KEY, orchestratorBrief } from './orchestrator.ts';
 import { applyGitClaim, ATTEMPT_RESETTABLE, sanitizeGitClaim, type GitClaim, type GitState } from './git-guard.ts';
-import { isSha, isValidBaseRef, normalizeRepo, repoScopeGap, taskBranch } from '../shared/git.ts';
+import { gitLinks, isSha, isValidBaseRef, normalizeRepo, repoScopeGap, taskBranch } from '../shared/git.ts';
 import { requirementText, safeRelPath, satisfies, statusFromSession, TASK_KEY, TASK_LIMITS, validateRequires } from './tasks.ts';
 import { applySignal, isAvailable, parseRateLimit, type QuotaState } from '../shared/quota.ts';
 import { HttpError, readJson, readRaw, requestToken, sendJson } from '../shared/http.ts';
@@ -1959,6 +1959,8 @@ export class Hub {
       repo: w.repo, branch: w.branch, baseRef: w.base_ref, publish: w.publish, state: w.state,
       baseSha: w.base_sha, headSha: w.head_sha, remoteHeadSha: w.remote_head_sha, diffBaseSha: w.diff_base_sha,
       verified: ['remote_published', 'reviewed', 'merged'].includes(w.state), verifiedAt: w.verified_at,
+      reviewedSha: w.reviewed_sha, prNumber: w.pr_number, prState: w.pr_state, ciState: w.ci_state, mergeSha: w.merge_sha,
+      links: gitLinks({ repo: w.repo, branch: w.branch, diffBaseSha: w.diff_base_sha, remoteHeadSha: w.remote_head_sha, prNumber: w.pr_number }),
     };
   }
 
@@ -2232,6 +2234,8 @@ export class Hub {
   private approvalView(a: ApprovalRow) {
     return {
       id: a.id, jobId: a.job_id, taskId: a.task_id, requestedBy: a.requested_by, question: a.question, options: JSON.parse(a.options),
+      // O8f-2: a review carries the task's Git view (verified SHAs, PR, CI and SHA-bound links).
+      ...(a.requested_by === REVIEW_ACTOR && a.task_id ? { git: this.gitView(a.task_id) } : {}),
       multiSelect: a.multi === 1, allowText: a.allow_text === 1, status: a.status, answer: a.answer ? JSON.parse(a.answer) : null,
       answeredAt: a.answered_at, createdAt: a.created_at, expiresAt: a.expires_at,
     };

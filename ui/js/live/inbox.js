@@ -11,11 +11,22 @@ function approvalCard(a) {
   return `<form class="card card-pad stack tight" id="ap-${esc(a.id)}" data-approval="${esc(a.id)}" onsubmit="return false">
     <div class="row wrap" style="gap:8px"><span class="pill warn">${icon('message', 'sm')}question</span><span class="small muted">job ${esc(a.jobId.slice(0, 8))} · asked ${rel(a.createdAt)} · by ${a.requestedBy.startsWith('job:') ? 'the orchestrator' : esc(a.requestedBy)}</span></div>
     <p style="margin:6px 0;white-space:pre-wrap">${esc(a.question)}</p>
+    ${a.git ? gitLinksRow(a.git) : ''}
     ${options ? `<div>${options}</div>` : ''}
     ${a.allowText ? `<textarea class="input" name="text" rows="2" placeholder="${a.options.length ? 'Optional: add a note' : 'Your answer'}"></textarea>` : ''}
     <div class="notice crit" data-error hidden></div>
     <div class="row" style="justify-content:flex-end"><button class="btn primary" data-live="answer" data-id="${esc(a.id)}">${icon('send', 'sm')}Answer</button></div>
   </form>`;
+}
+
+/** O8f-2: SHA-bound GitHub links for a review (verified values only; opened in a new tab). */
+export function gitLinksRow(g) {
+  const link = (href, label) => `<a class="btn sm" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>`;
+  const parts = [];
+  if (g.links?.compare) parts.push(link(g.links.compare, `Diff ${String(g.diffBaseSha).slice(0, 7)}…${String(g.remoteHeadSha).slice(0, 7)}`));
+  if (g.links?.pr) parts.push(link(g.links.pr, g.prNumber ? `PR #${g.prNumber}${g.prState ? ` (${g.prState})` : ''}` : 'Open pull request'));
+  if (g.ciState) parts.push(`<span class="pill ${g.ciState === 'success' ? 'good' : g.ciState === 'failure' ? 'crit' : 'neutral'}">CI ${esc(g.ciState)}</span>`);
+  return parts.length ? `<div class="row wrap" style="gap:8px" data-git-links>${parts.join('')}</div>` : '';
 }
 
 function answered(a) {
