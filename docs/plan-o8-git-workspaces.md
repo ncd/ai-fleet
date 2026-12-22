@@ -107,11 +107,11 @@ CREATE TABLE git_workspaces (
 CREATE UNIQUE INDEX git_ws_task ON git_workspaces (task_id);            -- one workspace record per task
 CREATE TABLE github_integration (
   tenant_id TEXT PRIMARY KEY, app_id TEXT NOT NULL, installation_id TEXT NOT NULL,
-  private_key_enc TEXT NOT NULL,      -- AES-GCM (secrets.ts), never returned by any API
   repos TEXT NOT NULL,                -- repos the installation can read (refreshed from GitHub)
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 ```
 
+- **App private key (DG-KEY = B, 2026-12-22):** the key is not in the database. It is a 0600 PEM file on the Hub host named by `FLEET_GITHUB_APP_KEY_FILE` (decision log A-18; runbook-operations.md §8). An earlier draft had a `private_key_enc` column here; it was never built.
 - **Task spec** gains `git: { repo, baseRef, publish: 'none' | 'branch' }`. The Hub resolves `baseRef` to `base_sha` through the Read Integration, and the node gets the exact SHA.
 - **Git events** use the existing `events` table: `type: 'git'` with `kind ∈ { workspace, sync, commit, push, completion, failed }`.
 - Events carry SHAs, a branch, counts and file stats, but **no file content**. Diffs are read from GitHub.

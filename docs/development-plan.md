@@ -55,7 +55,7 @@ Invariants that every milestone keeps:
 | Stats | O9 | Proposal, owner gate DG-O9 |
 | Productization | P1–P3 | **Done** (doctor, service templates and runbook, backup/restore/retention); P4 is DG-P4 |
 
-Evidence baseline at `eab1056` (all READY work done): typecheck clean; default suite 266/266; `test:ext` 23 pass + 1 skip; Docker e2e 10/10; `demo:live --check` 7/7; no leaked daemons or temp dirs.
+Evidence baseline at `e657089` (all READY work done after DG-KEY): typecheck clean; default suite 274/274; `test:ext` 23 pass + 1 skip; Docker e2e 10/10; `demo:live --check` 8/8 (step 8: Git on the fake GitHub through the key-file path); no leaked daemons, temp dirs or `fleet-*` containers.
 
 ## 4. Milestones and dependencies
 

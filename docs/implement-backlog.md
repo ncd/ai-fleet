@@ -57,10 +57,10 @@ No task may:
 | O8D-1 | Fake GitHub API (test support) | DONE (`ea082d9`) |
 | O8D-2 | App auth and key storage | SPLIT → O8D-2a / O8D-2b |
 | O8D-2a | GitHub client and App auth (key from an injected provider) | DONE (`b0cff4e`) |
-| O8D-2b | App key storage on the Hub (key file, DG-KEY = B) | DONE |
+| O8D-2b | App key storage on the Hub (key file, DG-KEY = B) | DONE (`5354b4a`) |
 | O8D-10 | Hub wiring | SPLIT → O8D-10a / O8D-10b |
 | O8D-10a | Scheduled integration (`GitHubIntegration`, key from a provider) | DONE (`76710dd`) |
-| O8D-10b | `hub main`: start the integration from the configured key | DONE |
+| O8D-10b | `hub main`: start the integration from the configured key | DONE (`5354b4a`) |
 | O8D-3 | Installation repo refresh | DONE (`87c8f26`) |
 | O8D-4 | `base_sha` resolution | DONE (`baa8bab`) |
 | O8D-5 | Push verifier (D25) | DONE (`42e0506`) |
@@ -80,8 +80,8 @@ No task may:
 | O8G-1 | PWA Git state on the job page | DONE (`4611e66`) |
 | O8G-2 | Diff and CI from GitHub in the PWA | DONE (`7ee564b`) |
 | O8H-1 | MVP Git flow end to end (fake GitHub) | DONE (`97f55fe`) |
-| O8H-2 | Live demo: Git step on the fake GitHub (headless Chrome) | DONE |
-| T-4 | PWA job page: "up to undefined tasks" on direct jobs; Hub reviews labelled as the orchestrator's question | DONE |
+| O8H-2 | Live demo: Git step on the fake GitHub (headless Chrome) | DONE (`680bf1b`) |
+| T-4 | PWA job page: "up to undefined tasks" on direct jobs; Hub reviews labelled as the orchestrator's question | DONE (`e657089`) |
 | O8B2-1 | AI launcher (run AI CLI as another user) | DONE (`7c8b9c7`) |
 | O8B2-2 | UID self-check, fail closed | DONE (`3d08fe2`) |
 | O8B2-3 | Worktree permissions for two users | DONE (`9d76ae7`) |
@@ -594,7 +594,7 @@ All against the fake API.
   - a canary key is never found in DB plaintext, logs or responses;
   - a wrong key gives a clear error and no state change.
 - **Security/compat:** schema change is additive (migration rule: noted in the commit); D12.
-- **Gate:** it adds a column to the Hub database (`ALTER TABLE github_integration ADD COLUMN private_key_enc`). Owner rule: ask before database migrations, so this waits for an explicit OK.
+- **Gate:** it adds a column to the Hub database (`ALTER TABLE github_integration ADD COLUMN private_key_enc`). Owner rule: ask before database migrations, so this waits for an explicit OK. *(Superseded: DG-KEY = B, a key file, no column; see O8D-2b.)*
 
 ### O8D-2a GitHub client and App auth — DONE
 - **Goal:** `src/hub/github/client.ts`:
