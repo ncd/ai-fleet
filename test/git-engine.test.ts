@@ -5,6 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeF
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { ensureGitHome, gitEnv, GitError, runGit, untrusted, type GitRunOptions } from '../src/agent/git/run.ts';
+import { fixtureGit, fixtureGitAsync, GitServer, supportsSha256, TEST_CREDENTIAL } from './support/git-server.ts';
 
 // O8b: the Native Agent's Git engine. Real `git`, local files only: no network, no credentials.
 // Repository content and the user's own Git configuration are treated as hostile.
@@ -140,5 +141,48 @@ describe('O8B-1 safe Git runner', () => {
     await assert.rejects(runGit(opts({ maxOutput: 10 }), ['log']), (e: unknown) => e instanceof GitError && e.code === 'git_output_limit');
     await assert.rejects(runGit(opts(), ['rev-parse', '--verify', 'nope^{commit}']), (e: unknown) => e instanceof GitError && e.code === 'git_failed' && e.exitCode !== null);
     assert.match((await runGit(opts(), ['rev-parse', 'HEAD'])).trim(), /^[0-9a-f]{40}$/);
+  });
+});
+
+describe('O8B-2 test Git server (local transports only)', () => {
+  let server: GitServer;
+  let dir: string;
+  let home: string;
+  before(async () => {
+    server = await GitServer.start();
+    dir = mkdtempSync(path.join(tmpdir(), 'o8b-srv-'));
+    home = ensureGitHome(path.join(dir, 'state'));
+  });
+  after(async () => {
+    await server.stop();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('serves fetch over git:// (by SHA too) and push over http:// only with the test credential', async () => {
+    const seed = server.createRepo('acme/app');
+    assert.match(seed, /^[0-9a-f]{40}$/);
+    const next = server.commit('acme/app', 'main', { 'b.txt': 'b\n' });
+    const bare = path.join(dir, 'cache.git');
+    await runGit({ home, cwd: dir, protocols: ['git'] }, ['init', '-q', '--bare', bare]);
+    await runGit({ home, gitDir: bare, protocols: ['git'] }, ['fetch', '-q', '--no-tags', server.gitUrl('acme/app'), seed]);
+    assert.equal((await runGit({ home, gitDir: bare }, ['cat-file', '-t', seed])).trim(), 'commit', 'fetched an exact SHA');
+    await assert.rejects(runGit({ home, gitDir: bare, protocols: ['https'] }, ['fetch', '-q', server.gitUrl('acme/app'), next]), GitError, 'git:// needs explicit permission');
+
+    const work = path.join(dir, 'work');
+    await fixtureGitAsync(dir, ['clone', '-q', server.httpUrl('acme/app'), work]);
+    fixtureGit(work, ['commit', '-q', '--allow-empty', '-m', 'x']);
+    const mine = fixtureGit(work, ['rev-parse', 'HEAD']);
+    await assert.rejects(fixtureGitAsync(work, ['push', '-q', 'origin', 'HEAD:refs/heads/fleet-test']), 'no credential → refused');
+    assert.equal(server.head('acme/app', 'fleet-test'), null);
+    const withCred = server.httpUrl('acme/app').replace('http://', `http://${TEST_CREDENTIAL.username}:${TEST_CREDENTIAL.password}@`);
+    await fixtureGitAsync(work, ['push', '-q', withCred, 'HEAD:refs/heads/fleet-test']);
+    assert.equal(server.head('acme/app', 'fleet-test'), mine);
+    assert.ok(server.pushes.some((p) => p.authorized) && server.pushes.some((p) => !p.authorized));
+    assert.ok(server.pushes.every((p) => p.repo === 'acme/app'));
+  });
+
+  it('creates SHA-256 repositories when this git supports them', (t) => {
+    if (!supportsSha256()) return t.skip('git without SHA-256 support');
+    assert.match(server.createRepo('acme/sha256', { objectFormat: 'sha256' }), /^[0-9a-f]{64}$/);
   });
 });
