@@ -45,10 +45,10 @@ No task may:
 | O8A-F2 | Migration test on a pre-O8a database | READY (low) |
 | O8B-1 | Safe Git runner | DONE (`b454554`) |
 | T-1 | Flaky V3 test: graceful-stop state assertion under load | DONE (`e3224f3`) |
-| T-2 | Flaky O4 test: CLI cancel delayed by endpoint antivirus | DONE |
+| T-2 | Flaky O4 test: CLI cancel delayed by endpoint antivirus | DONE (`c911b72`) |
 | O8B-2 | Test Git server (daemon + http-backend) | DONE (`22c8ac6`) |
-| O8B-3 | Bare cache and fetch at an exact SHA | READY |
-| O8B-4 | Worktree per task | BLOCKED(O8B-3) |
+| O8B-3 | Bare cache and fetch at an exact SHA | DONE |
+| O8B-4 | Worktree per task | READY |
 | O8B-5 | Secret scan and commit checks | READY |
 | O8B-6 | Commit after the turn (D24 identity) | BLOCKED(O8B-4, O8B-5) |
 | O8B-7 | Session wiring: Git sessions end to end on a node | BLOCKED(O8B-6) |
@@ -179,7 +179,7 @@ Common to all O8b tasks:
   - Push discovery (`info/refs?service=git-receive-pack`) is refused with 401 before any pack upload, so `pushes` records every push request, not only the upload.
   - *Evidence:* `test/git-engine.test.ts` 10/10, five consecutive runs; no `git daemon` left behind.
 
-### O8B-3 Bare cache and fetch at an exact SHA — READY
+### O8B-3 Bare cache and fetch at an exact SHA — DONE
 - **Goal:** one bare cache per repo at `<stateDir>/git/<owner>__<name>.git`, with a per-repo lock, fetching the exact `base_sha`.
 - **Files:** `src/agent/git/cache.ts` (new), `src/agent/policy.ts` (`git.repos[].remote` override, A-3).
 - **Deps:** O8B-1, O8B-2.
@@ -195,8 +195,24 @@ Common to all O8b tasks:
   - two parallel fetches on the same repo serialize;
   - a remote override is never reported in `capabilities`.
 - **Security/compat:** the policy gains an optional field; old policies are valid.
+- **Result:**
+  - `src/agent/git/cache.ts`:
+    - `cachePath`;
+    - `remoteFor`: the default https URL, or an override limited to https/http/git/ssh. It refuses:
+      - local paths, `file://` and `ext::`;
+      - credentials in the URL;
+      - users, hosts or paths that start with `-`.
+    - `withRepoLock`: in-process, per cache.
+    - `fetchBase`: SHA-1/SHA-256 cache by `base_sha` length. A mismatch → `sha_algorithm_mismatch`. It fetches `+<sha>:refs/fleet/base/<sha>` with only the URL's protocol. It skips the fetch when the commit is already cached. "Not our ref" → `base_sha_not_found`; transport errors → `fetch_failed`.
+  - `policy.git.repos[].remote`:
+    - validated at agent start; the error names the repo, never the URL;
+    - `gitRepos` never returns it;
+    - `repoRemote()` reads it.
+  - *Open point:* the branch fallback takes an optional `fallbackBranch`. `SessionGit` has no `baseRef`, so the wiring (O8B-7) can use it only if the assignment contract gains that field. Adding it is a frozen-contract change, left for O8B-7 / the owner. With fetch by SHA (GitHub default) it is not needed.
+  - *Test server:* `protocolV0` serves a repo over HTTP with protocol v0 only. Protocol v2 accepts any reachable SHA even with `allowReachableSHA1InWant=false`, so that setting alone cannot simulate a refusing server.
+  - *Evidence:* `test/git-engine.test.ts` 16/16, three runs.
 
-### O8B-4 Worktree per task — BLOCKED(O8B-3)
+### O8B-4 Worktree per task — READY
 - **Goal:** `git worktree add -b fleet/<job>/<task> <root>/jobs/<job>/<task> <base_sha>` from the cache.
 - **Files:** `src/agent/git/worktree.ts` (new).
 - **Deps:** O8B-3.

@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { isSha, isValidFleetBranch, normalizeRepo, type RepoAccess } from '../shared/git.ts';
+import { remoteFor } from './git/cache.ts';
 import type { ExecutionMode, SessionAssignment } from '../shared/types.ts';
 
 /**
@@ -16,8 +17,11 @@ export interface LocalPolicy {
   commands?: string[];
   /** Extra regexes redacted from every event the node sends. */
   redactPatterns?: string[];
-  /** O8a: repos this node may work on, and how (local decision; the Hub cannot change it). */
-  git?: { repos: { repo: string; access: RepoAccess }[] };
+  /**
+   * O8a: repos this node may work on, and how (local decision; the Hub cannot change it).
+   * `remote` (O8b, A-3) overrides the fetch URL for tests or SSH deploy keys; it stays local.
+   */
+  git?: { repos: { repo: string; access: RepoAccess; remote?: string }[] };
 }
 
 /** Returns a rejection reason, or null when the assignment is allowed. */
@@ -44,9 +48,24 @@ export function checkAssignment(policy: LocalPolicy, a: SessionAssignment, activ
 export function gitRepos(policy: LocalPolicy): { repo: string; access: RepoAccess }[] {
   return (policy.git?.repos ?? []).map((r) => {
     const repo = normalizeRepo(r.repo);
-    if (!repo || (r.access !== 'read' && r.access !== 'push-fleet')) throw new Error(`invalid policy.git.repos entry: ${JSON.stringify(r).slice(0, 120)}`);
+    if (!repo || (r.access !== 'read' && r.access !== 'push-fleet')) throw new Error(`invalid policy.git.repos entry: ${JSON.stringify(r.repo).slice(0, 120)}`);
+    if (r.remote !== undefined) {
+      try {
+        remoteFor(repo, r.remote);
+      } catch {
+        // The override may embed something private: name the repo, never echo the URL.
+        throw new Error(`invalid policy.git.repos remote for ${repo}`);
+      }
+    }
+    // The remote override is local only: never part of what the node reports.
     return { repo, access: r.access };
   });
+}
+
+/** O8b: the local remote override for a repo, if any (A-3). */
+export function repoRemote(policy: LocalPolicy, repo: string): string | undefined {
+  const id = normalizeRepo(repo);
+  return id ? (policy.git?.repos ?? []).find((r) => normalizeRepo(r.repo) === id)?.remote : undefined;
 }
 
 export function isInsideRoots(workspace: string, roots: string[]): boolean {

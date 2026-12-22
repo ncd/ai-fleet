@@ -73,6 +73,8 @@ export class GitServer {
   private httpPort = 0;
   /** Push requests (discovery and pack upload) seen by the HTTP server, for assertions. */
   readonly pushes: { repo: string; authorized: boolean }[] = [];
+  /** Repos served over HTTP with Git protocol v0 only, where `uploadpack.allowReachableSHA1InWant=false` refuses fetch by SHA. */
+  readonly protocolV0 = new Set<string>();
 
   private constructor(root: string) {
     this.root = root;
@@ -166,7 +168,7 @@ export class GitServer {
         GIT_PROJECT_ROOT: this.root, GIT_HTTP_EXPORT_ALL: '1', PATH_INFO: url.pathname, QUERY_STRING: url.search.slice(1),
         REQUEST_METHOD: req.method ?? 'GET', CONTENT_TYPE: req.headers['content-type'] ?? '',
         ...(req.headers['content-encoding'] ? { HTTP_CONTENT_ENCODING: String(req.headers['content-encoding']) } : {}),
-        ...(req.headers['git-protocol'] ? { GIT_PROTOCOL: String(req.headers['git-protocol']) } : {}),
+        ...(req.headers['git-protocol'] && !this.protocolV0.has(url.pathname.replace(/^\//, '').replace(/\.git\/.*$/, '')) ? { GIT_PROTOCOL: String(req.headers['git-protocol']) } : {}),
         ...(authorized ? { REMOTE_USER: TEST_CREDENTIAL.username } : {}),
       },
       stdio: ['pipe', 'pipe', 'ignore'],

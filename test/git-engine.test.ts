@@ -5,6 +5,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeF
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { ensureGitHome, gitEnv, GitError, runGit, untrusted, type GitRunOptions } from '../src/agent/git/run.ts';
+import { cachePath, fetchBase, GitCacheError, remoteFor, withRepoLock } from '../src/agent/git/cache.ts';
+import { gitRepos, repoRemote, type LocalPolicy } from '../src/agent/policy.ts';
 import { fixtureGit, fixtureGitAsync, GitServer, supportsSha256, TEST_CREDENTIAL } from './support/git-server.ts';
 
 // O8b: the Native Agent's Git engine. Real `git`, local files only: no network, no credentials.
@@ -184,5 +186,119 @@ describe('O8B-2 test Git server (local transports only)', () => {
   it('creates SHA-256 repositories when this git supports them', (t) => {
     if (!supportsSha256()) return t.skip('git without SHA-256 support');
     assert.match(server.createRepo('acme/sha256', { objectFormat: 'sha256' }), /^[0-9a-f]{64}$/);
+  });
+});
+
+describe('O8B-3 bare cache and fetch at an exact SHA', () => {
+  let server: GitServer;
+  let dir: string;
+  let home: string;
+  let stateDir: string;
+  const REPO = 'github.com/acme/app';
+  const code = (c: string) => (err: unknown) => err instanceof GitCacheError && err.code === c;
+  before(async () => {
+    server = await GitServer.start();
+    dir = mkdtempSync(path.join(tmpdir(), 'o8b-cache-'));
+    stateDir = path.join(dir, 'state');
+    home = ensureGitHome(stateDir);
+  });
+  after(async () => {
+    await server.stop();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('fetches exactly base_sha into a private bare cache and pins it', async () => {
+    const seed = server.createRepo('acme/app');
+    const tip = server.commit('acme/app', 'main', { 'b.txt': 'b\n' });
+    const remote = server.gitUrl('acme/app');
+    const cache = await fetchBase({ stateDir, home, repo: REPO, baseSha: seed, remote });
+    assert.equal(cache, path.join(stateDir, 'git', 'acme__app.git'));
+    assert.equal(statSync(cache).mode & 0o777, 0o700);
+    assert.equal(statSync(path.dirname(cache)).mode & 0o777, 0o700);
+    assert.equal(fixtureGit(cache, ['rev-parse', `refs/fleet/base/${seed}`]), seed);
+    assert.throws(() => fixtureGit(cache, ['cat-file', '-e', tip]), 'only base_sha (and its history) was fetched, not the branch tip');
+    assert.equal(fixtureGit(cache, ['for-each-ref', '--format=%(refname)']), `refs/fleet/base/${seed}`, 'no branches or tags');
+    // Already cached: no fetch at all (an unreachable remote does not matter).
+    assert.equal(await fetchBase({ stateDir, home, repo: REPO, baseSha: seed, remote: 'git://127.0.0.1:1/acme/app.git' }), cache);
+    // A later base on the same cache.
+    await fetchBase({ stateDir, home, repo: REPO, baseSha: tip, remote });
+    assert.equal(fixtureGit(cache, ['cat-file', '-t', tip]), 'commit');
+  });
+
+  it('tells a missing base_sha apart from a transport failure', async () => {
+    server.createRepo('acme/miss');
+    const repo = 'github.com/acme/miss';
+    await assert.rejects(fetchBase({ stateDir, home, repo, baseSha: 'f'.repeat(40), remote: server.gitUrl('acme/miss') }), code('base_sha_not_found'));
+    await assert.rejects(fetchBase({ stateDir, home, repo, baseSha: 'f'.repeat(40), remote: 'git://127.0.0.1:1/acme/miss.git' }), code('fetch_failed'));
+    // Never a local path, even if a policy were edited by hand.
+    await assert.rejects(fetchBase({ stateDir, home, repo, baseSha: 'f'.repeat(40), remote: path.join(server.root, 'acme/miss.git') }), code('remote_invalid'));
+    await assert.rejects(fetchBase({ stateDir, home, repo, baseSha: 'F'.repeat(40), remote: server.gitUrl('acme/miss') }), code('bad_request'));
+    await assert.rejects(fetchBase({ stateDir, home, repo: 'github.com/acme/../x', baseSha: 'f'.repeat(40) }), code('bad_request'));
+  });
+
+  it('falls back to the base branch when the server refuses fetch by SHA', async () => {
+    const seed = server.createRepo('acme/strict');
+    const old = server.commit('acme/strict', 'main', { 'c.txt': 'c\n' });
+    server.commit('acme/strict', 'main', { 'd.txt': 'd\n' });
+    fixtureGit(path.join(server.root, 'acme/strict.git'), ['config', 'uploadpack.allowReachableSHA1InWant', 'false']);
+    server.protocolV0.add('acme/strict');
+    const remote = server.httpUrl('acme/strict');
+    const repo = 'github.com/acme/strict';
+    await assert.rejects(fetchBase({ stateDir, home, repo, baseSha: old, remote }), code('base_sha_not_found'), 'no fallback given');
+    const cache = await fetchBase({ stateDir, home, repo, baseSha: old, remote, fallbackBranch: 'main' });
+    assert.equal(fixtureGit(cache, ['rev-parse', `refs/fleet/base/${old}`]), old);
+    await assert.rejects(fetchBase({ stateDir, home, repo, baseSha: 'e'.repeat(40), remote, fallbackBranch: 'main' }), code('base_sha_not_found'), 'not on the branch');
+    // A branch that does not exist: not found, not a transport error.
+    await assert.rejects(fetchBase({ stateDir, home, repo, baseSha: 'd'.repeat(40), remote, fallbackBranch: 'nope' }), code('base_sha_not_found'));
+    assert.equal(seed.length, 40);
+    await assert.rejects(fetchBase({ stateDir, home, repo, baseSha: old, remote, fallbackBranch: '-x' }), code('bad_request'));
+    await assert.rejects(fetchBase({ stateDir, home, repo, baseSha: old, remote, fallbackBranch: 'refs/heads/main' }), code('bad_request'));
+  });
+
+  it('serializes work on one repo', async () => {
+    const order: string[] = [];
+    const slow = withRepoLock('k', async () => { order.push('a+'); await new Promise((r) => setTimeout(r, 50)); order.push('a-'); });
+    const failing = withRepoLock('k', async () => { order.push('b+'); throw new Error('boom'); });
+    const next = withRepoLock('k', async () => { order.push('c+'); return 7; });
+    const other = withRepoLock('other', async () => { order.push('x'); });
+    await Promise.all([slow, failing.catch(() => undefined), next, other]);
+    assert.equal(await next, 7);
+    assert.deepEqual(order.filter((o) => o !== 'x'), ['a+', 'a-', 'b+', 'c+']);
+    assert.ok(order.indexOf('x') < order.indexOf('a-'), 'other repos do not wait');
+
+    const shas = [server.createRepo('acme/par'), server.commit('acme/par', 'main', { 'p.txt': '1' }), server.commit('acme/par', 'main', { 'p.txt': '2' })];
+    const remote = server.gitUrl('acme/par');
+    await Promise.all(shas.map((baseSha) => fetchBase({ stateDir, home, repo: 'github.com/acme/par', baseSha, remote })));
+    const cache = cachePath(stateDir, 'github.com/acme/par');
+    for (const sha of shas) assert.equal(fixtureGit(cache, ['rev-parse', `refs/fleet/base/${sha}`]), sha);
+  });
+
+  it('matches the cache object format to base_sha (SHA-256), and fails closed on a mismatch', async (t) => {
+    if (!supportsSha256()) return t.skip('git without SHA-256 support');
+    const seed = server.createRepo('acme/sha256', { objectFormat: 'sha256' });
+    const cache = await fetchBase({ stateDir, home, repo: 'github.com/acme/sha256', baseSha: seed, remote: server.gitUrl('acme/sha256') });
+    assert.equal(fixtureGit(cache, ['rev-parse', '--show-object-format']), 'sha256');
+    // The acme/app cache is SHA-1: a 64-hex base for it is refused before any fetch.
+    await assert.rejects(fetchBase({ stateDir, home, repo: REPO, baseSha: 'a'.repeat(64), remote: server.gitUrl('acme/app') }), code('sha_algorithm_mismatch'));
+  });
+
+  it('derives the remote from the repo id; a local override is validated and never reported', () => {
+    assert.deepEqual(remoteFor(REPO), { url: 'https://github.com/acme/app.git', protocol: 'https' });
+    assert.equal(remoteFor(REPO, 'git@github.com:acme/app.git').protocol, 'ssh');
+    assert.equal(remoteFor(REPO, 'ssh://git@github.com/acme/app.git').protocol, 'ssh');
+    assert.equal(remoteFor(REPO, 'git://127.0.0.1:9418/acme/app.git').protocol, 'git');
+    for (const bad of ['/srv/git/app.git', './app.git', 'file:///srv/app.git', 'ext::sh -c touch% /tmp/pwned', '-uhack', 'https://x-access-token:secret@github.com/acme/app.git',
+      'https://token@github.com/acme/app.git', 'ftp://example.com/app.git',
+      'git@-oProxyCommand=x:acme/app.git', 'git@github.com:-oProxyCommand=x', 'ssh://-oProxyCommand=x/app.git', 'ssh://-u@github.com/app.git', 'ssh://git@github.com/-x', 'ssh://%E0%A4%A@github.com/app.git', 'C:\\repo', 'github.com:acme/app.git']) {
+      assert.throws(() => remoteFor(REPO, bad), (e: unknown) => e instanceof GitCacheError && e.code === 'remote_invalid', bad);
+    }
+    const policy = { allowedModes: [], agents: [], workspaceRoots: [], maxConcurrency: 1,
+      git: { repos: [{ repo: 'github.com/Acme/App', access: 'read' as const, remote: 'git://127.0.0.1:9418/acme/app.git' }] } } satisfies LocalPolicy;
+    assert.deepEqual(gitRepos(policy), [{ repo: REPO, access: 'read' }]);
+    assert.equal(repoRemote(policy, REPO), 'git://127.0.0.1:9418/acme/app.git');
+    assert.equal(repoRemote(policy, 'github.com/acme/other'), undefined);
+    const secret = 'https://x-access-token:CANARY-in-policy@github.com/acme/app.git';
+    assert.throws(() => gitRepos({ ...policy, git: { repos: [{ repo: REPO, access: 'read', remote: secret }] } }),
+      (e: Error) => /invalid policy\.git\.repos remote for github\.com\/acme\/app/.test(e.message) && !e.message.includes('CANARY'));
   });
 });
