@@ -65,8 +65,8 @@ No task may:
 | O8D-6 | Placement-time scope re-check and revocation | DONE (`423f156`) |
 | O8D-7 | Ruleset verification (D23) | DONE (`a5b847c`; test fix `289413d`) |
 | T-3 | O8D-6 scope test raced placement under load | DONE (`289413d`) |
-| O8D-8 | PR and CI polling | DONE |
-| O8D-9 | Merge verification | READY |
+| O8D-8 | PR and CI polling | DONE (`8cf2833`) |
+| O8D-9 | Merge verification | DONE |
 | O8C-1 | Refspec guard and push | DONE (`0aabf30`) |
 | O8C-2 | Fleet credential helper and canary | DONE (`b04dbb5`) |
 | O8C-2b | Docker read-only deploy key for fetch (D21, `GIT_SSH_COMMAND`) | READY |
@@ -742,9 +742,23 @@ All against the fake API.
     - 502s change nothing;
     - `test/github-pulls.test.ts` 3/3; default suite 231/231.
 
-### O8D-9 Merge verification — READY
+### O8D-9 Merge verification — DONE
 - **Goal:** `merged` only when GitHub shows the PR merged, or `main` contains `reviewed_sha`; record `merge_sha`.
 - **Tests:** a merged PR whose merge does not contain `reviewed_sha` is not `merged`.
+- **Result:**
+  - `src/hub/github/merge.ts` `MergeVerifier.run(tenant, client)` works only on `reviewed` workspaces. Cadence: 2 min if the job is open, 15 min otherwise.
+  - Evidence (compare `reviewed...target` is `ahead|identical` with merge base = `reviewed_sha`):
+    - (1) a merged PR into `main` from the task branch whose `merge_commit_sha` contains `reviewed_sha` → `merge_sha` = that commit; or
+    - (2) `main`'s tip contains `reviewed_sha` → `merge_sha` = the tip.
+  - Writes `merged` with compare-and-set on `reviewed` + `reviewed_sha`, audits `git.merged {via}`, then `schedule()`. Errors change nothing; a rate limit stops the run.
+  - The ruleset re-check at merge time (16.5.1) is scheduled by O8D-10 through the monitor.
+  - *Evidence:*
+    - a PR merge containing the reviewed SHA → `merged`;
+    - a merged "squash" without it → stays `reviewed`;
+    - a fast-forward of `main` → `merged`;
+    - 502 → nothing changes;
+    - a `remote_published` (not reviewed) workspace is never merged even when `main` contains it;
+    - `test/github-merge.test.ts` 4/4; default suite 235/235.
 
 ---
 
