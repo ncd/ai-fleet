@@ -29,3 +29,17 @@ describe('O8G-1 job page Git state', () => {
     assert.ok(!gitLine({ ...base, state: 'pending', repo: '<img src=x onerror=1>' }).includes('<img'), 'escaped');
   });
 });
+
+describe('O8G-2 diff and CI from GitHub', () => {
+  it('renders GitHub file stats and check runs, escaped', async () => {
+    const { gitDetailsHtml, gitLine } = await import(String(new URL('../ui/js/live/jobs.js', import.meta.url)));
+    const html = gitDetailsHtml({ base: 'a'.repeat(40), head: 'b'.repeat(40), truncated: false,
+      files: [{ filename: 'src/<x>.ts', status: 'added', additions: 3, deletions: 1 }], checkRuns: [{ name: 'ci', status: 'completed', conclusion: 'failure' }] });
+    assert.match(html, /From GitHub · aaaaaaa…bbbbbbb · 1 file/);
+    assert.match(html, /src\/&lt;x&gt;\.ts/);
+    assert.match(html, /\+3.*−1/s);
+    assert.match(html, /pill crit">ci: failure/);
+    assert.match(gitLine({ ...base, state: 'remote_published', verified: true, remoteHeadSha: 'b'.repeat(40) }, 'task-1'), /data-live="git-details" data-task="task-1"/);
+    assert.doesNotMatch(gitLine({ ...base, state: 'local_committed' }, 'task-1'), /git-details/, 'not for claims');
+  });
+});

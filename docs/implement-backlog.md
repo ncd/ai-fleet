@@ -75,9 +75,9 @@ No task may:
 | O8E-2 | Orchestrator brief and tools for Git | DONE (`865ffa3`) |
 | O8F-1 | SHA-bound review approvals | DONE (`1ffe8fc`) |
 | O8F-2 | Inbox compare / open-PR links | DONE (`d649e95`) |
-| O8G-1 | PWA Git state on the job page | DONE |
-| O8G-2 | Diff and CI from GitHub in the PWA | READY |
-| O8H-1 | MVP Git flow end to end (fake GitHub) and live-demo step | BLOCKED(O8E-2, O8F-2, O8D-9) |
+| O8G-1 | PWA Git state on the job page | DONE (`4611e66`) |
+| O8G-2 | Diff and CI from GitHub in the PWA | DONE |
+| O8H-1 | MVP Git flow end to end (fake GitHub) and live-demo step | READY |
 | O8B2-1 | AI launcher (run AI CLI as another user) | READY |
 | O8B2-2 | UID self-check, fail closed | BLOCKED(O8B2-1) |
 | O8B2-3 | Worktree permissions for two users | BLOCKED(O8B2-1) |
@@ -862,15 +862,21 @@ All against the fake API.
   - The author stays audit-only (the verifier's audit row); it is not shown as a trust signal.
   - *Evidence:* `test/ui-git.test.ts`, covering claims vs verified, SHA choice per state, links only when verified, and escaping. Default suite 244/244; `demo:live --check` 7/7 (no JS errors).
 
-### O8G-2 Diff and CI from GitHub — READY
+### O8G-2 Diff and CI from GitHub — DONE
 - **Goal:** a Hub endpoint serves compare file stats and check runs (read through the App) for a task; the PWA shows them.
 - **Tests:** fake GitHub data rendered; no node-reported stats used.
+
+- **Result** (A-15):
+  - New owner-only MCP tool `task_git_details {taskId}` → `Hub.gitDetails`: diff file stats (`compare diff_base...remote_head`, at most 300 files) and check runs of the verified head. It is read through `GitDetailsReader` (`src/hub/github/details.ts`), with the compare cached by SHA and runs for 60 s.
+  - The tool refuses until the branch is verified, and gives `github_not_configured` until the integration is wired (O8D-10, DG-KEY). It is not a job-token tool.
+  - PWA: a "Diff & CI from GitHub" button on verified tasks renders `gitDetailsHtml` (escaped). Nothing comes from nodes.
+  - *Evidence:* the tool on the fake (files, runs, cache, refusals, no job-token access); UI rendering; default suite 246/246 ×2; ext 23 + 1 skip; `demo:live --check` 7/7.
 
 ---
 
 ## O8h — MVP acceptance
 
-### O8H-1 MVP Git flow end to end — BLOCKED(O8E-2, O8F-2, O8D-9)
+### O8H-1 MVP Git flow end to end — READY
 - **Goal:** one test drives the whole MVP Git path against the test Git server and the fake GitHub:
   1. a job with a repo grant;
   2. the orchestrator (scripted fake CLI) creates two dependent Git tasks;

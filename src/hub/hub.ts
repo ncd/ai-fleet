@@ -1729,6 +1729,30 @@ export class Hub {
     });
   }
 
+  /** O8g-2: GitHub reader for diff and CI (set when the GitHub integration is on, O8d-10). */
+  private gitDetailsReader: { read(tenantId: string, repo: string, base: string, head: string): Promise<unknown> } | null = null;
+  setGitDetailsReader(r: { read(tenantId: string, repo: string, base: string, head: string): Promise<unknown> } | null): void {
+    this.gitDetailsReader = r;
+  }
+
+  /** O8g-2: owner only. Diff statistics and check runs of a task's verified head, from GitHub. */
+  async gitDetails(ctx: HubCtx, args: { taskId?: string }) {
+    requireOwner(ctx);
+    const t = this.taskFor(ctx, String(args.taskId));
+    const w = this.gitWorkspace(t.id);
+    if (!w) throw new ToolError('not_found', 'not a Git task');
+    if (!isSha(w.diff_base_sha) || !isSha(w.remote_head_sha)) throw new ToolError('invalid_state', 'the task branch is not verified on GitHub yet');
+    if (!this.gitDetailsReader) throw new ToolError('github_not_configured', 'the GitHub integration is not configured on this Hub');
+    let details: unknown;
+    try {
+      details = await this.gitDetailsReader.read(t.tenant_id, w.repo, w.diff_base_sha!, w.remote_head_sha!);
+    } catch (err) {
+      throw new ToolError('github_unavailable', `GitHub could not be read (${(err as { code?: string })?.code ?? 'error'})`);
+    }
+    if (!details) throw new ToolError('github_not_configured', 'the GitHub integration is not configured on this Hub');
+    return { taskId: t.id, repo: w.repo, base: w.diff_base_sha, head: w.remote_head_sha, ...(details as object) };
+  }
+
   /** I3: re-evaluate direct dependents when a task finishes (cascades through cancelTaskRow). */
   private onTaskFinished(taskId: string): void {
     const t = this.task(taskId)!;

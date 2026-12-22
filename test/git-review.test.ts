@@ -123,3 +123,42 @@ describe('O8F-2 SHA-bound GitHub links', () => {
     assert.equal(gitLinksRow({ links: { compare: null, pr: null } }), '');
   });
 });
+
+describe('O8G-2 task_git_details', () => {
+  it('owner only, verified tasks only, read through the configured GitHub reader', async () => {
+    const git = await GitServer.start();
+    const seed = git.createRepo('acme/app');
+    const head = git.commit('acme/app', 'main', { 'new.txt': 'n\n', 'README.md': 'changed\n' });
+    const keys = testAppKeys();
+    const gh = await FakeGitHub.start({ appId: '5', publicKey: keys.publicKey, repoRoot: git.root });
+    gh.addInstallation(77, 'acme', ['acme/app']);
+    gh.setCheckRuns('acme/app', head, [{ name: 'test', status: 'completed', conclusion: 'success' }]);
+    const client = new GitHubClient({ appId: '5', installationId: '77', key: () => keys.privateKeyPem, baseUrl: gh.url });
+    const f = await Fleet.create({ mode: 'node_subscription', nodes: [{ name: 'g', policy: { git: { repos: [{ repo: APP, access: 'push-fleet', remote: 'git://127.0.0.1:9/x.git' }] } } }] });
+    try {
+      f.hub.store.run(`INSERT INTO github_integration (tenant_id, app_id, installation_id, repos, created_at, updated_at) VALUES (?,?,?,?,?,?)`, f.tenantId, '5', '77', JSON.stringify([APP]), Date.now(), Date.now());
+      await f.waitFor(async () => (await f.owner.call<any[]>('fleet_capabilities')).find((n) => n.git), 'git caps');
+      const job = (await f.owner.call('job_create', { title: 'details', allowedRepos: [APP] })).id;
+      const t = await f.owner.call<any>('task_create', { jobId: job, title: 'x', kind: 'execution', spec: { prompt: 'run python3 -c "print(1)"\n' }, git: { repo: APP, baseRef: 'main', publish: 'branch' } });
+      await assert.rejects(f.owner.call('task_git_details', { taskId: t.id }), /not verified on GitHub yet/);
+      f.hub.store.run(`UPDATE git_workspaces SET state = 'remote_published', base_sha = ?, diff_base_sha = ?, head_sha = ?, remote_head_sha = ? WHERE task_id = ?`, seed, seed, head, head, t.id);
+      await assert.rejects(f.owner.call('task_git_details', { taskId: t.id }), /not configured/);
+      const { GitDetailsReader } = await import('../src/hub/github/details.ts');
+      f.hub.setGitDetailsReader(new GitDetailsReader(() => client));
+      const d = await f.owner.call<any>('task_git_details', { taskId: t.id });
+      assert.deepEqual(d.files.map((x: any) => [x.filename, x.additions, x.deletions]).sort(), [['README.md', 1, 1], ['new.txt', 1, 0]]);
+      assert.deepEqual(d.checkRuns, [{ name: 'test', status: 'completed', conclusion: 'success' }]);
+      const n = gh.requests.length;
+      await f.owner.call('task_git_details', { taskId: t.id });
+      assert.equal(gh.requests.length, n, 'cached');
+      // Not a job-token tool.
+      const jobClient = new (await import('../src/shared/mcp.ts')).McpClient(`${f.hubUrl}/mcp`, f.hub.issueJobToken(job));
+      await assert.rejects(jobClient.call('task_git_details', { taskId: t.id }));
+    } finally {
+      f.hub.setGitDetailsReader(null);
+      await f.teardown();
+      await gh.stop();
+      await git.stop();
+    }
+  });
+});

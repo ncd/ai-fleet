@@ -32,14 +32,25 @@ const GIT_STATE = {
   publish_unverified: ['crit', 'not found on GitHub'], remote_published: ['good', 'verified on GitHub'],
   reviewed: ['good', 'reviewed'], merged: ['good', 'merged'], failed: ['crit', 'failed'], abandoned: ['neutral', 'abandoned'],
 };
-export function gitLine(g) {
+export function gitLine(g, taskId = null) {
   if (!g) return '';
   const [tone, label] = GIT_STATE[g.state] ?? ['neutral', g.state];
   const sha = g.state === 'merged' ? g.mergeSha : g.state === 'reviewed' ? g.reviewedSha : g.verified ? g.remoteHeadSha : null;
   const repo = String(g.repo).replace(/^github\.com\//, '');
   return `<div class="ar-sub" data-git="${esc(g.state)}">${icon('branch', 'sm')}<code class="small">${esc(repo)}</code> <code class="small muted" title="${esc(g.branch)}">${esc(String(g.branch).split('/').pop().slice(0, 8))}</code>
     <span class="pill ${tone}">${esc(label)}</span>${sha ? ` <code class="small">${esc(String(sha).slice(0, 7))}</code>` : ''}${g.verified && g.verifiedAt ? ` <span class="small muted">verified ${rel(g.verifiedAt)}</span>` : ''}</div>
-    ${g.verified ? gitLinksRow(g) : ''}`;
+    ${g.verified ? gitLinksRow(g) : ''}
+    ${g.verified && taskId ? `<div class="row" style="gap:8px"><button class="btn sm" data-live="git-details" data-task="${esc(taskId)}">${icon('branch', 'sm')}Diff &amp; CI from GitHub</button></div><div data-git-details="${esc(taskId)}"></div>` : ''}`;
+}
+
+/** O8g-2: diff statistics and check runs read by the Hub from GitHub (not reported by nodes). */
+export function gitDetailsHtml(d) {
+  const files = d.files.map((f) => `<div class="list-row"><code class="small truncate grow">${esc(f.filename)}</code><span class="small muted">${esc(f.status)}</span>
+    <span class="small good-text">+${Number(f.additions) || 0}</span><span class="small crit-text">−${Number(f.deletions) || 0}</span></div>`).join('');
+  const runs = d.checkRuns.map((c) => `<span class="pill ${c.conclusion === 'success' ? 'good' : c.conclusion && c.conclusion !== 'neutral' && c.conclusion !== 'skipped' ? 'crit' : 'neutral'}">${esc(c.name)}: ${esc(c.conclusion ?? c.status)}</span>`).join(' ');
+  return `<div class="card card-pad stack tight mt-s"><div class="small muted">From GitHub · ${esc(String(d.base).slice(0, 7))}…${esc(String(d.head).slice(0, 7))} · ${d.files.length} file${d.files.length === 1 ? '' : 's'}${d.truncated ? ' (first 300)' : ''}</div>
+    <div class="card-list">${files || '<div class="card-pad muted small">No file changes.</div>'}</div>
+    <div class="row wrap" style="gap:6px">${runs || '<span class="small muted">No check runs.</span>'}</div></div>`;
 }
 
 function taskRow(state, t, byId, depth = 0) {
@@ -58,7 +69,7 @@ function taskRow(state, t, byId, depth = 0) {
   ].filter(Boolean).join(' · ');
   return `<div class="agent-row kind-${isOrch ? 'orchestrator' : 'task'}" style="margin-left:${depth * 22}px">${st}
     <div class="grow" style="min-width:0"><div class="ar-title"><span class="kind">${esc(kind)}</span><span class="truncate">${esc(t.title)}</span>${t.key && !isOrch && t.key !== t.title ? `<code class="small muted">${esc(t.key)}</code>` : ''}</div>
-      <div class="ar-sub">${sub || esc(t.status)}</div>${gitLine(t.git)}</div>
+      <div class="ar-sub">${sub || esc(t.status)}</div>${gitLine(t.git, t.id)}</div>
     <div class="ar-time">${pill(t.status)}${t.session ? `<a class="small" href="#/sessions/${esc(t.session.id)}">session</a>` : ''}</div></div>`;
 }
 
@@ -164,6 +175,18 @@ export const jobView = {
     jobView.unmount = () => { stopped = true; };
   },
   async onClick(el, ctx) {
+    if (el.dataset.live === 'git-details') {
+      const box = document.querySelector(`[data-git-details="${CSS.escape(el.dataset.task)}"]`);
+      try {
+        el.disabled = true;
+        box.innerHTML = gitDetailsHtml(await ctx.call('task_git_details', { taskId: el.dataset.task }));
+      } catch (e) {
+        box.innerHTML = `<p class="small crit-text">${esc(e.message)}</p>`;
+      } finally {
+        el.disabled = false;
+      }
+      return;
+    }
     if (el.dataset.live === 'job-cancel' && confirm('Cancel this job and every unfinished task?')) {
       await ctx.call('job_cancel', { jobId: el.dataset.id });
       ctx.refresh();

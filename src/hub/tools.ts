@@ -287,6 +287,12 @@ export function buildHubTools(hub: Hub): McpTool<HubCtx>[] {
       handler: (a, ctx) => hub.answerApproval(ctx, a),
     },
     {
+      name: 'task_git_details',
+      description: 'Owner only. Diff statistics and CI check runs of a Git task\'s verified head, read from GitHub (O8g).',
+      inputSchema: obj({ taskId: id }, ['taskId']),
+      handler: (a, ctx) => hub.gitDetails(ctx, a),
+    },
+    {
       name: 'report_publish',
       description: 'Publish an interim or final report (markdown, ≤64 KB) for the owner.',
       inputSchema: obj({ jobId: id, taskId: id, kind: { type: 'string', enum: ['interim', 'final'] }, title: { type: 'string' }, body: { type: 'string' } }, ['jobId', 'title', 'body']),
