@@ -8,7 +8,7 @@ import { Store } from './store.ts';
 import { assertMasterKey, decryptSecret, encryptSecret } from './secrets.ts';
 import { buildHubTools } from './tools.ts';
 import { handoffBrief, ORCHESTRATOR_KEY, orchestratorBrief } from './orchestrator.ts';
-import { applyGitClaim, sanitizeGitClaim, type GitClaim, type GitState } from './git-guard.ts';
+import { applyGitClaim, ATTEMPT_RESETTABLE, sanitizeGitClaim, type GitClaim, type GitState } from './git-guard.ts';
 import { isSha, isValidBaseRef, normalizeRepo, repoScopeGap, taskBranch } from '../shared/git.ts';
 import { requirementText, safeRelPath, satisfies, statusFromSession, TASK_KEY, TASK_LIMITS, validateRequires } from './tasks.ts';
 import { applySignal, isAvailable, parseRateLimit, type QuotaState } from '../shared/quota.ts';
@@ -484,14 +484,20 @@ export class Hub {
       return false;
     }
     let data: Record<string, unknown> = e.data && typeof e.data === 'object' ? e.data : {};
-    let gitClaim: GitClaim | null = null;
     if (e.type === 'git') {
+      // D-O8a.3: a Git claim is applied (and only then stored as an event) or refused — a refused
+      // claim is audited but never enters the session stream, the PWA or the orchestrator's view.
       const c = sanitizeGitClaim(data);
       if ('error' in c) {
         this.audit(node.tenant_id, `node:${node.id}`, 'git.event_rejected', s.id, { reason: c.error });
         return false;
       }
-      gitClaim = c;
+      if (this.store.get('SELECT 1 FROM events WHERE session_id = ? AND seq = ?', s.id, e.seq)) return false; // duplicate delivery
+      const refused = this.applyGitClaimFor(node, s, c);
+      if (refused) {
+        this.audit(node.tenant_id, `node:${node.id}`, 'git.claim_refused', s.id, { kind: c.kind, reason: refused });
+        return false;
+      }
       data = { ...c };
     }
     let artifact: { path: string; size: number; sha256: string; content: string | null } | null = null;
@@ -513,7 +519,6 @@ export class Hub {
       this.store.run('INSERT OR IGNORE INTO artifacts (tenant_id, session_id, path, size, sha256, content, created_at) VALUES (?,?,?,?,?,?,?)',
         s.tenant_id, s.id, artifact.path, artifact.size, artifact.sha256, artifact.content, Date.now());
     }
-    if (gitClaim) this.onGitClaim(node, s, gitClaim);
     if (e.type === 'instruction' && typeof data.messageId === 'string') {
       if (data.state === 'acknowledged') this.store.run(`UPDATE instructions SET state = 'acknowledged', acked_at = ? WHERE id = ? AND session_id = ? AND state IN ('sent','delivered')`, Date.now(), data.messageId, s.id);
       if (data.state === 'rejected') this.store.run(`UPDATE instructions SET state = 'rejected', reason = ? WHERE id = ? AND session_id = ?`, String(data.reason ?? '').slice(0, 300), data.messageId, s.id);
@@ -929,6 +934,8 @@ export class Hub {
     const accounts = this.store.all<AccountRow>(`SELECT * FROM accounts WHERE tenant_id = ? AND provider != 'local' ORDER BY created_at`, ctx.tenantId)
       .filter((a) => this.modes.includes(a.mode) && (!grant?.allowedAccountIds || grant.allowedAccountIds.includes(a.id)));
     const now = Date.now();
+    // O8a: a job token sees only the repos it may use (job grant ∩ its own grant); none without a grant.
+    const repoFilter = ctx.job ? this.tokenRepos(ctx) : null;
     // A job token sees only the nodes its grant allows.
     return nodes.filter((n) => !grant?.allowedNodeIds || grant.allowedNodeIds.includes(n.id)).map((n) => {
       const caps = parseCaps(n.capabilities);
@@ -939,7 +946,7 @@ export class Hub {
         tools: caps.tools ?? [],
         resources: caps.resources ?? null,
         permissions: caps.permissions ?? null,
-        git: caps.git ?? null,
+        git: caps.git ? { version: caps.git.version, repos: repoFilter ? caps.git.repos.filter((x) => repoFilter.includes(x.repo)) : caps.git.repos } : null,
         ai: accounts.flatMap((a) => {
           const v = this.aiAvailability(n, a, now);
           return v ? [{ accountId: a.id, provider: a.provider, label: a.label, drivers: v.drivers, available: v.reason === null, reason: v.reason,
@@ -1451,7 +1458,9 @@ export class Hub {
     // still in every scope. Nothing resolves base_sha before O8d, so Git tasks wait.
     const ws = this.gitWorkspace(t.id);
     if (ws) {
-      const gap = !isSha(ws.base_sha) ? GIT_BASE_WAIT : this.gitScopeGapForTask(t, ws);
+      const gap = !isSha(ws.base_sha) ? GIT_BASE_WAIT
+        : !ATTEMPT_RESETTABLE.includes(ws.state) ? `git: workspace is ${ws.state}; a new attempt needs an owner decision (O8d/O8f)`
+        : this.gitScopeGapForTask(t, ws);
       if (gap) {
         if (t.current_session_id !== null || t.wait_reason !== gap) this.updateTask(t.id, { status: 'queued', current_session_id: null, wait_reason: gap });
         return;
@@ -1475,6 +1484,10 @@ export class Hub {
     if (inputs.list.length) spec.inputs = inputs.list;
     const id = randomUUID();
     const now = Date.now();
+    if (ws && !this.bindGitWorkspace(ws, id)) {
+      this.updateTask(t.id, { status: 'queued', current_session_id: null, wait_reason: 'git: workspace changed concurrently; retrying' });
+      return;
+    }
     this.store.run(
       `INSERT INTO sessions (id, tenant_id, created_by, account_id, mode, state, desired, spec, created_at, updated_at, pin_node_id, task_id) VALUES (?,?,?,?,?,'queued','running',?,?,?,?,?)`,
       id, t.tenant_id, t.created_by, a.id, a.mode, JSON.stringify(spec), now, now, pin, t.id);
@@ -1731,10 +1744,15 @@ export class Hub {
       .flatMap((n) => (parseCaps(n.capabilities).git?.repos ?? []).filter((r) => publish === 'none' || r.access === 'push-fleet').map((r) => r.repo)))];
   }
 
+  /** A job token's repos: the job grant ∩ the token's own grant (a token grant is always a subset). */
+  private tokenRepos(ctx: HubCtx): string[] {
+    const jobRepos = (JSON.parse(this.job(ctx.job!.id).grant ?? '{}') as JobGrant).allowedRepos ?? [];
+    return jobRepos.filter((r) => (ctx.job!.grant.allowedRepos ?? []).includes(r));
+  }
+
   /** D-O8a.1 at creation: job grant (∩ the job token's own grant) ∩ installation ∩ node allowlists. */
   private gitScopeGap(ctx: HubCtx, job: JobRow, git: TaskGitSpec): string | null {
-    const jobRepos = (JSON.parse(job.grant ?? '{}') as JobGrant).allowedRepos;
-    const scope = ctx.job ? (jobRepos ?? []).filter((r) => (ctx.job!.grant.allowedRepos ?? []).includes(r)) : jobRepos;
+    const scope = ctx.job ? this.tokenRepos(ctx) : (JSON.parse(job.grant ?? '{}') as JobGrant).allowedRepos;
     return repoScopeGap(git.repo, { job: scope, installation: this.installationRepos(job.tenant_id), nodes: this.nodeRepos(job.tenant_id, git.publish) });
   }
 
@@ -1746,22 +1764,42 @@ export class Hub {
   }
 
   /**
-   * D-O8a.3 / D15: a node's Git event is a claim. It may move the workspace only along
-   * pending → workspace_ready → local_committed → publish_claimed, from the task's current attempt
-   * on the node that holds it. Verified states are never set from a node event.
+   * D-O8a.2/3 fencing: a new attempt owns the workspace. Node-claimed state is reset to `pending`
+   * with no head, so the attempt starts its own chain from base_sha and never inherits the previous
+   * attempt's (unverified, possibly other-node) commits. Compare-and-set: false if the row changed.
    */
-  private onGitClaim(node: NodeRow, s: SessionRow, claim: GitClaim): void {
-    const refuse = (reason: string) => this.audit(node.tenant_id, `node:${node.id}`, 'git.claim_refused', s.id, { kind: claim.kind, reason });
+  private bindGitWorkspace(ws: GitWorkspaceRow, sessionId: string): boolean {
+    const r = this.store.run(`UPDATE git_workspaces SET session_id = ?, node_id = NULL, state = 'pending', head_sha = NULL, updated_at = ?
+      WHERE id = ? AND state = ? AND head_sha IS ? AND session_id IS ?`, sessionId, Date.now(), ws.id, ws.state, ws.head_sha, ws.session_id);
+    if (Number(r.changes) !== 1) return false;
+    if (ws.session_id || ws.state !== 'pending' || ws.head_sha) {
+      this.audit(ws.tenant_id, 'hub', 'git.workspace_reset', ws.task_id, { fromSessionId: ws.session_id, fromState: ws.state, fromHeadSha: ws.head_sha, toSessionId: sessionId });
+    }
+    return true;
+  }
+
+  /**
+   * D-O8a.3 / D15: a node's Git event is a claim. It may move the workspace only along
+   * pending → workspace_ready → local_committed → publish_claimed, from the attempt the workspace
+   * is bound to, while it is the task's current, live attempt on the node that holds it. Verified
+   * states are never set from a node event. Returns the refusal reason, or null when accepted.
+   */
+  private applyGitClaimFor(node: NodeRow, s: SessionRow, claim: GitClaim): string | null {
     const ws = s.task_id ? this.gitWorkspace(s.task_id) : undefined;
-    if (!ws || ws.tenant_id !== s.tenant_id) return refuse('no_git_workspace');
-    if (this.task(ws.task_id)?.current_session_id !== s.id) return refuse('not_the_current_attempt');
-    if (isTerminal(s.state)) return refuse('attempt_not_live');
+    if (!ws || ws.tenant_id !== s.tenant_id) return 'no_git_workspace';
+    if (this.task(ws.task_id)?.current_session_id !== s.id) return 'not_the_current_attempt';
+    if (ws.session_id !== s.id) return 'not_the_workspace_attempt';
+    if (isTerminal(s.state)) return 'attempt_not_live';
     const r = applyGitClaim(ws, claim);
-    if ('refused' in r) return refuse(r.refused);
-    if (r.state === ws.state && r.headSha === ws.head_sha) return; // informational
-    this.store.run('UPDATE git_workspaces SET state = ?, head_sha = ?, session_id = ?, node_id = ?, updated_at = ? WHERE id = ?',
-      r.state, r.headSha, s.id, node.id, Date.now(), ws.id);
+    if ('refused' in r) return r.refused;
+    if (r.state === ws.state && r.headSha === ws.head_sha) return null; // informational
+    // Compare-and-set on the row we validated against (a later verifier may write concurrently).
+    const u = this.store.run(`UPDATE git_workspaces SET state = ?, head_sha = ?, node_id = ?, updated_at = ?
+      WHERE id = ? AND session_id = ? AND state = ? AND head_sha IS ? AND (node_id IS NULL OR node_id = ?)`,
+      r.state, r.headSha, node.id, Date.now(), ws.id, s.id, ws.state, ws.head_sha, node.id);
+    if (Number(u.changes) !== 1) return 'concurrent_update';
     queueMicrotask(() => this.bus.emit('task'));
+    return null;
   }
 
   private gitView(taskId: string) {

@@ -50,9 +50,25 @@ export function isSha(v: unknown): v is string {
   return typeof v === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(v);
 }
 
-/** A base ref the owner/orchestrator may ask for: a branch name or a full commit SHA. */
+/** Same object-id algorithm (SHA-1 vs SHA-256) — a chain never mixes them. */
+export function sameShaAlgorithm(a: string, b: string): boolean {
+  return a.length === b.length;
+}
+
+/**
+ * A base ref the owner/orchestrator may ask for: a plain branch name or a full lowercase commit SHA.
+ * Refused: symbolic refs (HEAD, FETCH_HEAD, …, `@`), full ref paths (`refs/…`), fleet branches
+ * (`fleet/…`, another task's output is never a base by name) and SHA-looking hex that is not a valid
+ * lowercase SHA (uppercase, abbreviated) — it would otherwise be resolved as a branch name.
+ */
 export function isValidBaseRef(v: unknown): v is string {
-  return typeof v === 'string' && v.length <= 200 && (isSha(v) || isSafeRefName(`refs/heads/${v}`));
+  if (typeof v !== 'string' || v.length > 200) return false;
+  if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(v)) return true; // isSha (not used here: it would narrow v to never)
+  if (/^[0-9a-f]+$/i.test(v) && v.length >= 7) return false;
+  if (/^[A-Z_]*HEAD$/.test(v) || v === '@') return false;
+  const lower = v.toLowerCase();
+  if (lower.startsWith('refs/') || lower === 'fleet' || lower.startsWith('fleet/')) return false;
+  return isSafeRefName(`refs/heads/${v}`);
 }
 
 export type RepoAccess = 'read' | 'push-fleet';
