@@ -1082,7 +1082,7 @@ All against the fake API.
 
 ## Gated
 
-- **G2-RO** — **APPROVED 2026-12-22**, waiting for the owner to confirm this machine may hold the App key and the deploy key, and for GitHub steps O-1…O-6. Execution plan, credentials, test cases T1–T16, cleanup and security review: **docs/plan-g2ro.md**. Readiness items:
+- **G2-RO** — **DONE 2026-12-22** (run 2; results in plan-g2ro.md). It found G2RO-F1 (fixed) and G2RO-F2 (blocks G2, owner decision DG-D23B). Cleanup C-O*/C-* waits for the owner: keep the keys for G2 or remove them. Execution plan, credentials, test cases T1–T16, cleanup and security review: **docs/plan-g2ro.md**. Readiness items:
   - **G2RO-R1** (plan, runbook, security review): DONE (docs only).
   - **G2RO-R2** read-only probe `scripts/g2ro-probe.ts`: **DONE** (owner-approved 2026-12-22).
     - It uses the Hub's `GitHubClient` and key-file provider through a guard: GET plus the one token POST, a single origin; anything else is refused before sending.
@@ -1099,6 +1099,14 @@ All against the fake API.
       - the fake now issues the real shape (`ghs_` plus three dot-separated base64url parts, 383 chars);
       - a client test covers the new and old formats and refuses whitespace, CRLF, `:` and oversize, plus a tampered token response.
   - **T-5** (found while fixing F1): the O8D-2a client test used `timeoutMs: 500` for every request and timed out under full-suite load (1 in 3 runs on the old code). DONE: 5 s by default, 500 ms only for the hang case. Default suite 280/280 on 6 of 7 runs; one run with 8 failures did not reproduce in 4 more runs (host load, as in T-2).
+  - **G2RO-F2** (found by G2-ro T10, 2026-12-22, **blocks G2**): with Administration: **read**, `GET /repos/{o}/{r}/rulesets/{id}` omits `bypass_actors`.
+    - Fields returned: `_links`, `conditions`, `created_at`, `current_user_can_bypass` (about the App itself), `enforcement`, `id`, `name`, `node_id`, `rules`, `source`, `source_type`, `target`, `updated_at`.
+    - So D23's "no bypass actor" can never be verified by a read-only App. Publishing stays gated (`bypass_actors_not_visible`), as designed.
+    - Options:
+      - **(A) recommended:** an owner attestation of "no bypass", bound to the ruleset id and `updated_at`. It is stored on the Hub host (a file, no migration) and expires as soon as GitHub reports a different `updated_at`. The Hub still verifies enforcement and the three rules itself.
+      - (B) Administration: write for the App: breaks the read-only App; not recommended.
+      - (C) drop the bypass check: weakens D23; not recommended.
+    - NEEDS_OWNER_DECISION (DG-D23B).
   - **G2RO-H1** (hardening, after G2-ro): limit installation tokens to the job's repositories (`repositories` in the token request). Backlog, not MVP.
 - **O8B2-S** — NEEDS_OWNER_DECISION(DG-B2).
 - **G2** — NEEDS_OWNER_DECISION(DG-G2).
