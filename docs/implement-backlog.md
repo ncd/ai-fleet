@@ -1129,8 +1129,20 @@ All against the fake API.
   - **T10c PASS (2026-12-22):** on real GitHub, adding and then removing a bypass actor each moved the ruleset's `updated_at` (07:21:15.065Z → 13:02:53.846Z → 13:03:36.682Z), as seen by the read-only App. The DG-D23B binding holds.
   - **T10b PASS (2026-12-22):** on real GitHub, an attested ruleset opened the gate; adding a bypass actor closed it (`attestation_stale`), and removing it again did not reopen it without a new attestation.
     - Note for G2: the G2-ro Hub was bootstrapped with the placeholder owner `owner@example.invalid`, so the T10b attestation names that placeholder. The G2 Hub must be bootstrapped with the owner's real email.
+  - **G2RO-F3** (found by G2-ro T14, 2026-12-22, **blocks G2**): **an attempt waiting for a node escapes the Git scope re-check and the D23 publishing gate.**
+    - The scope gap and `gitPublishGate` are checked in `startAttempt`, when the session is *created*. The task's session was created at 13:11 (scope fine) and waited for a node.
+    - The repo was removed from the installation; the Hub saw it at 13:21:40, and new tasks were refused.
+    - When the node came online at 13:22, `schedule()` step 2 placed the waiting session **without re-checking**. `enforceGitScope` only looks at `running` tasks. The task ran to `local_committed` on a repo outside the installation.
+    - Impact this time: a read-only fetch and a local commit, nothing written to GitHub.
+    - **Same gap for D23:** a publishing attempt created while the ruleset was verified could be placed and push after the attestation went stale.
+    - Proposed fix (small): in `schedule()` step 2, for a task session with a Git workspace, re-run `gitScopeGapForTask` and, for `publish: branch`, the publishing gate before assigning. On a gap, leave the session queued and set the task's wait reason (A-10: queued attempts wait). Add tests: a scope removed while waiting for a node, and a gate closed while waiting.
+    - NEEDS_OWNER_DECISION: a product code change.
+  - **T14:**
+    - Partial pass: scope refreshed at 13:21:40 (≤ 10 min); a new task on the removed repo was refused.
+    - **Fail:** the waiting attempt ran (G2RO-F3).
+    - Restore of the installation pending (owner).
   - **T12 = DEFERRED_BY_OWNER** (2026-12-22): not PASS. No rotation or replacement of any credential in G2-ro.
-  - **G2RO-T-pending:** T13 and T14 (in progress) (bypass toggle, key rotation, a runtime key break, an installation scope change).
+  - **G2RO-T-pending:** T13; the T14 restore (bypass toggle, key rotation, a runtime key break, an installation scope change).
   - **G2RO-H1** (hardening, after G2-ro): limit installation tokens to the job's repositories (`repositories` in the token request). Backlog, not MVP.
 - **O8B2-S** — NEEDS_OWNER_DECISION(DG-B2).
 - **G2** — NEEDS_OWNER_DECISION(DG-G2).

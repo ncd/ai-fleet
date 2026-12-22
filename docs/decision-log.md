@@ -56,6 +56,7 @@ The work pauses at these points. Each entry lists the decision needed, its impac
 | **DG-P4** | Enable Web Push to external push services (Apple/Google) | Outward-facing traffic; a VAPID key on the Hub | Implement against a fake endpoint first; enable later | Not yet reachable |
 | **DG-KEY** | Where the GitHub App private key lives on the Hub: (A) an encrypted DB column (migration) or (B) a 0600 PEM file named in Hub config (recommended) | Security boundary plus a DB migration | (B) | **Decided 2026-12-22: (B)**, no DB column, no migration (A-18) |
 | **DG-D23B** | How D23 proves "no bypass actor" when a read-only App cannot see `bypass_actors` (G2RO-F2): (A) an owner attestation bound to ruleset id + `updated_at`, (B) Administration: write, (C) drop the check | Security boundary (D23); blocks G2 publishing | (A) | **Decided 2026-12-22: (A)**, implemented (A-19) |
+| **DG-F3** | Fix G2RO-F3: re-check Git scope and the D23 publishing gate when a waiting attempt is placed on a node (`schedule()` step 2) | Product code change; the gap affects scope revocation and D23 | Approve the small fix plus tests | Open, blocks G2 |
 | **DG-REL** | Push branches, merge to `main`, deploy | Irreversible or outward-facing | Owner-driven | Closed |
 
 ## 4. Resolved questions log
