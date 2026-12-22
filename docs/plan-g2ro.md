@@ -55,13 +55,17 @@ The run uses no PAT, no OAuth user token, no AI credential and no Hub-held Git c
 
 **Why Commit statuses: read:** it is not used yet (CI means check runs, O8D-8). It is kept so the G2 App does not need a permission change; the owner may drop it. If dropped, remove `statuses` from `READ_PERMISSIONS`, which is a code change: GitHub answers 422 when a token asks for a permission the App lacks.
 
+**Repo visibility (owner decision, 2026-12-22):** GitHub does not enforce rulesets on a private repo under the owner's current plan ("won't be enforced … until you move to GitHub Team"). D23 would then always fail closed, and T10 could not be verified. The owner chose to make the test repo **public**. It holds only a README and nothing secret. Everything else is unchanged: the App and the deploy key stay read-only, and there is still no write API.
+
+**Consequence for G2 and v0.1:** under D23, Fleet can publish only to repos whose `main` ruleset GitHub actually enforces. For the owner's private repos that needs a paid plan, or they stay unpublishable (by design, fail closed). This is recorded for the G2 plan.
+
 ## 5. Who does what
 
 ### 5.1 Owner, on GitHub (Orca cannot and must not do these)
 
 | Step | Action | Check |
 |---|---|---|
-| O-1 | Create a **private** test repo on the owner's account, e.g. `<owner>/fleet-g2ro-test`. Initialize it with a README on `main`. No secrets, no real code. | The repo exists, its default branch is `main`, and it has 1 commit. |
+| O-1 | Create the test repo on the owner's account: **`ncd/aifleet-test`, public** (decided 2026-12-22, see below). Originally planned private. Initialize it with a README on `main`. No secrets, no real code. | The repo exists, its default branch is `main`, and it has 1 commit. |
 | O-2 | Add a **repository ruleset** targeting `main`: enforcement **Active**, rules "Require a pull request before merging", "Block force pushes" and "Restrict deletions". **No bypass list.** | Settings → Rules shows one active ruleset on `main`. |
 | O-3 | Create the **GitHub App** exactly as C1 (read-only permissions, webhook off). | The App's permission page lists only the six read permissions. |
 | O-4 | **Install** it on the account, "Only select repositories" → the test repo (C2). Note the **App ID** and **installation ID** (from the installation URL). | The installation shows 1 repository. |
