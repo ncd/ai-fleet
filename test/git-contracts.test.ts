@@ -20,6 +20,8 @@ const rejects = (p: Promise<unknown>, code: string, msg?: RegExp) => assert.reje
 const SHA1 = (c: string) => c.repeat(40);
 const SHA256 = (c: string) => c.repeat(64);
 const APP = 'github.com/acme/app';
+/** An unreachable loopback remote: simulated nodes never reach a real Git host. */
+const NOWHERE = 'git://127.0.0.1:9/nowhere.git';
 const LIB = 'github.com/acme/lib';
 const PY = 'run python3 -c "print(1)"\n';
 
@@ -181,7 +183,7 @@ describe('O8a Hub: scope, branch, dispatch gate, capabilities', () => {
 
   before(async () => {
     f = await Fleet.create({ mode: 'node_subscription', nodes: [
-      { name: 'git-node', policy: { git: { repos: [{ repo: 'github.com/Acme/App', access: 'push-fleet' }, { repo: LIB, access: 'read' }, { repo: 'github.com/acme/notinstalled', access: 'read' }] } } },
+      { name: 'git-node', policy: { git: { repos: [{ repo: 'github.com/Acme/App', access: 'push-fleet', remote: NOWHERE }, { repo: LIB, access: 'read', remote: NOWHERE }, { repo: 'github.com/acme/notinstalled', access: 'read', remote: NOWHERE }] } } },
       { name: 'plain' },
     ] });
     await f.waitFor(async () => (await f.owner.call<any[]>('fleet_capabilities')).find((n) => n.name === 'git-node')?.git, 'git capabilities');
@@ -266,7 +268,7 @@ describe('O8a Hub: scope, branch, dispatch gate, capabilities', () => {
     }
   });
 
-  it('with a valid base SHA (as O8d will set it) the scope is re-checked, and the node refuses to run Git in O8a', async () => {
+  it('with a valid base SHA (as O8d will set it) the scope is re-checked, and the node fails the attempt when it cannot fetch', async () => {
     const job = (await f.owner.call('job_create', { title: 'later', allowedRepos: [APP] })).id;
     const t = await gitTask(job, { repo: APP, baseRef: 'main', publish: 'branch' });
     install([LIB]); // the installation lost the repo
@@ -278,7 +280,7 @@ describe('O8a Hub: scope, branch, dispatch gate, capabilities', () => {
     f.hub.schedule();
     const done = await f.waitFor(async () => { const x = await f.owner.call<any>('task_get', { taskId: t.id }); return x.status === 'failed' ? x : null; }, 'node refuses');
     assert.equal(done.session.nodeId, f.nodeIds.get('git-node'), 'placed only on a node whose allowlist has push-fleet for the repo');
-    assert.match(done.error, /^git_engine_unavailable/);
+    assert.equal(done.error, 'git_fetch_failed: fetch_failed', 'the node tried its (unreachable loopback) remote and failed closed');
     const spec = JSON.parse(f.hub.store.get<{ spec: string }>('SELECT spec FROM sessions WHERE id = ?', done.session.id)!.spec);
     assert.deepEqual(spec.git, { repo: APP, branch: `fleet/${job}/${t.id}`, baseSha: SHA1('a'), publish: 'branch' });
     const wsRow = () => f.hub.store.get<any>('SELECT session_id, state, head_sha FROM git_workspaces WHERE task_id = ?', t.id)!;
@@ -341,7 +343,7 @@ describe('O8a Hub: Git event claims (forged, replayed, fenced per attempt)', () 
   };
 
   before(async () => {
-    const repos = { git: { repos: [{ repo: APP, access: 'push-fleet' as const }] } };
+    const repos = { git: { repos: [{ repo: APP, access: 'push-fleet' as const, remote: NOWHERE }] } };
     f = await Fleet.create({ mode: 'node_subscription', nodes: [{ name: 'git-node', policy: repos }, { name: 'git-node-y', policy: repos }, { name: 'other' }] });
     f.hub.store.run(`INSERT INTO github_integration (tenant_id, app_id, installation_id, repos, created_at, updated_at) VALUES (?,?,?,?,?,?)`, f.tenantId, 'a', 'i', JSON.stringify([APP]), Date.now(), Date.now());
     await f.waitFor(async () => (await f.owner.call<any[]>('fleet_capabilities')).filter((n) => n.git).length === 2, 'git caps');
@@ -465,8 +467,8 @@ describe('O8a Hub: Git event claims (forged, replayed, fenced per attempt)', () 
 });
 
 describe('O8a node: allowlist enforcement before any work', () => {
-  it('refuses repo, access, branch and base SHA violations; an allowed Git assignment fails (no engine in O8a)', async () => {
-    const f = await Fleet.create({ mode: 'node_subscription', nodes: [{ name: 'n', policy: { git: { repos: [{ repo: APP, access: 'push-fleet' }, { repo: LIB, access: 'read' }] } } }] });
+  it('refuses repo, access, branch, base SHA and input violations before any Git work', async () => {
+    const f = await Fleet.create({ mode: 'node_subscription', nodes: [{ name: 'n', policy: { git: { repos: [{ repo: APP, access: 'push-fleet', remote: NOWHERE }, { repo: LIB, access: 'read', remote: NOWHERE }] } } }] });
     try {
       const agent = f.agent('n') as any;
       const job = randomUUID();
@@ -481,7 +483,12 @@ describe('O8a node: allowlist enforcement before any work', () => {
       assert.deepEqual(result({ repo: LIB, publish: 'branch' }), { state: 'rejected', reason: 'policy:repo_access' });
       for (const branch of ['main', 'fleet/x/y', `fleet/${job}/build`, `fleet/${job}/${randomUUID()}/../main`]) assert.deepEqual(result({ branch }), { state: 'rejected', reason: 'policy:branch' }, branch);
       assert.deepEqual(result({ baseSha: 'HEAD' }), { state: 'rejected', reason: 'policy:base_sha' });
-      assert.deepEqual(result({}), { state: 'failed', error: 'git_engine_unavailable: Git workspaces arrive in O8b' });
+      assert.deepEqual(result({}), { state: 'running' }, 'an allowed assignment starts (O8b engine)');
+      // D9: Git sessions never take Hub artifact inputs.
+      const sid = randomUUID();
+      agent.handle({ id: 1, type: 'start', assignment: { sessionId: sid, mode: 'node_subscription', provider: 'local', accountId: 'x',
+        spec: { agent: 'script-runner', workspace: 'w2', prompt: PY, inputs: [{ artifactId: 1, path: 'a', size: 1, sha256: 'x' }], git: { repo: APP, branch: okBranch, baseSha: SHA1('a'), publish: 'none' } } } });
+      assert.deepEqual(agent.outbox.find((e: any) => e.sessionId === sid && e.type === 'state')?.data, { state: 'rejected', reason: 'policy:git_inputs' });
       assert.throws(() => new NodeAgent({ ...f.agentOptions.get('n')!, policy: { ...f.agentOptions.get('n')!.policy, git: { repos: [{ repo: 'https://github.com/acme/app', access: 'read' }] } } }), /invalid policy.git.repos/);
     } finally {
       await f.teardown();

@@ -164,6 +164,16 @@ export class Fleet {
       ...(n.labels ? { labels: n.labels } : {}),
       ...TEST_TIMINGS.agent,
     };
+    // Simulated nodes never reach a real Git host: every repo needs a loopback remote override (A-2, A-3).
+    for (const r of opts.policy.git?.repos ?? []) {
+      let host = '';
+      try {
+        host = r.remote ? new URL(r.remote).hostname : '';
+      } catch { /* scp-like or invalid: refused below */ }
+      if (host !== '127.0.0.1' && host !== 'localhost') {
+        throw new Error(`sim node ${n.name}: policy.git.repos entry ${r.repo} needs a loopback remote (tests must not reach a real Git host)`);
+      }
+    }
     this.agentOptions.set(n.name, opts);
     this.nodeIds.set(n.name, nodeId);
     let agent: NodeAgent | null = null;

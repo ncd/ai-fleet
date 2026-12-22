@@ -134,10 +134,11 @@ export function fetchBase(o: FetchBaseOptions): Promise<string> {
 }
 
 async function ensureBare(home: string, dir: string, format: 'sha1' | 'sha256'): Promise<void> {
-  mkdirSync(path.dirname(dir), { recursive: true, mode: 0o700 });
+  // Not recursive: the agent's state dir must exist (a stopped agent may have removed it).
+  if (!existsSync(path.dirname(dir))) mkdirSync(path.dirname(dir), { mode: 0o700 });
   chmodSync(path.dirname(dir), 0o700);
   if (!existsSync(path.join(dir, 'HEAD'))) {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (!existsSync(dir)) mkdirSync(dir, { mode: 0o700 });
     await runGit({ home, gitDir: dir }, ['init', '-q', '--bare', `--object-format=${format}`]);
   }
   chmodSync(dir, 0o700);

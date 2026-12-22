@@ -119,7 +119,8 @@ async function removeWorktreeUnlocked(home: string, cache: string, workspace: st
 }
 
 /**
- * The workspace must be absolute, inside a policy root, and not exist yet. Every directory from the
+ * The workspace must be absolute, inside a policy root, and not exist yet. A missing root is created.
+ * Every directory from the
  * root down to its parent must be a plain directory (no symlinks): missing ones are created (0700)
  * one at a time, so nothing is ever created through a link. A root that is itself a symlink is
  * refused too (its target could change under us). Returns the workspace under the root's real path.
@@ -129,7 +130,9 @@ function confine(workspace: string, roots: string[]): string {
   const ws = path.resolve(workspace);
   const root = roots.map((r) => path.resolve(r)).filter((r) => ws.startsWith(r + path.sep)).sort((a, b) => b.length - a.length)[0];
   if (!root) throw new WorktreeError('workspace_invalid', 'the workspace must be below a policy root, not the root itself');
-  if (!isPlainDir(root)) throw new WorktreeError('workspace_invalid', 'the workspace root must be an existing directory, not a symlink');
+  // A root that does not exist yet is created (as drivers do); one that exists must be a plain directory.
+  if (!exists(root)) mkdirSync(root, { recursive: true, mode: 0o700 });
+  if (!isPlainDir(root)) throw new WorktreeError('workspace_invalid', 'the workspace root must be a directory, not a symlink');
   const parts = path.relative(root, ws).split(path.sep);
   let cur = root;
   for (const part of parts.slice(0, -1)) {

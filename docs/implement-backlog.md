@@ -51,9 +51,9 @@ No task may:
 | O8B-4 | Worktree per task | DONE (`8636b67`) |
 | O8B-4A | Agent Git never trusts files the AI can write (`.git` file, cache config) | DONE (`73080a5`) |
 | O8B-5 | Secret scan and commit checks | DONE (`cacf73f`) |
-| O8B-6 | Commit after the turn (D24 identity) | DONE |
-| O8B-7 | Session wiring: Git sessions end to end on a node | READY |
-| O8B-8 | Docker node with Git (read-only) | BLOCKED(O8B-7) |
+| O8B-6 | Commit after the turn (D24 identity) | DONE (`e8ec218`) |
+| O8B-7 | Session wiring: Git sessions end to end on a node | DONE |
+| O8B-8 | Docker node with Git (read-only) | READY |
 | O8D-1 | Fake GitHub API (test support) | READY |
 | O8D-2 | App auth (JWT → installation token) and key storage | BLOCKED(O8D-1) |
 | O8D-3 | Installation repo refresh | BLOCKED(O8D-2) |
@@ -336,7 +336,7 @@ Common to all O8b tasks:
     - `test/git-engine.test.ts` 33/33; default suite 188/188 ×2; ext 23 + 1 skip.
   - Session wiring (sending claims, failing the session) is O8B-7.
 
-### O8B-7 Session wiring — READY
+### O8B-7 Session wiring — DONE
 - **Goal:** replace `git_engine_unavailable`: an assignment with `spec.git` prepares the cache and worktree, runs the driver with the worktree as its workspace, commits after each turn, and ends with a `completion` claim.
 - **Files:** `src/agent/agent.ts`, `src/agent/git/index.ts`.
 - **Deps:** O8B-6.
@@ -353,8 +353,35 @@ Common to all O8b tasks:
   - non-Git sessions unchanged;
   - O8a node tests are updated: the allowed assignment now runs.
 - **Security/compat:** behaviour change only for Git assignments (which cannot dispatch in production until O8d).
+- **Result:**
+  - `src/agent/git/index.ts` `GitEngine`:
+    - `prepare`: `fetchBase` → clear a stale attempt → `createWorktree` → a per-session record `<stateDir>/git/sessions/<id>.json` (0600, atomic). A restart reuses the record.
+    - `afterTurn` → `commitTurn` and updates the recorded head. `forget` runs when the session ends.
+    - Failures carry a `failed` claim plus the error `git_<stage>_failed: <code>`, with stages `fetch`, `worktree`, `integrity`, `commit`, `secret_scan`, `checks`.
+    - Records instead of a new agent DB column: no local DB migration.
+  - *Stale attempts:* the same workspace path on retry is removed only if it is a registered worktree of this cache, on the same task branch, owned by no other live record.
+  - `src/agent/agent.ts`:
+    - `git_engine_unavailable` is gone;
+    - D9 → `policy:git_inputs`;
+    - `launch` waits for the worktree and runs the driver in it;
+    - after each completed turn → commit claim, plus `completion` for non-interactive sessions. `close` emits `completion`, and a failed commit fails the session.
+    - Agents without a state dir use a private temp dir, removed on stop/crash. Directories are never re-created recursively after removal; this was found as a leak during verification.
+  - `src/agent/git/worktree.ts`: a missing workspace root is created (as drivers do).
+  - `src/sim/fleet.ts`: simulated nodes with `git.repos` **must** have a loopback `remote`, else `Fleet.create` throws, so tests can never reach a real Git host.
+  - *Evidence:* `test/git-session.test.ts` 5/5:
+    - e2e write → commit by `AI Fleet (git-node)` → Hub `local_committed`, with claims `workspace, commit, completion` carrying no paths, and nothing pushed;
+    - a read-only turn → `workspace_ready`;
+    - a planted secret → `git_secret_scan_failed: secret_detected`, and the canary is absent from Hub git events and audit;
+    - a retry on the same node → a fresh worktree from base, with nothing from attempt 1;
+    - an agent crash mid-session → one worktree, then the commit;
+    - O8a tests updated: the unreachable loopback remote → `git_fetch_failed: fetch_failed`.
+    - Default suite 193/193 ×3; ext 23 + 1 skip; no temp-dir leaks.
+  - *Not run:* the Docker e2e. The image has no `git` yet (O8B-8).
+  - *Open points:*
+    - (1) The commit message uses `task <id>`, because `SessionSpec` has no task title; adding one is a contract change. Using the prompt could leak owner text into the repo.
+    - (2) The base-branch fallback of O8B-3 stays unused (`SessionGit` has no `baseRef`).
 
-### O8B-8 Docker node with Git (read-only) — BLOCKED(O8B-7)
+### O8B-8 Docker node with Git (read-only) — READY
 - **Goal:** the node-agent image contains `git` (A-8); a Docker node with `access: read` clones over `git daemon` and stays `local_committed`.
 - **Files:** `docker/node-agent/Dockerfile`, `test/docker-node.test.ts`, `scripts/docker-node.ts`.
 - **Deps:** O8B-7.

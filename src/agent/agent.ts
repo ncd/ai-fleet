@@ -2,6 +2,9 @@ import http from 'node:http';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { randomBytes } from 'node:crypto';
+import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { GitEngine, GitEngineError } from './git/index.ts';
 import { checkAssignment, gitRepos, type LocalPolicy } from './policy.ts';
 import { AgentStore } from './state.ts';
 import { defaultToolProbe, localResources, probeTools, type ToolProbe } from './capabilities.ts';
@@ -107,6 +110,9 @@ export class NodeAgent {
   private redactors: RegExp[];
   private store: AgentStore | null = null;
   private crashed = false;
+  private git: GitEngine | null = null;
+  /** Git state dir this process made because it has no state dir (removed when it stops). */
+  private gitTmp: string | null = null;
   /** Shutting down: accept no new commands (a resume sent now is picked up after the restart). */
   private stopping = false;
   private lastHubError: string | null = null;
@@ -220,6 +226,12 @@ export class NodeAgent {
     await this.hubFetch('/node/v1/bye', { method: 'POST', body: '{}', signal: AbortSignal.timeout(1500) }).catch(() => {});
     await this.closeMcp();
     this.store?.close();
+    this.removeGitTmp();
+  }
+
+  private removeGitTmp(): void {
+    if (this.gitTmp) rmSync(this.gitTmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    this.gitTmp = null;
   }
 
   /** Test hook: die like `kill -9` — no flush, no final events, state file left as it is. */
@@ -231,6 +243,7 @@ export class NodeAgent {
     for (const s of this.sessions.values()) if (s.state === 'running') s.stopRequest = 'cancel';
     this.store?.close();
     await this.closeMcp();
+    this.removeGitTmp();
   }
 
   private async closeMcp(): Promise<void> {
@@ -378,18 +391,13 @@ export class NodeAgent {
       this.persist(s);
       // I5: the Hub's local (no AI) account may only drive execution drivers on this node.
       const reason = checkAssignment(this.opts.policy, a, this.activeCount() - 1)
-        ?? (a.provider === 'local' && this.opts.drivers[a.spec.agent]?.kind !== 'execution' ? 'policy:local_account_ai_driver' : null);
+        ?? (a.provider === 'local' && this.opts.drivers[a.spec.agent]?.kind !== 'execution' ? 'policy:local_account_ai_driver' : null)
+        // D9: a Git session takes its code from the repo, never from Hub artifact inputs.
+        ?? (a.spec.git && a.spec.inputs?.length ? 'policy:git_inputs' : null);
       if (reason) {
         s.state = 'done';
         this.persist(s);
         this.emit(s, 'state', { state: 'rejected', reason });
-        return;
-      }
-      if (a.spec.git) {
-        // O8a has contracts only: no clone, fetch, worktree, commit or push on any node (O8b+).
-        s.state = 'done';
-        this.persist(s);
-        this.emit(s, 'state', { state: 'failed', error: 'git_engine_unavailable: Git workspaces arrive in O8b' });
         return;
       }
       this.launch(s);
@@ -425,7 +433,11 @@ export class NodeAgent {
       if (s.state === 'idle' || s.state === 'paused') {
         s.state = 'done';
         this.persist(s);
+        const git = s.assignment.spec.git;
+        const head = git && this.git?.head(s.id);
+        if (git && head) this.emit(s, 'git', { kind: 'completion', repo: git.repo, branch: git.branch, headSha: head });
         this.emit(s, 'state', { state: 'completed', summary: 'closed by owner' });
+        this.endGit(s);
       }
     } else if (c.type === 'cancel') {
       if (s.state === 'running') s.stopRequest = 'cancel';
@@ -433,6 +445,7 @@ export class NodeAgent {
         s.state = 'done';
         this.persist(s);
         this.emit(s, 'state', { state: 'cancelled' });
+        this.endGit(s);
       }
     }
   }
@@ -492,10 +505,58 @@ export class NodeAgent {
         this.emit(s, 'progress', { text: `staged ${inputs.length} input file(s) (${n} fetched, SHA-256 verified)`, action: 'inputs', files: inputs.length });
       })
       : Promise.resolve();
-    Promise.all([staged, fleet]).then(() => driver.run(ctx)).then(
-      (o) => this.finish(s, o),
+    // O8b: a Git session runs in its own worktree of the repo, made (or reused after a restart) here.
+    const git = s.assignment.spec.git;
+    const worktree = git
+      ? this.gitEngine().prepare(s.id, git, s.assignment.spec.workspace).then(({ record, claim }) => {
+        if (claim) this.emit(s, 'git', claim);
+        ctx.spec = { ...ctx.spec, workspace: record.path };
+      }, (err) => {
+        if (err instanceof GitEngineError) this.emit(s, 'git', { ...err.claim });
+        throw err;
+      })
+      : Promise.resolve();
+    Promise.all([staged, fleet, worktree]).then(() => driver.run(ctx)).then(
+      async (o) => this.finish(s, await this.afterTurn(s, o)),
       (err) => this.finish(s, { kind: 'failed', error: String((err as Error)?.message ?? err) }),
     );
+  }
+
+  /** The node's Git engine (state under the agent's state dir, or a private temp dir without one). */
+  private gitEngine(): GitEngine {
+    if (!this.git) {
+      let stateDir = this.opts.stateDir;
+      if (!stateDir) {
+        stateDir = mkdtempSync(path.join(tmpdir(), 'fleet-agent-git-'));
+        chmodSync(stateDir, 0o700);
+        this.gitTmp = stateDir;
+      }
+      this.git = new GitEngine({ stateDir, policy: this.opts.policy, nodeName: this.opts.name });
+    }
+    return this.git;
+  }
+
+  /**
+   * O8b: after a completed turn of a Git session, commit what changed (agent identity, checks first)
+   * and report the claim. A failed commit fails the session. Never throws.
+   */
+  private async afterTurn(s: LocalSession, o: DriverOutcome): Promise<DriverOutcome> {
+    const git = s.assignment.spec.git;
+    if (!git || o.kind !== 'completed' || this.crashed) return o;
+    const engine = this.gitEngine();
+    let claim: Awaited<ReturnType<GitEngine['afterTurn']>>;
+    try {
+      claim = await engine.afterTurn(s.id, git);
+    } catch {
+      claim = { kind: 'failed', repo: git.repo, branch: git.branch, stage: 'commit', reason: 'commit_failed' };
+    }
+    if (this.crashed) return o;
+    this.emit(s, 'git', { ...claim });
+    if (claim.kind === 'failed') return { kind: 'failed', error: `git_${claim.stage}_failed: ${claim.reason}` };
+    if (!s.assignment.spec.interactive && claim.kind !== 'completion') {
+      this.emit(s, 'git', { kind: 'completion', repo: git.repo, branch: git.branch, headSha: engine.head(s.id) ?? git.baseSha });
+    }
+    return o;
   }
 
   private async fetchFleetToken(sessionId: string): Promise<{ token: string; tools: string[] }> {
@@ -560,6 +621,12 @@ export class NodeAgent {
     if (this.crashed) return; // a killed process reports nothing
     this.finishState(s, o);
     this.persist(s);
+    this.endGit(s);
+  }
+
+  /** A Git session that is over: forget its record (its worktree stays; a retry here replaces it). */
+  private endGit(s: LocalSession): void {
+    if (s.state === 'done' && s.assignment.spec.git && this.git) this.git.forget(s.id);
   }
 
   private finishState(s: LocalSession, o: DriverOutcome): void {
