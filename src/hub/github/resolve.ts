@@ -35,6 +35,8 @@ export class BaseResolver {
        WHERE w.tenant_id = ? AND w.state = 'pending' AND w.base_sha IS NULL AND t.status = 'queued' ORDER BY w.created_at`, tenantId);
     if (this.holdUntil > this.now()) return { ...sum, deferred: rows.length };
     for (const w of rows) {
+      // O8e-1: a task built on a Git dependency takes its base from that dependency, never from GitHub refs.
+      if (this.hub.gitBaseDependency(w.task_id)) continue;
       const b = this.backoff.get(w.id);
       if (b && b.at > this.now()) { sum.deferred++; continue; }
       let sha: string | null;

@@ -1324,6 +1324,11 @@ export class Hub {
       if (inputs.length) throw new ToolError('invalid_spec', 'Git tasks take code from GitHub, never from Hub artifact inputs (D9)');
       const gap = this.gitScopeGap(ctx, job, git);
       if (gap) throw new ToolError('repo_not_allowed', `repo ${git.repo} is not in the ${gap}`);
+      // O8e-1: a Git task builds on at most one Git dependency of the same repo, whose verified head
+      // becomes its base; that dependency must publish, or the base could never be verified.
+      const sameRepo = deps.map((d) => this.gitWorkspace(d.id)).filter((w): w is GitWorkspaceRow => !!w && w.repo === git.repo);
+      if (sameRepo.length > 1) throw new ToolError('invalid_spec', 'a Git task can build on at most one Git dependency of the same repo');
+      if (sameRepo[0] && sameRepo[0].publish !== 'branch') throw new ToolError('invalid_spec', 'a Git dependency must publish its branch (publish: branch) to be a base');
     }
     let pin: string | null = null;
     if (args.nodeId !== undefined && args.nodeId !== null && args.nodeId !== '') {
@@ -1458,7 +1463,8 @@ export class Hub {
     // still in every scope. Nothing resolves base_sha before O8d, so Git tasks wait.
     const ws = this.gitWorkspace(t.id);
     if (ws) {
-      const gap = !isSha(ws.base_sha) ? GIT_BASE_WAIT
+      if (!isSha(ws.base_sha)) this.baseFromDependency(t, ws);
+      const gap = !isSha(this.gitWorkspace(t.id)!.base_sha) ? (this.gitBaseDependency(t.id) ? this.dependencyBaseWait(t.id) : GIT_BASE_WAIT)
         : !ATTEMPT_RESETTABLE.includes(ws.state) ? `git: workspace is ${ws.state}; a new attempt needs an owner decision (O8d/O8f)`
         : this.gitScopeGapForTask(t, ws)
           ?? (ws.publish === 'branch' && this.gitPublishGate ? this.gitPublishGate(t.tenant_id, ws.repo) : null);
@@ -1466,7 +1472,8 @@ export class Hub {
         if (t.current_session_id !== null || t.wait_reason !== gap) this.updateTask(t.id, { status: 'queued', current_session_id: null, wait_reason: gap });
         return;
       }
-      spec.git = { repo: ws.repo, branch: ws.branch, baseSha: ws.base_sha!, publish: ws.publish };
+      const fresh = this.gitWorkspace(t.id)!;
+      spec.git = { repo: fresh.repo, branch: fresh.branch, baseSha: fresh.base_sha!, publish: fresh.publish };
     }
     let a: AccountRow | null;
     if (t.kind === 'execution') a = this.account(this.localAccountId(t.tenant_id));
@@ -1635,6 +1642,34 @@ export class Hub {
   private gitPublishGate: ((tenantId: string, repo: string) => string | null) | null = null;
   setGitPublishGate(gate: ((tenantId: string, repo: string) => string | null) | null): void {
     this.gitPublishGate = gate;
+  }
+
+  /** O8e-1: the Git dependency (same repo) whose verified head is this task's base, if any. */
+  gitBaseDependency(taskId: string): GitWorkspaceRow | null {
+    const t = this.task(taskId);
+    const ws = this.gitWorkspace(taskId);
+    if (!t || !ws) return null;
+    for (const d of JSON.parse(t.depends_on) as string[]) {
+      const dw = this.gitWorkspace(d);
+      if (dw && dw.repo === ws.repo) return dw;
+    }
+    return null;
+  }
+
+  private static readonly VERIFIED: readonly string[] = ['remote_published', 'reviewed', 'merged'];
+
+  /** O8e-1: take the base from the dependency's verified head (compare-and-set on an unset base). */
+  private baseFromDependency(t: TaskRow, ws: GitWorkspaceRow): void {
+    const dep = this.gitBaseDependency(t.id);
+    if (!dep || !Hub.VERIFIED.includes(dep.state) || !isSha(dep.remote_head_sha)) return;
+    const r = this.store.run(`UPDATE git_workspaces SET base_sha = ?, updated_at = ? WHERE id = ? AND base_sha IS NULL AND state = 'pending'`, dep.remote_head_sha, Date.now(), ws.id);
+    if (Number(r.changes) === 1) this.audit(t.tenant_id, 'hub', 'git.base_from_dependency', t.id, { dependency: dep.task_id, baseSha: dep.remote_head_sha });
+  }
+
+  private dependencyBaseWait(taskId: string): string {
+    const dep = this.gitBaseDependency(taskId)!;
+    const d = this.task(dep.task_id);
+    return `git: waiting for dependency ${d?.key ?? dep.task_id} to be verified on GitHub (now ${dep.state})`;
   }
 
   /** I3: re-evaluate direct dependents when a task finishes (cascades through cancelTaskRow). */

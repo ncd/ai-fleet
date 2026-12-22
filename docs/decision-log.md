@@ -33,6 +33,7 @@ Each entry is reversible and inside the frozen contracts. A-numbers are stable.
 | A-10 | **Placement-time revocation policy (O8d-6):** when the job grant or the installation stops covering a repo, queued attempts wait, and running attempts are cancelled; their later claims are refused by the fencing. The owner sees the reason. | MINOR-2; fail closed | The owner prefers letting running attempts finish locally |
 
 | A-11 | **O8D-2 split:** the GitHub client and App auth take the key from a `KeyProvider` (O8D-2a), so all O8d logic is built and tested on the fake without a schema change. Key storage (O8D-2b) is an owner decision. The recommendation is a 0600 key file on the Hub host instead of a DB column; that would replace A-6. | Owner rule: no DB migration without approval; hold only the blocked task | The owner approves option (A), the DB column |
+| A-13 | **Git dependency base (O8E-1):** a Git task whose dependencies include exactly one Git task on the same repo builds on that task's verified head; more than one is refused, and so is a same-repo dependency that does not publish. `baseRef` stays required (contract unchanged) but is ignored for such tasks. | Keeps `TaskGitSpec` frozen; deterministic, verified bases only | The owner wants an explicit `baseFrom: <task>` field |
 | A-12 | **MVP scope:** product items 1, 2, 3 and 5. O9 Stats and P4 Web Push come after the MVP (both are already gated). | Owner asked for a plan to a usable MVP | The owner wants Stats or push in the MVP |
 
 ## 3. Owner decision gates

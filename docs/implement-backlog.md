@@ -66,13 +66,13 @@ No task may:
 | O8D-7 | Ruleset verification (D23) | DONE (`a5b847c`; test fix `289413d`) |
 | T-3 | O8D-6 scope test raced placement under load | DONE (`289413d`) |
 | O8D-8 | PR and CI polling | DONE (`8cf2833`) |
-| O8D-9 | Merge verification | DONE |
+| O8D-9 | Merge verification | DONE (`f741e9c`) |
 | O8C-1 | Refspec guard and push | DONE (`0aabf30`) |
 | O8C-2 | Fleet credential helper and canary | DONE (`b04dbb5`) |
 | O8C-2b | Docker read-only deploy key for fetch (D21, `GIT_SSH_COMMAND`) | READY |
 | O8C-3 | Identity guard before push | DONE (`39e59a3`) |
-| O8E-1 | Dependencies by `remote_head_sha` | READY |
-| O8E-2 | Orchestrator brief and tools for Git | BLOCKED(O8E-1) |
+| O8E-1 | Dependencies by `remote_head_sha` | DONE |
+| O8E-2 | Orchestrator brief and tools for Git | READY |
 | O8F-1 | SHA-bound review approvals | READY |
 | O8F-2 | Inbox compare / open-PR links | BLOCKED(O8F-1) |
 | O8G-1 | PWA Git state on the job page | READY |
@@ -764,12 +764,22 @@ All against the fake API.
 
 ## O8e — Git dependencies and orchestrator
 
-### O8E-1 Dependencies by `remote_head_sha` — READY
+### O8E-1 Dependencies by `remote_head_sha` — DONE
 - **Goal:** a dependent Git task on the same repo gets `base_sha` = the dependency's `remote_head_sha`. A dependency that is only `local_committed` (or `publish_unverified`) keeps it blocked, with a reason.
 - **AC:** D9 is preserved; a cross-repo dependency gives no base.
 - **Tests:** chain A→B; A unverified blocks B.
+- **Result** (A-13):
+  - A Git task with a Git dependency **on the same repo** takes its base from that dependency's verified head (`remote_head_sha` in `remote_published|reviewed|merged`). It is written with compare-and-set at placement and audited as `git.base_from_dependency`.
+  - Until then the task waits: `git: waiting for dependency <key> to be verified on GitHub (now <state>)`. `BaseResolver` skips such tasks. `TaskGitSpec` is unchanged (`baseRef` is still validated, but not used for them).
+  - `task_create` refuses more than one same-repo Git dependency (ambiguous base) and a same-repo dependency with `publish: none` (its base could never be verified). A cross-repo dependency gives no base; that task resolves its own `baseRef`. D9 is unchanged.
+  - *Evidence:* `test/git-deps.test.ts` 2/2:
+    - A publishes → B waits on `publish_claimed`;
+    - the verifier confirms A → B's base = A's `remote_head_sha` and B reads A's file;
+    - C (other repo) resolves `main`;
+    - the ambiguous and unpublishable cases are refused.
+    - Default suite 237/237 ×2.
 
-### O8E-2 Orchestrator brief and tools — BLOCKED(O8E-1)
+### O8E-2 Orchestrator brief and tools — READY
 - **Goal:** the brief explains `task_create.git`, the job's repos, and that only verified states count. `task_result` already carries Git.
 - **AC:** the brief text is covered by a test; the job-token tool list is unchanged.
 - **Tests:** a scripted orchestrator creates a Git task within its grant; outside the grant → refused.
