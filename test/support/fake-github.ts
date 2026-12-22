@@ -249,9 +249,12 @@ export class FakeGitHub {
       const behind = Number((await this.git(full, ['rev-list', '--count', `${h}..${b}`])).trim());
       const status = ahead && behind ? 'diverged' : ahead ? 'ahead' : behind ? 'behind' : 'identical';
       const commits = (await this.git(full, ['rev-list', '--reverse', `${b}..${h}`])).split('\n').filter(Boolean).map((sha) => ({ sha }));
+      // GitHub's file status vocabulary: added / removed / modified (renames are off here).
+      const kinds = new Map((await this.git(full, ['diff', '--name-status', '--no-renames', b, h])).split('\n').filter(Boolean)
+        .map((l) => { const [k, f] = l.split('\t'); return [f, k === 'A' ? 'added' : k === 'D' ? 'removed' : 'modified'] as const; }));
       const files = (await this.git(full, ['diff', '--numstat', '--no-renames', b, h])).split('\n').filter(Boolean).map((l) => {
         const [add, del, filename] = l.split('\t');
-        return { filename, additions: Number(add) || 0, deletions: Number(del) || 0, status: 'modified' };
+        return { filename, additions: Number(add) || 0, deletions: Number(del) || 0, status: kinds.get(filename!) ?? 'modified' };
       });
       return send(200, { status, ahead_by: ahead, behind_by: behind, total_commits: ahead, merge_base_commit: { sha: mergeBase }, commits, files });
     }

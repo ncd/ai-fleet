@@ -81,7 +81,7 @@ No task may:
 | O8G-2 | Diff and CI from GitHub in the PWA | DONE (`7ee564b`) |
 | O8H-1 | MVP Git flow end to end (fake GitHub) | DONE (`97f55fe`) |
 | O8H-2 | Live demo: Git step on the fake GitHub (headless Chrome) | DONE |
-| T-4 | PWA job page: "up to undefined tasks" on direct jobs; Hub reviews labelled as the orchestrator's question | READY |
+| T-4 | PWA job page: "up to undefined tasks" on direct jobs; Hub reviews labelled as the orchestrator's question | DONE |
 | O8B2-1 | AI launcher (run AI CLI as another user) | DONE (`7c8b9c7`) |
 | O8B2-2 | UID self-check, fail closed | DONE (`3d08fe2`) |
 | O8B2-3 | Worktree permissions for two users | DONE (`9d76ae7`) |
@@ -982,7 +982,7 @@ All against the fake API.
 
 ## O8b2 — OS-user isolation (D19)
 
-### T-4 PWA wording on direct jobs and Hub reviews — READY
+### T-4 PWA wording on direct jobs and Hub reviews — DONE
 - **Found in:** the O8H-2 screenshot.
   - A job created without an orchestrator shows "up to undefined tasks".
   - The notice says "The orchestrator is waiting for you" even when the pending question is a Hub review (`hub:review`).
@@ -990,6 +990,11 @@ All against the fake API.
   - no "undefined" in the job header;
   - the notice names reviews as reviews;
   - a UI unit test covers both.
+- **Result:**
+  - `grantText` shows only the limits that are set.
+  - `waitingNotice` counts orchestrator questions and Hub reviews (`hub:review`) separately and names them.
+  - The fake GitHub compare now reports `added`/`removed`/`modified` per file, as GitHub does; it used to say `modified` for everything. The demo's step 8 asserts `NOTES.md` as `added`.
+- **Evidence:** `test/ui-git.test.ts` (new case); default suite 274/274; `demo:live --check` 8/8 with the corrected notice in the screenshot.
 
 ### O8B2-1 AI launcher — DONE
 - **Goal:** local policy `aiLauncher: { user, command }`. The agent starts AI CLIs as `sudo -n -u <user> <command> <args>` (fixed command, no shell). The default is unchanged (same user).

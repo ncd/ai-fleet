@@ -43,3 +43,20 @@ describe('O8G-2 diff and CI from GitHub', () => {
     assert.doesNotMatch(gitLine({ ...base, state: 'local_committed' }, 'task-1'), /git-details/, 'not for claims');
   });
 });
+
+describe('T-4 job page wording', () => {
+  it('shows only the grant limits that are set, and names Hub reviews as reviews', async () => {
+    const { grantText, waitingNotice } = await import(String(new URL('../ui/js/live/jobs.js', import.meta.url)));
+    assert.equal(grantText(null), '');
+    assert.equal(grantText({ allowedRepos: ['github.com/acme/app'] }), '');
+    assert.equal(grantText({ maxTasks: 5 }), ' · up to 5 tasks');
+    assert.equal(grantText({ maxTasks: 5, allowedNodeIds: ['a', 'b'] }), ' · up to 5 tasks on 2 allowed node(s)');
+    const q = (requestedBy: string, status = 'pending', jobId = 'j') => ({ jobId, status, requestedBy });
+    assert.equal(waitingNotice([], 'j'), '');
+    assert.equal(waitingNotice([q('hub:review', 'answered'), q('job:x', 'pending', 'other')], 'j'), '');
+    assert.match(waitingNotice([q('hub:review')], 'j'), /A Git review is waiting for you: .*1 review in your inbox/);
+    assert.doesNotMatch(waitingNotice([q('hub:review')], 'j'), /orchestrator/);
+    assert.match(waitingNotice([q('job:x'), q('job:x')], 'j'), /The orchestrator is waiting for you: .*2 questions in your inbox/);
+    assert.match(waitingNotice([q('job:x'), q('hub:review'), q('hub:review')], 'j'), /orchestrator and a Git review .*1 question and 2 reviews/);
+  });
+});

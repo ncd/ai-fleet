@@ -43,6 +43,27 @@ export function gitLine(g, taskId = null) {
     ${g.verified && taskId ? `<div class="row" style="gap:8px"><button class="btn sm" data-live="git-details" data-task="${esc(taskId)}">${icon('branch', 'sm')}Diff &amp; CI from GitHub</button></div><div data-git-details="${esc(taskId)}"></div>` : ''}`;
 }
 
+/** The limits of a job's grant, as far as they are set (direct jobs have none or only some). */
+export function grantText(g) {
+  if (!g) return '';
+  const parts = [];
+  if (Number.isInteger(g.maxTasks)) parts.push(`up to ${g.maxTasks} tasks`);
+  if (Array.isArray(g.allowedNodeIds)) parts.push(`on ${g.allowedNodeIds.length} allowed node(s)`);
+  return parts.length ? ` · ${parts.join(' ')}` : '';
+}
+
+/** Who is waiting on the owner for this job: the orchestrator's questions and the Hub's Git reviews. */
+export function waitingNotice(approvals, jobId) {
+  const mine = (approvals ?? []).filter((a) => a.jobId === jobId && a.status === 'pending');
+  if (!mine.length) return '';
+  const reviews = mine.filter((a) => a.requestedBy === 'hub:review').length;
+  const questions = mine.length - reviews;
+  const n = (k, one, many) => `${k} ${k === 1 ? one : many}`;
+  const what = [questions ? n(questions, 'question', 'questions') : '', reviews ? n(reviews, 'review', 'reviews') : ''].filter(Boolean).join(' and ');
+  const who = questions && reviews ? 'The orchestrator and a Git review are waiting for you' : reviews ? (reviews === 1 ? 'A Git review is waiting for you' : 'Git reviews are waiting for you') : 'The orchestrator is waiting for you';
+  return `<div class="notice warn mt-s">${icon('message', 'sm')}<span>${who}: <a href="#/inbox"><u>${what} in your inbox</u></a>.</span></div>`;
+}
+
 /** O8g-2: diff statistics and check runs read by the Hub from GitHub (not reported by nodes). */
 export function gitDetailsHtml(d) {
   const files = d.files.map((f) => `<div class="list-row"><code class="small truncate grow">${esc(f.filename)}</code><span class="small muted">${esc(f.status)}</span>
@@ -136,12 +157,11 @@ export const jobView = {
     head: ({ state, params }) => {
       const j = (state.jobs ?? []).find((x) => x.id === params[0]);
       if (!j) return '<p class="muted">Loading…</p>';
-      const waiting = (state.approvals ?? []).filter((a) => a.jobId === j.id && a.status === 'pending').length;
       return `<div class="page-head" style="margin-bottom:0"><div class="grow"><div class="row wrap" style="gap:10px"><h1>${esc(j.title)}</h1>${pill(j.status)}</div>
         ${j.goal && j.goal.trim() !== j.title ? `<p style="white-space:pre-wrap">${esc(j.goal)}</p>` : ''}
-        <p class="small muted">id <code>${esc(j.id)}</code> · ${rel(j.createdAt)}${j.grant ? ` · up to ${j.grant.maxTasks} tasks${j.grant.allowedNodeIds ? ` on ${j.grant.allowedNodeIds.length} allowed node(s)` : ''}` : ''}${j.checkpointAt ? ` · checkpoint ${rel(j.checkpointAt)}` : ''}</p></div>
+        <p class="small muted">id <code>${esc(j.id)}</code> · ${rel(j.createdAt)}${grantText(j.grant)}${j.checkpointAt ? ` · checkpoint ${rel(j.checkpointAt)}` : ''}</p></div>
         ${j.status === 'open' ? `<button class="btn" data-live="job-cancel" data-id="${esc(j.id)}">${icon('stop', 'sm')}Cancel job</button>` : ''}</div>
-        ${waiting ? `<div class="notice warn mt-s">${icon('message', 'sm')}<span>The orchestrator is waiting for you: <a href="#/inbox"><u>${waiting} question${waiting === 1 ? '' : 's'} in your inbox</u></a>.</span></div>` : ''}`;
+        ${waitingNotice(state.approvals, j.id)}`;
     },
     participants: ({ state, params }) => detail.has(params[0]) ? participants(state, detail.get(params[0]).tasks) : '<p class="muted small">Loading…</p>',
     plan: ({ state, params }) => detail.has(params[0]) ? plan(state, detail.get(params[0]).tasks) : '',

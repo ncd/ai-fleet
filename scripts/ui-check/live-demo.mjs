@@ -155,7 +155,7 @@ await step(8, 'Git: a task publishes a branch, the Hub verifies it on (fake) Git
   const t = await call('task_get', { taskId: task.id });
   if (!t.git.verified || t.git.remoteHeadSha !== t.git.headSha) throw new Error(`git ${JSON.stringify(t.git)}`);
   await ev(`document.querySelector('[data-live="git-details"]').click(); return true`);
-  await waitEval(`return document.querySelector('[data-git-details]')?.innerText.includes('NOTES.md')`, 'diff from GitHub lists NOTES.md');
+  await waitEval(`const t = document.querySelector('[data-git-details]')?.innerText ?? ''; return t.includes('NOTES.md') && t.includes('added')`, 'diff from GitHub lists NOTES.md as added');
   await shot('8-git-verified');
   await go('#/inbox');
   await waitEval(`return !!document.querySelector('form[data-approval] [data-git-links]')`, 'review with SHA-bound links in the Inbox', 30000);
