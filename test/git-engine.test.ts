@@ -804,7 +804,7 @@ describe('O8C-1 refspec guard and push', () => {
     return { wt, head: (c as any).headSha as string };
   };
   const req = (n: number, headSha: string, over: Record<string, unknown> = {}) =>
-    ({ repo: REPO, branch: branch(n), headSha, baseSha: seed, publish: 'branch' as const, access: 'push-fleet' as const, ...over });
+    ({ repo: REPO, branch: branch(n), headSha, baseSha: seed, publish: 'branch' as const, access: 'push-fleet' as const, identity: fleetIdentity('pub-node'), ...over });
 
   before(async () => {
     server = await GitServer.start({ anonymousPush: true });
@@ -877,6 +877,22 @@ describe('O8C-1 refspec guard and push', () => {
     }
   });
 
+  it('refuses to publish commits that do not carry the node identity (O8C-3)', async () => {
+    const { wt, head } = await committed(6, 'six\n');
+    // Another node's identity, or a commit made by hand on the task branch (e.g. the owner's).
+    assert.equal((await publishBranch(req(6, head, { identity: fleetIdentity('other-node') }), { home, cache, remote }) as any).reason, 'identity_mismatch');
+    writeFileSync(path.join(wt.path, 'hand.txt'), 'x\n');
+    fixtureGit(wt.path, ['add', '-A']);
+    fixtureGit(wt.path, ['commit', '-q', '-m', 'by hand'], { GIT_AUTHOR_NAME: 'Owner', GIT_AUTHOR_EMAIL: 'owner@example.com' });
+    const handHead = fixtureGit(wt.path, ['rev-parse', 'HEAD']);
+    assert.equal((await publishBranch(req(6, handHead), { home, cache, remote }) as any).reason, 'identity_mismatch');
+    // Committer forged, author right: still refused.
+    fixtureGit(wt.path, ['reset', '-q', '--hard', head]);
+    fixtureGit(wt.path, ['commit', '-q', '--allow-empty', '-m', 'forged'], { GIT_AUTHOR_NAME: 'AI Fleet (pub-node)', GIT_AUTHOR_EMAIL: 'ai-fleet-pub-node@noreply.invalid' });
+    assert.equal((await publishBranch(req(6, fixtureGit(wt.path, ['rev-parse', 'HEAD'])), { home, cache, remote }) as any).reason, 'identity_mismatch');
+    assert.equal(server.head('acme/pub', branch(6)), null);
+  });
+
   it('a tampered cache config stops the push before it runs', async () => {
     const { head } = await committed(5, 'five\n');
     const cfg = path.join(cache, 'config');
@@ -907,7 +923,7 @@ describe('O8C-2 fleet credential helper', () => {
     writeFileSync(path.join(wt.path, 'f.txt'), `${n}\n`);
     return ((await commitTurn({ home, wt, repo: REPO, parentSha: seed, nodeName: 'n', taskTitle: 't' })) as any).headSha as string;
   };
-  const req = (n: number, headSha: string) => ({ repo: REPO, branch: branch(n), headSha, baseSha: seed, publish: 'branch' as const, access: 'push-fleet' as const });
+  const req = (n: number, headSha: string) => ({ repo: REPO, branch: branch(n), headSha, baseSha: seed, publish: 'branch' as const, access: 'push-fleet' as const, identity: fleetIdentity('n') });
   const push = async (n: number, head: string, file = credFile) => {
     const remote = server.httpUrl('acme/cred');
     const cred = credentialHelper(file, remote, dir);

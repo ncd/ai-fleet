@@ -10,12 +10,13 @@ import { GitError, runGit, untrusted, type GitRunOptions } from './run.ts';
  * - Only for `publish: branch` on a `push-fleet` repo; a read-only node never pushes (D21).
  * - Pushes from the bare cache (checked by O8b-4A first), with the safe runner: no hooks, no
  *   signing, no follow-tags, only the remote URL's protocol. Credentials are O8c-2.
+ * - Every commit in base..head must carry the node's D24 identity as author and committer (O8c-3).
  * - A non-fast-forward rejection is `publish_conflict` (A-5): no automatic force push, the owner decides.
  * - Success is a `push` claim; the Hub moves the workspace to `publish_claimed` and never further
  *   until the verifier (O8d) sees the branch on GitHub.
  */
 
-export type PushFailure = 'not_publishable' | 'publish_conflict' | 'publish_refused' | 'publish_auth_failed' | 'publish_failed';
+export type PushFailure = 'not_publishable' | 'identity_mismatch' | 'publish_conflict' | 'publish_refused' | 'publish_auth_failed' | 'publish_failed';
 
 export type PushClaim =
   | { kind: 'push'; repo: string; branch: string; headSha: string }
@@ -30,6 +31,8 @@ export interface PushRequest {
   publish: 'none' | 'branch';
   /** The node's local policy access for this repo. */
   access: RepoAccess | undefined;
+  /** O8c-3: the D24 identity every commit in base..head must carry (author and committer). */
+  identity: { name: string; email: string };
 }
 
 /** The single refspec the agent may push. Throws for anything else. */
@@ -77,6 +80,11 @@ export async function publishBranch(r: PushRequest, o: PublishOptions): Promise<
   // The recorded head must be the cache's task branch: nothing else is published.
   const tip = (await runGit({ home: o.home, gitDir: o.cache }, ['rev-parse', '--verify', '-q', `refs/heads/${untrusted(r.branch)}`]).catch(() => '')).trim();
   if (tip !== r.headSha) return fail('not_publishable');
+  // O8c-3: only the node's own agent commits are published (an owner or foreign identity never is).
+  const log = await runGit({ home: o.home, gitDir: o.cache }, ['log', '--format=%an%x00%ae%x00%cn%x00%ce', '--max-count=10001', `${untrusted(r.baseSha)}..${untrusted(r.headSha)}`]);
+  const lines = log.split('\n').filter(Boolean);
+  const want = `${r.identity.name}\0${r.identity.email}\0${r.identity.name}\0${r.identity.email}`;
+  if (!lines.length || lines.length > 10_000 || lines.some((l) => l !== want)) return fail('identity_mismatch');
   const config = [
     'push.followTags=false', 'push.gpgSign=false', 'push.recurseSubmodules=no', 'push.useForceIfIncludes=false', 'remote.pushDefault=',
     ...(o.config ?? []),

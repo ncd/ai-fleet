@@ -64,9 +64,9 @@ No task may:
 | O8D-8 | PR and CI polling | BLOCKED(O8D-5) |
 | O8D-9 | Merge verification | BLOCKED(O8D-8) |
 | O8C-1 | Refspec guard and push | DONE (`0aabf30`) |
-| O8C-2 | Fleet credential helper and canary | DONE |
+| O8C-2 | Fleet credential helper and canary | DONE (`b04dbb5`) |
 | O8C-2b | Docker read-only deploy key for fetch (D21, `GIT_SSH_COMMAND`) | READY |
-| O8C-3 | Identity guard before push | READY |
+| O8C-3 | Identity guard before push | DONE |
 | O8E-1 | Dependencies by `remote_head_sha` | BLOCKED(O8D-5) |
 | O8E-2 | Orchestrator brief and tools for Git | BLOCKED(O8E-1) |
 | O8F-1 | SHA-bound review approvals | BLOCKED(O8D-5) |
@@ -478,12 +478,22 @@ Common to all O8b tasks:
 - **Tests:** an SSH fetch from a local `sshd` would add infrastructure, so unit-test the env and the guards, plus the existing Docker read-only e2e.
 - **Security/compat:** the real deploy key is part of DG-G2RO.
 
-### O8C-3 Identity guard before push — READY
+### O8C-3 Identity guard before push — DONE
 - **Goal:** every commit in `base_sha..head_sha` has the node's fleet author and committer (D24), else the push is refused.
 - **Files:** `src/agent/git/push.ts`.
 - **AC:** an owner or foreign identity is refused with `identity_mismatch`.
 - **Tests:** a planted foreign commit is refused.
 - **Security/compat:** —
+- **Result:**
+  - `PushRequest.identity` is required. `publishBranch` reads `log --format=%an%x00%ae%x00%cn%x00%ce base..head` from the cache, after the tip check and before any network. Every commit must have exactly the node's D24 author **and** committer; an empty or oversized range is also refused. A mismatch → `identity_mismatch`.
+  - `GitEngine.publish` passes `fleetIdentity(nodeName)`.
+  - *Evidence:*
+    - another node's identity is refused;
+    - an owner commit made by hand on the task branch is refused;
+    - a commit with the right author but a foreign committer is refused;
+    - nothing reaches the remote.
+    - Default suite 210/210 ×2; ext 23 + 1 skip.
+  - **O8c is complete** except O8C-2b (Docker SSH deploy key, read-only fetch).
 
 ---
 

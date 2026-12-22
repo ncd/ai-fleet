@@ -4,7 +4,7 @@ import type { SessionGit } from '../../shared/types.ts';
 import { gitRepos, repoRemote, type LocalPolicy } from '../policy.ts';
 import { normalizeRepo } from '../../shared/git.ts';
 import { fetchBase, GitCacheError } from './cache.ts';
-import { commitTurn, type TurnClaim } from './commit.ts';
+import { commitTurn, fleetIdentity, type TurnClaim } from './commit.ts';
 import { ensureGitHome, GitError, runGit } from './run.ts';
 import { createWorktree, removeWorktree, WorktreeError } from './worktree.ts';
 import { publishBranch, type PushClaim } from './push.ts';
@@ -185,7 +185,7 @@ export class GitEngine {
     let cred: CredentialHelper | null = null;
     try {
       cred = this.credential(git.repo);
-      return await publishBranch({ repo: git.repo, branch: git.branch, headSha: r.head, baseSha: git.baseSha, publish: git.publish, access },
+      return await publishBranch({ repo: git.repo, branch: git.branch, headSha: r.head, baseSha: git.baseSha, publish: git.publish, access, identity: fleetIdentity(this.nodeName) },
         { home: this.home, cache: r.cache, remote: repoRemote(this.policy, git.repo), config: cred?.config });
     } catch (err) {
       return { kind: 'failed', repo: git.repo, branch: git.branch, stage: 'publish', reason: err instanceof CredentialError ? 'publish_auth_failed' : err instanceof GitError && err.code === 'git_tampered' ? 'not_publishable' : 'publish_failed' };
