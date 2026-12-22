@@ -74,9 +74,9 @@ No task may:
 | O8E-1 | Dependencies by `remote_head_sha` | DONE (`21b3d91`) |
 | O8E-2 | Orchestrator brief and tools for Git | DONE (`865ffa3`) |
 | O8F-1 | SHA-bound review approvals | DONE (`1ffe8fc`) |
-| O8F-2 | Inbox compare / open-PR links | DONE |
-| O8G-1 | PWA Git state on the job page | READY |
-| O8G-2 | Diff and CI from GitHub in the PWA | BLOCKED(O8G-1, O8D-8) |
+| O8F-2 | Inbox compare / open-PR links | DONE (`d649e95`) |
+| O8G-1 | PWA Git state on the job page | DONE |
+| O8G-2 | Diff and CI from GitHub in the PWA | READY |
 | O8H-1 | MVP Git flow end to end (fake GitHub) and live-demo step | BLOCKED(O8E-2, O8F-2, O8D-9) |
 | O8B2-1 | AI launcher (run AI CLI as another user) | READY |
 | O8B2-2 | UID self-check, fail closed | BLOCKED(O8B2-1) |
@@ -845,7 +845,7 @@ All against the fake API.
 
 ## O8g — PWA Git state
 
-### O8G-1 Job page Git state — READY
+### O8G-1 Job page Git state — DONE
 - **Goal:** per task:
   - repo and branch;
   - local (unverified) vs verified with time;
@@ -854,7 +854,15 @@ All against the fake API.
 - **Files:** `ui/js/live/*`.
 - **Tests:** headless Chrome checks (`scripts/ui-check`).
 
-### O8G-2 Diff and CI from GitHub — BLOCKED(O8G-1, O8D-8)
+- **Result:**
+  - `gitLine(g)` in `ui/js/live/jobs.js` (exported) is shown under every Git task on the job page. It has repo, short branch and a state pill:
+    - node claims (`workspace_ready`, `local_committed`, `publish_claimed`) are labelled as claims or unverified, with no SHA and no GitHub links;
+    - `publish_unverified` → "not found on GitHub";
+    - `remote_published` / `reviewed` / `merged` show the verified, reviewed or merge SHA, "verified <time>", and the O8F-2 links (Diff, PR, CI).
+  - The author stays audit-only (the verifier's audit row); it is not shown as a trust signal.
+  - *Evidence:* `test/ui-git.test.ts`, covering claims vs verified, SHA choice per state, links only when verified, and escaping. Default suite 244/244; `demo:live --check` 7/7 (no JS errors).
+
+### O8G-2 Diff and CI from GitHub — READY
 - **Goal:** a Hub endpoint serves compare file stats and check runs (read through the App) for a task; the PWA shows them.
 - **Tests:** fake GitHub data rendered; no node-reported stats used.
 

@@ -1,6 +1,7 @@
 // LIVE jobs (O7): orchestrated work as the Hub sees it — the orchestrator, its tasks grouped by
 // node, dependencies, wait reasons, attempts, handovers and reports. Nothing here is invented.
 import { esc, icon, rel } from '../ui.js';
+import { gitLinksRow } from './inbox.js';
 
 const PILL = { completed: 'good', running: 'run', queued: 'neutral', blocked: 'neutral', failed: 'crit', cancelled: 'neutral', open: 'run', closed: 'neutral' };
 const pill = (st) => `<span class="pill ${PILL[st] ?? 'neutral'}">${esc(st)}</span>`;
@@ -21,6 +22,26 @@ function depths(tasks) {
   return new Map(tasks.map((t) => [t.id, d(t)]));
 }
 
+/**
+ * O8g-1: a task's Git state. Node claims (local, claimed) are shown as unverified; only states the
+ * Hub verified on GitHub (published, reviewed, merged) are shown as such, with time and SHA.
+ */
+const GIT_STATE = {
+  pending: ['neutral', 'waiting for base'], workspace_ready: ['neutral', 'worktree ready (node claim)'],
+  local_committed: ['warn', 'committed locally (unverified)'], publish_claimed: ['warn', 'pushed (node claim, verifying)'],
+  publish_unverified: ['crit', 'not found on GitHub'], remote_published: ['good', 'verified on GitHub'],
+  reviewed: ['good', 'reviewed'], merged: ['good', 'merged'], failed: ['crit', 'failed'], abandoned: ['neutral', 'abandoned'],
+};
+export function gitLine(g) {
+  if (!g) return '';
+  const [tone, label] = GIT_STATE[g.state] ?? ['neutral', g.state];
+  const sha = g.state === 'merged' ? g.mergeSha : g.state === 'reviewed' ? g.reviewedSha : g.verified ? g.remoteHeadSha : null;
+  const repo = String(g.repo).replace(/^github\.com\//, '');
+  return `<div class="ar-sub" data-git="${esc(g.state)}">${icon('branch', 'sm')}<code class="small">${esc(repo)}</code> <code class="small muted" title="${esc(g.branch)}">${esc(String(g.branch).split('/').pop().slice(0, 8))}</code>
+    <span class="pill ${tone}">${esc(label)}</span>${sha ? ` <code class="small">${esc(String(sha).slice(0, 7))}</code>` : ''}${g.verified && g.verifiedAt ? ` <span class="small muted">verified ${rel(g.verifiedAt)}</span>` : ''}</div>
+    ${g.verified ? gitLinksRow(g) : ''}`;
+}
+
 function taskRow(state, t, byId, depth = 0) {
   const isOrch = t.key === 'orchestrator';
   const kind = isOrch ? 'orchestrator' : t.kind === 'reasoning' ? 'AI' : 'no AI';
@@ -37,7 +58,7 @@ function taskRow(state, t, byId, depth = 0) {
   ].filter(Boolean).join(' · ');
   return `<div class="agent-row kind-${isOrch ? 'orchestrator' : 'task'}" style="margin-left:${depth * 22}px">${st}
     <div class="grow" style="min-width:0"><div class="ar-title"><span class="kind">${esc(kind)}</span><span class="truncate">${esc(t.title)}</span>${t.key && !isOrch && t.key !== t.title ? `<code class="small muted">${esc(t.key)}</code>` : ''}</div>
-      <div class="ar-sub">${sub || esc(t.status)}</div></div>
+      <div class="ar-sub">${sub || esc(t.status)}</div>${gitLine(t.git)}</div>
     <div class="ar-time">${pill(t.status)}${t.session ? `<a class="small" href="#/sessions/${esc(t.session.id)}">session</a>` : ''}</div></div>`;
 }
 
