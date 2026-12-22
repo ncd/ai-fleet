@@ -41,6 +41,8 @@ export interface FleetOptions {
   provider?: { windowMs?: number; maxRequests?: number; resetSignal?: ResetSignal };
   /** Enroll these nodes but don't start their agent (e.g. to run it in a child process). */
   deferStart?: string[];
+  /** Override Hub timings for one test (defaults: TEST_TIMINGS.hub). */
+  hub?: Partial<typeof TEST_TIMINGS.hub>;
 }
 
 export class Fleet {
@@ -245,6 +247,7 @@ export class Fleet {
       upstreams: { anthropic: f.provider.url },
       extHubApi: o.mode === 'hub_api',
       ...TEST_TIMINGS.hub,
+      ...o.hub,
     };
     await f.startHub();
     const boot = f.hub.bootstrapTenant('home', 'owner@example.com');

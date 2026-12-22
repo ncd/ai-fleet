@@ -146,7 +146,10 @@ export function durableModeSuite(mode: ExecutionMode): void {
     it('graceful stop really stops: no work runs after stop() even though the Hub asks to resume', { skip: mode === 'hub_api' ? 'uses the script-runner with the local (mode A) account' : false }, async () => {
       // Real python3 steps of 0.5 s: stop() lands mid-step and has to wait for the step to end —
       // exactly the window in which the Hub sees the recovery pause and sends a resume.
-      const f = await Fleet.create({ mode, nodes: [{ name: 'node-1', durable: true }] });
+      // The node stops heartbeating when stop() begins and says bye only after the step ends, so the
+      // Hub's heartbeat timeout must exceed that wait (production: 45 s vs at most ~6.5 s). The 400 ms
+      // test default raced it under a loaded parallel suite (T-1) and turned the session `disconnected`.
+      const f = await Fleet.create({ mode, nodes: [{ name: 'node-1', durable: true }], hub: { nodeTimeoutMs: 5_000 } });
       try {
         const local = await f.addLocalRunnerAccount();
         const script = Array.from({ length: 8 }, (_, i) => `run python3 -c "import time; time.sleep(0.5); print('step ${i + 1}')"`).join('\n') + '\n';
@@ -159,6 +162,8 @@ export function durableModeSuite(mode: ExecutionMode): void {
         await sleep(1200); // the Hub has seen the recovery pause and asked to resume by now
         assert.equal((await printed()).length, atStop, 'a stopped agent must not keep working');
         assert.ok(['paused', 'resuming'].includes((await f.session(s.id)).state), (await f.session(s.id)).state);
+        const offline = f.hub.store.all<{ data: string }>(`SELECT data FROM node_events WHERE node_id = ? AND type = 'offline'`, f.nodeIds.get('node-1')!).map((e) => JSON.parse(e.data).reason);
+        assert.deepEqual(offline, ['agent stopped (graceful)'], 'the node left with a bye, not a heartbeat timeout');
         await f.startAgent('node-1');
         await f.waitState(s.id, 'completed', 15_000);
         const all = await printed();

@@ -43,8 +43,8 @@ No task may:
 | O8A-R | Review fixes (fencing, refused claims, CAS, capability filter, baseRef) | DONE (`ba81375`) |
 | O8A-F1 | Precise node scope at `task_create` | READY (low) |
 | O8A-F2 | Migration test on a pre-O8a database | READY (low) |
-| O8B-1 | Safe Git runner | DONE |
-| T-1 | Flaky V3 test: graceful-stop state assertion under load | READY (next) |
+| O8B-1 | Safe Git runner | DONE (`b454554`) |
+| T-1 | Flaky V3 test: graceful-stop state assertion under load | DONE |
 | O8B-2 | Test Git server (daemon + http-backend) | READY |
 | O8B-3 | Bare cache and fetch at an exact SHA | BLOCKED(O8B-1, O8B-2) |
 | O8B-4 | Worktree per task | BLOCKED(O8B-3) |
@@ -107,13 +107,19 @@ No task may:
 
 ## Tech debt
 
-### T-1 Flaky V3 test: graceful-stop state assertion — READY (next)
+### T-1 Flaky V3 test: graceful-stop state assertion — DONE
 - **Found:** during O8B-1 verification (2026-12-22), 2 of 6 full default-suite runs failed one case: `test/helpers/durable-suite.ts:161`, "graceful stop really stops". After `stop()` the session state was `disconnected`, not `paused`/`resuming`. The file has been unchanged since O0, and O8B-1 does not touch the agent or the Hub. The first assertion of that case (no work after stop) passed every time.
 - **Goal:** find out whether this is a test timing assumption (the Hub may not have processed the recovery pause under load) or a real ordering bug in graceful stop; fix whichever it is.
 - **Files:** `test/helpers/durable-suite.ts`; possibly `src/agent/agent.ts` (stop) and `src/hub/hub.ts` (`bye`).
 - **AC:** 10 consecutive full runs green, and the case still proves that no work runs after `stop()`.
 - **Tests:** the existing case, with a deterministic wait on the Hub state instead of a fixed sleep (if it is a test issue).
 - **Security/compat:** none.
+- **Result:**
+  - *Root cause (reproduced by delaying `bye` by 700 ms):* the agent stops heartbeating when `stop()` begins and says `bye` only after the running step ends. In the meantime the Hub resumes the recovery-paused session (`resuming`), and a heartbeat timeout shorter than that wait turns it `disconnected`, then `lost`.
+  - *Fix:* test only. Production is not affected: the Hub's `nodeTimeoutMs` is 45 s and `stop()` is bounded at about 6.5 s. The sim default of 400 ms raced it under load, so this case now runs with a 5 s heartbeat timeout (new `FleetOptions.hub` override) and also asserts that the node left with a graceful `bye`. It still passes with `bye` delayed by 1 s.
+  - Changing the product order (sending `bye` first) was rejected: a crash between `bye` and the final flush could leave sessions `running` on an offline node, with no timeout path.
+  - *Evidence:* 10 consecutive full runs, 163/163 each.
+  - *Follow-up:* P1 `doctor` warns when `FLEET_NODE_TIMEOUT_MS` < 10 s.
 
 ## O8b — Node Git engine (plan-o8 16.2.1, 16.13)
 
@@ -467,7 +473,7 @@ The plan is in plan-o9-stats.md:
 ## Productization
 
 ### P1 Hub doctor — READY
-- **Goal:** `npm run hub -- doctor`: warn on a non-loopback, non-tailnet bind; show the tailnet URL when `tailscale` is present; check the master key, the DB path permissions and the mode flags.
+- **Goal:** `npm run hub -- doctor`: warn on a non-loopback, non-tailnet bind; show the tailnet URL when `tailscale` is present; check the master key, the DB path permissions and the mode flags; warn when the node heartbeat timeout is below 10 s (T-1).
 - **Files:** `src/hub/doctor.ts` (new), `src/hub/main.ts`.
 - **AC:** `0.0.0.0` / a public bind is flagged; no network calls except the local `tailscale status --json` (optional).
 - **Tests:** unit tests for the bind classifier.
