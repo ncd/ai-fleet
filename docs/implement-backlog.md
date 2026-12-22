@@ -63,8 +63,9 @@ No task may:
 | O8D-7 | Ruleset verification (D23) | BLOCKED(O8D-2) |
 | O8D-8 | PR and CI polling | BLOCKED(O8D-5) |
 | O8D-9 | Merge verification | BLOCKED(O8D-8) |
-| O8C-1 | Refspec guard and push | DONE |
-| O8C-2 | Fleet credential helper and canary | READY |
+| O8C-1 | Refspec guard and push | DONE (`0aabf30`) |
+| O8C-2 | Fleet credential helper and canary | DONE |
+| O8C-2b | Docker read-only deploy key for fetch (D21, `GIT_SSH_COMMAND`) | READY |
 | O8C-3 | Identity guard before push | READY |
 | O8E-1 | Dependencies by `remote_head_sha` | BLOCKED(O8D-5) |
 | O8E-2 | Orchestrator brief and tools for Git | BLOCKED(O8E-1) |
@@ -439,7 +440,7 @@ Common to all O8b tasks:
     - e2e publish → `publish_claimed`.
     - Default suite 205/205 ×2; ext 23 + 1 skip; Docker e2e 10/10 (read-only node unchanged).
 
-### O8C-2 Fleet credential helper and canary — READY
+### O8C-2 Fleet credential helper and canary — DONE
 - **Goal:** the PAT is read from a 0600 file named in local policy (`git.credentialFile`) and given only to the push subprocess, through `-c credential.helper= -c credential.helper=<agent helper>`. Docker uses `GIT_SSH_COMMAND` with `IdentitiesOnly=yes` (read-only).
 - **Files:** `src/agent/git/credential.ts` (new), `src/agent/policy.ts`.
 - **AC:**
@@ -452,6 +453,30 @@ Common to all O8b tasks:
   - grep for the canary across events, logs, the Hub DB and the AI env → none;
   - wrong file mode refused.
 - **Security/compat:** within D20/D21 and TG1/TG17; the real PAT is DG-G2.
+- **Result:**
+  - `src/agent/git/credential.ts`:
+    - `checkCredentialFile` requires a regular file (not a symlink), no group/other bits, owned by the agent's UID, ≤ 1 KB, holding one token. Errors never echo the token, and the agent refuses to start on a bad file (via `gitRepos`).
+    - `credentialHelper(file, url, tmpRoot)` writes a one-command helper script into a fresh 0700 dir. The helper answers only `get` for the remote's exact host and protocol, and reads the token from the file itself. The config is `credential.helper=` (clears osxkeychain/user/fleet-global helpers) + `credential.helper=!'<helper>'` + `credential.interactive=false`. The token is never in argv, env, Git config or agent memory beyond the check. The helper is disposed in `finally`.
+  - `policy.git.credentialFile` (optional, local). `GitEngine` uses the helper for fetch (private repos) and push over http(s) only.
+  - *Evidence:*
+    - file checks (mode, symlink, multi-line, short, relative, missing, refuse-to-start);
+    - the helper answers only for the right host and protocol and only for `get`;
+    - push with the credential → `push`; with none or a wrong one → `publish_auth_failed`;
+    - a fleet-global helper with a marker never runs;
+    - helpers are removed;
+    - e2e: an http publish → `publish_claimed`, and the canary is absent from the AI env dump, every Hub table, the agent state dir and the workspaces.
+    - Default suite 209/209 ×2; ext 23 + 1 skip; Docker e2e 10/10.
+  - *Split out:* O8C-2b, the Docker SSH deploy key (read-only fetch of private repos).
+
+### O8C-2b Docker read-only deploy key for fetch — READY
+- **Goal:** a Docker node fetches a private repo with a read-only deploy key (D21). It uses `GIT_SSH_COMMAND="ssh -i <key> -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=<pinned>"`, and only the agent's fetch subprocess gets it.
+- **Files:** `src/agent/git/credential.ts`, `src/agent/policy.ts` (`git.sshKeyFile`, `git.knownHostsFile`), the Docker e2e.
+- **AC:**
+  - same file rules as the token (0600, owner, not a symlink);
+  - never used for push (a Docker node stays read);
+  - pinned host keys only.
+- **Tests:** an SSH fetch from a local `sshd` would add infrastructure, so unit-test the env and the guards, plus the existing Docker read-only e2e.
+- **Security/compat:** the real deploy key is part of DG-G2RO.
 
 ### O8C-3 Identity guard before push — READY
 - **Goal:** every commit in `base_sha..head_sha` has the node's fleet author and committer (D24), else the push is refused.

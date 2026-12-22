@@ -4,7 +4,8 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Fleet } from '../src/sim/fleet.ts';
-import { fixtureGit, GitServer } from './support/git-server.ts';
+import { fixtureGit, GitServer, TEST_CREDENTIAL } from './support/git-server.ts';
+import { execFileSync, spawnSync } from 'node:child_process';
 
 // O8b-7: Git sessions end to end on a node — Hub dispatch (base SHA as O8d will set it), node fetch
 // from a local git daemon, worktree, script-runner turn, agent commit, claims accepted by the Hub.
@@ -149,5 +150,59 @@ describe('O8B-7 Git sessions on a node', () => {
     assert.deepEqual(gitEvents(done.session.id).map((c) => c.kind), ['workspace', 'commit', 'push', 'completion']);
     assert.equal(server.head('acme/app', `fleet/${job}/${t.id}`), row.head_sha);
     assert.equal(fixtureGit(path.join(server.root, 'acme/app.git'), ['show', `${row.head_sha}:pub.txt`]), 'published');
+  });
+});
+
+describe('O8C-2 the credential never leaves the push subprocess', () => {
+  let server: GitServer;
+  let f: Fleet;
+  let seed: string;
+  let dir: string;
+  const CANARY = TEST_CREDENTIAL.password;
+
+  before(async () => {
+    server = await GitServer.start(); // http push requires the test credential
+    seed = server.createRepo('acme/app');
+    dir = mkdtempSync(path.join(tmpdir(), 'o8c2-'));
+    const credentialFile = path.join(dir, 'token');
+    writeFileSync(credentialFile, `${CANARY}\n`, { mode: 0o600 });
+    f = await Fleet.create({ mode: 'node_subscription', nodes: [
+      { name: 'cred-node', durable: true, policy: { git: { credentialFile, repos: [{ repo: APP, access: 'push-fleet', remote: server.httpUrl('acme/app') }] } } },
+    ] });
+    f.hub.store.run(`INSERT INTO github_integration (tenant_id, app_id, installation_id, repos, created_at, updated_at) VALUES (?,?,?,?,?,?)`,
+      f.tenantId, 'app-test', 'inst-test', JSON.stringify([APP]), Date.now(), Date.now());
+    await f.waitFor(async () => (await f.owner.call<any[]>('fleet_capabilities')).find((n) => n.name === 'cred-node')?.git, 'git capabilities');
+  });
+  after(async () => {
+    await f.teardown();
+    await server.stop();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('publishes over http with the node credential; no trace of it in the AI env, events, Hub DB or agent state', async () => {
+    const job = (await f.owner.call('job_create', { title: 'cred', allowedRepos: [APP] })).id;
+    // The turn dumps its whole environment (what an AI session could see).
+    const t = await f.owner.call<any>('task_create', { jobId: job, title: 'env', kind: 'execution', git: { repo: APP, baseRef: 'main', publish: 'branch' },
+      spec: { prompt: 'write env.py\n<<<\nimport os\nprint(sorted(os.environ.items()))\n>>>\nrun python3 env.py\n' } });
+    f.hub.store.run('UPDATE git_workspaces SET base_sha = ? WHERE task_id = ?', seed, t.id);
+    f.hub.schedule();
+    const done = await f.waitFor(async () => { const x = await f.owner.call<any>('task_get', { taskId: t.id }); return ['completed', 'failed'].includes(x.status) ? x : null; }, 'task', 30_000);
+    assert.equal(done.status, 'completed', done.error);
+    const ws = f.hub.store.get<any>('SELECT state, head_sha FROM git_workspaces WHERE task_id = ?', t.id)!;
+    assert.equal(ws.state, 'publish_claimed');
+    assert.equal(server.head('acme/app', `fleet/${job}/${t.id}`), ws.head_sha);
+    assert.ok(server.pushes.some((p) => p.authorized));
+    assert.match(done.summary, /PATH/, 'the env dump ran');
+    assert.ok(!done.summary.includes(CANARY), 'not in the AI env');
+    // Every Hub table, every event.
+    const tables = f.hub.store.all<{ name: string }>(`SELECT name FROM sqlite_master WHERE type = 'table'`).map((r) => r.name);
+    for (const table of tables) assert.ok(!JSON.stringify(f.hub.store.all(`SELECT * FROM "${table}"`)).includes(CANARY), `Hub table ${table}`);
+    // The agent's state dir (DB, git records, caches) and the workspace: only the token file has it.
+    for (const d of [f.stateDir('cred-node'), f.workspaceRoot]) {
+      assert.ok(existsSync(d));
+      const r = spawnSync('grep', ['-rl', CANARY, d], { encoding: 'utf8' });
+      assert.equal(r.status, 1, `grep exit 1 = not found in ${d}: ${r.stdout}`);
+    }
+    assert.equal(execFileSync('find', [f.stateDir('cred-node'), '-name', 'cred-*'], { encoding: 'utf8' }).trim(), '', 'no helper left behind');
   });
 });

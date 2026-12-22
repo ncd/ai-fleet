@@ -8,6 +8,8 @@ import { commitTurn, type TurnClaim } from './commit.ts';
 import { ensureGitHome, GitError, runGit } from './run.ts';
 import { createWorktree, removeWorktree, WorktreeError } from './worktree.ts';
 import { publishBranch, type PushClaim } from './push.ts';
+import { CredentialError, credentialHelper, type CredentialHelper } from './credential.ts';
+import { remoteFor } from './cache.ts';
 
 /**
  * O8b-7: the node's Git engine for sessions. On the first launch of a Git assignment it fetches
@@ -85,6 +87,17 @@ export class GitEngine {
     renameSync(tmp, f);
   }
 
+  /** O8c-2: a one-command credential helper when the node has a credential and the remote is http(s). */
+  private credential(repo: string): CredentialHelper | null {
+    const file = this.policy.git?.credentialFile;
+    if (!file) return null;
+    const { url, protocol } = remoteFor(repo, repoRemote(this.policy, repo));
+    if (protocol !== 'https' && protocol !== 'http') return null;
+    const root = path.join(this.stateDir, 'git');
+    if (!existsSync(root)) mkdirSync(root, { mode: 0o700 });
+    return credentialHelper(file, url, root);
+  }
+
   /** Forget a finished session's record (its worktree stays for inspection and publishing). */
   forget(sessionId: string): void {
     try {
@@ -102,7 +115,12 @@ export class GitEngine {
     const fail = (stage: GitStage, reason: string) => new GitEngineError({ kind: 'failed', repo: git.repo, branch: git.branch, stage, reason });
     let cache: string;
     try {
-      cache = await fetchBase({ stateDir: this.stateDir, home: this.home, repo: git.repo, baseSha: git.baseSha, remote: repoRemote(this.policy, git.repo) });
+      const cred = this.credential(git.repo);
+      try {
+        cache = await fetchBase({ stateDir: this.stateDir, home: this.home, repo: git.repo, baseSha: git.baseSha, remote: repoRemote(this.policy, git.repo), config: cred?.config });
+      } finally {
+        cred?.dispose();
+      }
     } catch (err) {
       throw fail(stageOf(err, 'fetch'), codeOf(err));
     }
@@ -164,11 +182,15 @@ export class GitEngine {
     const r = this.load(sessionId);
     const access = gitRepos(this.policy).find((e) => e.repo === normalizeRepo(git.repo))?.access;
     if (!r) return { kind: 'failed', repo: git.repo, branch: git.branch, stage: 'publish', reason: 'not_publishable' };
+    let cred: CredentialHelper | null = null;
     try {
+      cred = this.credential(git.repo);
       return await publishBranch({ repo: git.repo, branch: git.branch, headSha: r.head, baseSha: git.baseSha, publish: git.publish, access },
-        { home: this.home, cache: r.cache, remote: repoRemote(this.policy, git.repo) });
+        { home: this.home, cache: r.cache, remote: repoRemote(this.policy, git.repo), config: cred?.config });
     } catch (err) {
-      return { kind: 'failed', repo: git.repo, branch: git.branch, stage: 'publish', reason: err instanceof GitError && err.code === 'git_tampered' ? 'not_publishable' : 'publish_failed' };
+      return { kind: 'failed', repo: git.repo, branch: git.branch, stage: 'publish', reason: err instanceof CredentialError ? 'publish_auth_failed' : err instanceof GitError && err.code === 'git_tampered' ? 'not_publishable' : 'publish_failed' };
+    } finally {
+      cred?.dispose();
     }
   }
 
@@ -199,6 +221,7 @@ function stageOf(err: unknown, fallback: GitStage): GitStage {
 }
 
 function codeOf(err: unknown): string {
+  if (err instanceof CredentialError) return 'credential_invalid';
   if (err instanceof GitCacheError || err instanceof WorktreeError || err instanceof GitError) return err.code;
   return 'unexpected';
 }

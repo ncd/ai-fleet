@@ -85,6 +85,8 @@ export interface FetchBaseOptions {
   /** Optional fallback when the server refuses fetch-by-SHA: fetch this branch, then require the SHA. */
   fallbackBranch?: string;
   timeoutMs?: number;
+  /** Agent-owned `-c` overrides for the fetch subprocess only (O8c-2 credential helper). */
+  config?: readonly string[];
 }
 
 /**
@@ -107,7 +109,8 @@ export function fetchBase(o: FetchBaseOptions): Promise<string> {
   return withRepoLock(dir, async () => {
     const format = o.baseSha.length === 64 ? 'sha256' : 'sha1';
     await ensureBare(o.home, dir, format);
-    const git = (args: string[], protocols: GitProtocol[] = []) => runGit({ home: o.home, gitDir: dir, protocols, timeoutMs: o.timeoutMs }, args);
+    const git = (args: string[], protocols: GitProtocol[] = []) =>
+      runGit({ home: o.home, gitDir: dir, protocols, timeoutMs: o.timeoutMs, ...(protocols.length && o.config ? { config: o.config } : {}) }, args);
     const sha = untrusted(o.baseSha);
     const pin = `refs/fleet/base/${sha}`;
     if (!(await isCommit(git, sha))) {

@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { isSha, isValidFleetBranch, normalizeRepo, type RepoAccess } from '../shared/git.ts';
 import { remoteFor } from './git/cache.ts';
+import { checkCredentialFile } from './git/credential.ts';
 import type { ExecutionMode, SessionAssignment } from '../shared/types.ts';
 
 /**
@@ -21,7 +22,11 @@ export interface LocalPolicy {
    * O8a: repos this node may work on, and how (local decision; the Hub cannot change it).
    * `remote` (O8b, A-3) overrides the fetch URL for tests or SSH deploy keys; it stays local.
    */
-  git?: { repos: { repo: string; access: RepoAccess; remote?: string }[] };
+  git?: {
+    repos: { repo: string; access: RepoAccess; remote?: string }[];
+    /** O8c-2: a 0600 file with the node's Git token (D20), used only by the agent's fetch/push over https. */
+    credentialFile?: string;
+  };
 }
 
 /** Returns a rejection reason, or null when the assignment is allowed. */
@@ -46,6 +51,8 @@ export function checkAssignment(policy: LocalPolicy, a: SessionAssignment, activ
 
 /** O8a: the node's allowlist as reported to the Hub (canonical ids; invalid entries refused at startup). */
 export function gitRepos(policy: LocalPolicy): { repo: string; access: RepoAccess }[] {
+  // Fail closed at start: a configured credential file must be private (the token is never echoed).
+  if (policy.git?.credentialFile !== undefined) checkCredentialFile(policy.git.credentialFile);
   return (policy.git?.repos ?? []).map((r) => {
     const repo = normalizeRepo(r.repo);
     if (!repo || (r.access !== 'read' && r.access !== 'push-fleet')) throw new Error(`invalid policy.git.repos entry: ${JSON.stringify(r.repo).slice(0, 120)}`);

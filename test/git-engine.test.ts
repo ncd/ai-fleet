@@ -7,6 +7,7 @@ import path from 'node:path';
 import { ensureGitHome, gitEnv, GitError, runGit, untrusted, type GitRunOptions } from '../src/agent/git/run.ts';
 import { cachePath, fetchBase, GitCacheError, remoteFor, withRepoLock } from '../src/agent/git/cache.ts';
 import { createWorktree, removeWorktree, worktreeGit, WorktreeError } from '../src/agent/git/worktree.ts';
+import { checkCredentialFile, credentialHelper, CredentialError } from '../src/agent/git/credential.ts';
 import { assertSafeRefspec, publishBranch, publishRefspec, PushGuardError } from '../src/agent/git/push.ts';
 import { commitMessage, commitTurn, fleetIdentity, sanitizeNodeName } from '../src/agent/git/commit.ts';
 import { CHECK_LIMITS, checkChanges, containsSecret, stagedChanges, type StagedEntry } from '../src/agent/git/checks.ts';
@@ -887,5 +888,105 @@ describe('O8C-1 refspec guard and push', () => {
       writeFileSync(cfg, clean);
     }
     assert.equal(server.head('acme/pub', branch(5)), null);
+  });
+});
+
+describe('O8C-2 fleet credential helper', () => {
+  let server: GitServer;
+  let dir: string;
+  let home: string;
+  let root: string;
+  let cache: string;
+  let seed: string;
+  let credFile: string;
+  const REPO = 'github.com/acme/cred';
+  const JOB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const branch = (n: number) => `fleet/${JOB}/cccccccc-cccc-4ccc-8ccc-${String(n).padStart(12, '0')}`;
+  const committed = async (n: number) => {
+    const wt = await createWorktree({ home, cache, repo: REPO, branch: branch(n), baseSha: seed, workspace: path.join(root, String(n)), roots: [root] });
+    writeFileSync(path.join(wt.path, 'f.txt'), `${n}\n`);
+    return ((await commitTurn({ home, wt, repo: REPO, parentSha: seed, nodeName: 'n', taskTitle: 't' })) as any).headSha as string;
+  };
+  const req = (n: number, headSha: string) => ({ repo: REPO, branch: branch(n), headSha, baseSha: seed, publish: 'branch' as const, access: 'push-fleet' as const });
+  const push = async (n: number, head: string, file = credFile) => {
+    const remote = server.httpUrl('acme/cred');
+    const cred = credentialHelper(file, remote, dir);
+    try {
+      return await publishBranch(req(n, head), { home, cache, remote, config: cred.config });
+    } finally {
+      cred.dispose();
+    }
+  };
+
+  before(async () => {
+    server = await GitServer.start(); // http push needs the test credential
+    dir = mkdtempSync(path.join(tmpdir(), 'o8c-cred-'));
+    const stateDir = path.join(dir, 'state');
+    home = ensureGitHome(stateDir);
+    root = path.join(dir, 'ws');
+    seed = server.createRepo('acme/cred');
+    cache = await fetchBase({ stateDir, home, repo: REPO, baseSha: seed, remote: server.httpUrl('acme/cred') });
+    credFile = path.join(dir, 'token');
+    writeFileSync(credFile, `${TEST_CREDENTIAL.password}\n`, { mode: 0o600 });
+  });
+  after(async () => {
+    await server.stop();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('accepts only a private, regular, single-token file owned by the agent', () => {
+    checkCredentialFile(credFile);
+    const bad = (name: string, content: string, mode: number) => { const f = path.join(dir, name); writeFileSync(f, content, { mode }); chmodSync(f, mode); return f; };
+    for (const [f, why] of [
+      [bad('wide', TEST_CREDENTIAL.password, 0o644), /chmod 600/],
+      [bad('two', `${TEST_CREDENTIAL.password}\nmore stuff here\n`, 0o600), /single token/],
+      [bad('short', 'abc', 0o600), /single token/],
+      ['relative/token', /absolute/],
+      [path.join(dir, 'missing'), /does not exist/],
+    ] as const) {
+      assert.throws(() => checkCredentialFile(f), (e: unknown) => e instanceof CredentialError && why.test((e as Error).message) && !(e as Error).message.includes(TEST_CREDENTIAL.password), f);
+    }
+    symlinkSync(credFile, path.join(dir, 'link'));
+    assert.throws(() => checkCredentialFile(path.join(dir, 'link')), /regular file/);
+    assert.throws(() => gitRepos({ allowedModes: [], agents: [], workspaceRoots: [], maxConcurrency: 1, git: { repos: [], credentialFile: path.join(dir, 'wide') } }), /chmod 600/, 'the agent refuses to start');
+  });
+
+  it('the helper answers only `get` for the expected host, and is removed after use', () => {
+    const remote = server.httpUrl('acme/cred');
+    const cred = credentialHelper(credFile, remote, dir);
+    const script = /^credential\.helper=!'(.+)'$/.exec(cred.config[1]!)![1]!;
+    const host = new URL(remote).host;
+    const ask = (op: string, input: string) => execFileSync('sh', [script, op], { input, encoding: 'utf8' });
+    assert.equal(ask('get', `protocol=http\nhost=${host}\n\n`), `username=x-access-token\npassword=${TEST_CREDENTIAL.password}\n`);
+    assert.equal(ask('get', 'protocol=http\nhost=evil.example\n\n'), '');
+    assert.equal(ask('get', `protocol=https\nhost=${host}\n\n`), '', 'protocol must match too');
+    assert.equal(ask('store', `protocol=http\nhost=${host}\n\n`), '');
+    assert.equal(cred.config[0], 'credential.helper=', 'other helpers are cleared first');
+    assert.ok(!cred.config.join(' ').includes(TEST_CREDENTIAL.password), 'the token is never in Git config or argv');
+    cred.dispose();
+    assert.equal(existsSync(script), false);
+    assert.throws(() => credentialHelper(credFile, 'git://127.0.0.1:1/x.git', dir), /only used over https/);
+  });
+
+  it('pushes over http with the credential; without it or with a wrong one, publish_auth_failed', async () => {
+    // A fleet-global helper (and with it any user helper) is never consulted.
+    const marker = path.join(dir, 'OTHER-HELPER-RAN');
+    const cfg = path.join(home, 'gitconfig');
+    const clean = readFileSync(cfg, 'utf8');
+    writeFileSync(cfg, `${clean}[credential]\n\thelper = !touch ${marker}; true\n`);
+    try {
+      const head = await committed(1);
+      assert.equal((await publishBranch(req(1, head), { home, cache, remote: server.httpUrl('acme/cred') }) as any).reason, 'publish_auth_failed', 'no credential');
+      const wrong = path.join(dir, 'wrong');
+      writeFileSync(wrong, 'not-the-right-token-0123456789', { mode: 0o600 });
+      assert.equal((await push(1, head, wrong) as any).reason, 'publish_auth_failed');
+      assert.deepEqual(await push(1, head), { kind: 'push', repo: REPO, branch: branch(1), headSha: head });
+      assert.equal(server.head('acme/cred', branch(1)), head);
+      assert.ok(server.pushes.some((p) => p.authorized));
+      assert.equal(existsSync(marker), false, 'no other credential helper ran');
+      assert.deepEqual(execFileSync('find', [dir, '-name', 'cred-*'], { encoding: 'utf8' }).trim(), '', 'helpers removed');
+    } finally {
+      writeFileSync(cfg, clean);
+    }
   });
 });
