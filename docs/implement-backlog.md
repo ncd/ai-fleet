@@ -56,14 +56,14 @@ No task may:
 | O8B-8 | Docker node with Git (read-only) | DONE (`7c025e9`) |
 | O8D-1 | Fake GitHub API (test support) | DONE (`ea082d9`) |
 | O8D-2 | App auth and key storage | SPLIT → O8D-2a / O8D-2b |
-| O8D-2a | GitHub client and App auth (key from an injected provider) | READY |
+| O8D-2a | GitHub client and App auth (key from an injected provider) | DONE |
 | O8D-2b | App key storage on the Hub | NEEDS_OWNER_DECISION(DB migration vs key file) |
 | O8D-10 | Hub wiring: enable the integration when a key is configured | BLOCKED(O8D-2b, O8D-4) |
-| O8D-3 | Installation repo refresh | BLOCKED(O8D-2a) |
+| O8D-3 | Installation repo refresh | READY |
 | O8D-4 | `base_sha` resolution | BLOCKED(O8D-3) |
 | O8D-5 | Push verifier (D25) | BLOCKED(O8D-4) |
 | O8D-6 | Placement-time scope re-check and revocation | BLOCKED(O8D-3) |
-| O8D-7 | Ruleset verification (D23) | BLOCKED(O8D-2a) |
+| O8D-7 | Ruleset verification (D23) | READY |
 | O8D-8 | PR and CI polling | BLOCKED(O8D-5) |
 | O8D-9 | Merge verification | BLOCKED(O8D-8) |
 | O8C-1 | Refspec guard and push | DONE (`0aabf30`) |
@@ -564,7 +564,7 @@ All against the fake API.
 - **Security/compat:** schema change is additive (migration rule: noted in the commit); D12.
 - **Gate:** it adds a column to the Hub database (`ALTER TABLE github_integration ADD COLUMN private_key_enc`). Owner rule: ask before database migrations, so this waits for an explicit OK.
 
-### O8D-2a GitHub client and App auth — READY
+### O8D-2a GitHub client and App auth — DONE
 - **Goal:** `src/hub/github/client.ts`:
   - an RS256 App JWT (`node:crypto`), exchanged for installation tokens held in memory only and refreshed before expiry;
   - read-only permissions requested explicitly;
@@ -583,6 +583,19 @@ All against the fake API.
   - base URL configurable (default `https://api.github.com`), with no default call made in tests.
 - **Tests:** JWT accepted by the fake; refresh on a fake clock; each error class from injected faults; a canary key is absent from errors; the queue serializes per installation.
 - **Security/compat:** no schema change and no network outside tests; nothing is wired into `hub main` yet (O8D-10).
+- **Result:**
+  - `src/hub/github/client.ts`: `GitHubClient` (one per installation, with a serialized queue).
+    - It builds an RS256 JWT (9 minutes, `iat` −60 s) and gets an installation token with `{permissions: READ_PERMISSIONS}`. The token is cached in memory and refreshed inside a 5-minute margin, and dropped on a 401.
+    - Requests are GET-only, with `accept`, API version, `user-agent`, `redirect: error`, a timeout and a size-bounded body read.
+    - Errors are typed: `not_found`, `unprocessable`, `rate_limited` (with `retryAfterMs` from `Retry-After` or `x-ratelimit-reset`), `auth`, `forbidden`, `server`, `malformed`, `timeout`, `network`, `bad_request`.
+  - `repoPath()` encodes canonical repo ids and segments; unsafe paths and ids are refused.
+  - *Evidence:*
+    - read-only token request, reuse and refresh on a fake clock;
+    - every error class from injected faults;
+    - recovery after token revocation;
+    - a wrong, invalid or mismatched key → `auth`, with no key, JWT or token text in the error;
+    - per-installation serialization (max 1 in flight);
+    - `test/github-client.test.ts` 4/4.
 
 ### O8D-2b App key storage on the Hub — NEEDS_OWNER_DECISION
 - **Options:**
@@ -595,7 +608,7 @@ All against the fake API.
 - **Goal:** `hub main` builds the GitHub integration when a key is configured. That means the refresh, resolver, verifier and pollers on their schedules; without a key, everything stays off (as today).
 - **AC:** no key → no GitHub calls (asserted); key configured → the schedulers start; `doctor` (P1) reports the integration state.
 
-### O8D-3 Installation repo refresh — BLOCKED(O8D-2a)
+### O8D-3 Installation repo refresh — READY
 - **Goal:** refresh `github_integration.repos` from `/installation/repositories` (canonical ids) on a schedule and on demand.
 - **AC:** removed repos disappear from the scope; an error keeps the last good list and records the error.
 - **Tests:** add/remove a repo in the fake; error injection.
@@ -630,7 +643,7 @@ All against the fake API.
 - **AC:** a queued attempt waits with the reason; a running one is cancelled and its claims refused; audited.
 - **Tests:** revoke the installation mid-run.
 
-### O8D-7 Ruleset verification (D23) — BLOCKED(O8D-2a)
+### O8D-7 Ruleset verification (D23) — READY
 - **Goal:** `ruleset_verified` / `ruleset_unverified` with the exact failing condition (16.5.1). Re-checked at verification points and every 15 min during write-enabled jobs.
 - **AC:** all cases in 16.14 fail closed.
 - **Tests:** each 16.14 case.
