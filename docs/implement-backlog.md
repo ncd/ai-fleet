@@ -47,10 +47,11 @@ No task may:
 | T-1 | Flaky V3 test: graceful-stop state assertion under load | DONE (`e3224f3`) |
 | T-2 | Flaky O4 test: CLI cancel delayed by endpoint antivirus | DONE (`c911b72`) |
 | O8B-2 | Test Git server (daemon + http-backend) | DONE (`22c8ac6`) |
-| O8B-3 | Bare cache and fetch at an exact SHA | DONE |
-| O8B-4 | Worktree per task | READY |
+| O8B-3 | Bare cache and fetch at an exact SHA | DONE (`c46b54a`) |
+| O8B-4 | Worktree per task | DONE |
+| O8B-4A | Agent Git never trusts files the AI can write (`.git` file, cache config) | READY |
 | O8B-5 | Secret scan and commit checks | READY |
-| O8B-6 | Commit after the turn (D24 identity) | BLOCKED(O8B-4, O8B-5) |
+| O8B-6 | Commit after the turn (D24 identity) | BLOCKED(O8B-4A, O8B-5) |
 | O8B-7 | Session wiring: Git sessions end to end on a node | BLOCKED(O8B-6) |
 | O8B-8 | Docker node with Git (read-only) | BLOCKED(O8B-7) |
 | O8D-1 | Fake GitHub API (test support) | READY |
@@ -212,7 +213,7 @@ Common to all O8b tasks:
   - *Test server:* `protocolV0` serves a repo over HTTP with protocol v0 only. Protocol v2 accepts any reachable SHA even with `allowReachableSHA1InWant=false`, so that setting alone cannot simulate a refusing server.
   - *Evidence:* `test/git-engine.test.ts` 16/16, three runs.
 
-### O8B-4 Worktree per task — READY
+### O8B-4 Worktree per task — DONE
 - **Goal:** `git worktree add -b fleet/<job>/<task> <root>/jobs/<job>/<task> <base_sha>` from the cache.
 - **Files:** `src/agent/git/worktree.ts` (new).
 - **Deps:** O8B-3.
@@ -228,6 +229,35 @@ Common to all O8b tasks:
   - a path collision is refused;
   - a symlinked workspace root is refused.
 - **Security/compat:** confinement reuses `isInsideRoots`.
+- **Result:**
+  - `src/agent/git/worktree.ts`:
+    - `createWorktree` runs `worktree prune`, then `worktree add -q -B <branch> <path> <base_sha>` under the repo lock.
+      - It checks that HEAD == `base_sha`, that HEAD is the task branch, and that `.git` is a file.
+      - It returns a path-free `workspace` claim. Sending it as a `git` event is wired in O8B-7.
+    - `removeWorktree` deletes the directory itself (it never runs `worktree remove`, which would trust files inside) and prunes; the branch stays.
+  - *Confinement:*
+    - the workspace is inside a root, below it, and does not exist yet (a dangling symlink counts);
+    - the root is a plain directory, not a symlink;
+    - each component below the root must be a plain directory, and missing ones are created one at a time with mode 0700. Nothing is ever created through a link. Self-review caught that the first version's `mkdir -p` could create directories outside the root through a symlinked component; a regression test covers it.
+  - `-B` makes a retry restart from `base_sha`, even when a crash left the old worktree registered. If the branch is in another live worktree → `worktree_busy`.
+  - *Evidence:* the claim passes `sanitizeGitClaim` and `applyGitClaim` (`pending` → `workspace_ready`). A hook planted in the cache and a `.gitattributes` filter stay inert. `test/git-engine.test.ts` 19/19.
+  - *Finding → O8B-4A:* the worktree's `.git` file and the cache config are writable by the AI turn that runs there.
+
+### O8B-4A Agent Git never trusts files the AI can write — READY
+- **Found:** O8B-4 self-review. After a turn, the agent runs Git in the worktree (O8B-6 commit, O8C push). The AI could have:
+  - rewritten `<worktree>/.git` to point at a repo with a hostile config;
+  - edited `<cache>/config` or `<cache>/worktrees/<id>/config.worktree` to add `url.*.insteadOf` (redirect a push), `filter.*`/`diff.*` drivers, `core.pager`, `include.path`, etc.
+
+  Command-line overrides cover hooks, fsmonitor, protocols and credential helpers, but not those keys.
+- **Goal:** every agent Git command after a turn uses explicit `--git-dir=<cache>/worktrees/<id>` and `--work-tree=<path>` (never the `.git` file). Before such commands, the agent verifies that the cache config and the worktree's admin files match what it wrote (a hash recorded at creation). On a mismatch it fails closed with `git_tampered`.
+- **Files:** `src/agent/git/worktree.ts`, `src/agent/git/run.ts` (or a small `integrity.ts`).
+- **Deps:** O8B-4.
+- **AC:**
+  - a `.git` file rewritten to point elsewhere is ignored;
+  - an added `url.<x>.insteadOf`, `filter.x.clean`, `include.path` or `core.pager` in the cache config → `git_tampered` before any command runs;
+  - the hash check covers `config`, `worktrees/<id>/config.worktree` (when present) and `worktrees/<id>/commondir` / `gitdir`.
+- **Tests:** each tamper case, with a marker file proving no driver ran.
+- **Security/compat:** blocks O8B-6. A full answer (the AI cannot write the cache at all) is O8b2 isolation: separate users or containers.
 
 ### O8B-5 Secret scan and commit checks — READY
 - **Goal:** pre-commit checks run by the agent (not the AI): secret patterns (A-7), size limits, no symlink escaping the worktree, nothing under `.git`, no new executable hooks.
@@ -245,10 +275,10 @@ Common to all O8b tasks:
   - no match text appears in the result (canary).
 - **Security/compat:** pure function over the staged tree.
 
-### O8B-6 Commit after the turn — BLOCKED(O8B-4, O8B-5)
+### O8B-6 Commit after the turn — BLOCKED(O8B-4A, O8B-5)
 - **Goal:** after a turn that changed files: `git add -A`, run the checks, commit with `AI Fleet (<node>) <ai-fleet-<node>@noreply.invalid>` as author and committer, unsigned; emit the `commit` claim (`parentSha`, `headSha`, counts).
 - **Files:** `src/agent/git/commit.ts` (new).
-- **Deps:** O8B-4, O8B-5.
+- **Deps:** O8B-4A, O8B-5.
 - **AC:**
   - an empty turn makes no commit and emits a `completion` claim;
   - the commit message is a fixed template (task title, sanitized);

@@ -1,11 +1,13 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { ensureGitHome, gitEnv, GitError, runGit, untrusted, type GitRunOptions } from '../src/agent/git/run.ts';
 import { cachePath, fetchBase, GitCacheError, remoteFor, withRepoLock } from '../src/agent/git/cache.ts';
+import { createWorktree, removeWorktree, WorktreeError } from '../src/agent/git/worktree.ts';
+import { applyGitClaim, sanitizeGitClaim, type GitClaim } from '../src/hub/git-guard.ts';
 import { gitRepos, repoRemote, type LocalPolicy } from '../src/agent/policy.ts';
 import { fixtureGit, fixtureGitAsync, GitServer, supportsSha256, TEST_CREDENTIAL } from './support/git-server.ts';
 
@@ -302,3 +304,105 @@ describe('O8B-3 bare cache and fetch at an exact SHA', () => {
       (e: Error) => /invalid policy\.git\.repos remote for github\.com\/acme\/app/.test(e.message) && !e.message.includes('CANARY'));
   });
 });
+
+describe('O8B-4 worktree per task', () => {
+  let server: GitServer;
+  let dir: string;
+  let home: string;
+  let root: string;
+  let cache: string;
+  let seed: string;
+  const REPO = 'github.com/acme/wt';
+  const JOB = '11111111-1111-4111-8111-111111111111';
+  const task = (n: number) => `22222222-2222-4222-8222-${String(n).padStart(12, '0')}`;
+  const branch = (n: number) => `fleet/${JOB}/${task(n)}`;
+  const ws = (n: number) => path.join(root, 'jobs', JOB, task(n));
+  const code = (c: string) => (err: unknown) => err instanceof WorktreeError && err.code === c;
+  before(async () => {
+    server = await GitServer.start();
+    dir = mkdtempSync(path.join(tmpdir(), 'o8b-wt-'));
+    const stateDir = path.join(dir, 'state');
+    home = ensureGitHome(stateDir);
+    root = path.join(dir, 'workspaces');
+    mkdirSync(root);
+    seed = server.createRepo('acme/wt', { files: {
+      'README.md': '# wt\n',
+      // Hostile content: a filter that would write a marker if any driver were defined.
+      '.gitattributes': '* filter=evil diff=evil\n',
+    } });
+    cache = await fetchBase({ stateDir, home, repo: REPO, baseSha: seed, remote: server.gitUrl('acme/wt') });
+    // Hooks planted in the cache itself (e.g. by a compromised turn) never run either.
+    mkdirSync(path.join(cache, 'hooks'), { recursive: true });
+    writeFileSync(path.join(cache, 'hooks', 'post-checkout'), `#!/bin/sh\ntouch "${path.join(dir, 'HOOK-RAN')}"\n`, { mode: 0o755 });
+  });
+  after(async () => {
+    await server.stop();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('checks out base_sha on the task branch, and its claim is accepted by the Hub guard', async () => {
+    const wt = await createWorktree({ home, cache, repo: REPO, branch: branch(1), baseSha: seed, workspace: ws(1), roots: [root] });
+    assert.equal(wt.path, path.join(realpathSync(root), 'jobs', JOB, task(1)));
+    assert.equal(fixtureGit(wt.path, ['rev-parse', 'HEAD']), seed);
+    assert.equal(fixtureGit(wt.path, ['symbolic-ref', 'HEAD']), `refs/heads/${branch(1)}`);
+    assert.equal(readFileSync(path.join(wt.path, 'README.md'), 'utf8'), '# wt\n');
+    assert.ok(statSync(path.join(wt.path, '.git')).isFile());
+    assert.match(readFileSync(path.join(wt.path, '.git'), 'utf8'), new RegExp(`^gitdir: ${realpathSync(cache).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/worktrees/`));
+    assert.equal(existsSync(path.join(dir, 'HOOK-RAN')), false, 'no hook ran');
+    assert.deepEqual(Object.keys(wt.claim).sort(), ['baseSha', 'branch', 'kind', 'repo'], 'no local paths in the claim');
+    const claim = sanitizeGitClaim(wt.claim as unknown as Record<string, unknown>) as GitClaim;
+    assert.deepEqual(applyGitClaim({ repo: REPO, branch: branch(1), state: 'pending', base_sha: seed, head_sha: null }, claim), { state: 'workspace_ready', headSha: null });
+    await removeWorktree(home, cache, wt.path);
+    assert.equal(existsSync(wt.path), false);
+    assert.equal(fixtureGit(cache, ['worktree', 'list', '--porcelain']).split('\n').filter((l) => l.startsWith('worktree ')).length, 1, 'only the bare cache is left');
+  });
+
+  it('a retry starts again from base_sha, even after a crash left the old worktree registered', async () => {
+    const first = await createWorktree({ home, cache, repo: REPO, branch: branch(2), baseSha: seed, workspace: ws(2), roots: [root] });
+    writeFileSync(path.join(first.path, 'work.txt'), 'attempt 1\n');
+    fixtureGit(first.path, ['add', 'work.txt']);
+    fixtureGit(first.path, ['commit', '-q', '-m', 'attempt 1']);
+    // Same branch, live worktree: refused instead of sharing it.
+    await assert.rejects(createWorktree({ home, cache, repo: REPO, branch: branch(2), baseSha: seed, workspace: ws(3), roots: [root] }), code('worktree_busy'));
+    assert.equal(existsSync(ws(3)), false, 'nothing left behind');
+    rmSync(first.path, { recursive: true, force: true }); // crash: directory gone, registration left
+    const retry = await createWorktree({ home, cache, repo: REPO, branch: branch(2), baseSha: seed, workspace: ws(2), roots: [root] });
+    assert.equal(fixtureGit(retry.path, ['rev-parse', 'HEAD']), seed, 'not the previous attempt head');
+    assert.equal(existsSync(path.join(retry.path, 'work.txt')), false);
+    await removeWorktree(home, cache, retry.path);
+  });
+
+  it('refuses existing paths, paths outside the roots, a symlinked root and symlinks out of the root', async () => {
+    const opts = { home, cache, repo: REPO, baseSha: seed, roots: [root] };
+    mkdirSync(ws(4), { recursive: true });
+    await assert.rejects(createWorktree({ ...opts, branch: branch(4), workspace: ws(4) }), code('workspace_exists'));
+    symlinkSync(dir, ws(5));
+    await assert.rejects(createWorktree({ ...opts, branch: branch(5), workspace: ws(5) }), code('workspace_exists'));
+    await assert.rejects(createWorktree({ ...opts, branch: branch(6), workspace: path.join(dir, 'elsewhere') }), code('workspace_invalid'));
+    await assert.rejects(createWorktree({ ...opts, branch: branch(6), workspace: 'jobs/relative' }), code('workspace_invalid'));
+    await assert.rejects(createWorktree({ ...opts, branch: branch(6), workspace: root }), code('workspace_invalid'));
+    await assert.rejects(createWorktree({ ...opts, branch: branch(6), workspace: path.join(root, '..', 'escape') }), code('workspace_invalid'));
+    // A directory inside the root that is a symlink to somewhere else.
+    const outside = path.join(dir, 'outside');
+    mkdirSync(outside);
+    symlinkSync(outside, path.join(root, 'linked'));
+    await assert.rejects(createWorktree({ ...opts, branch: branch(6), workspace: path.join(root, 'linked', 'x') }), code('workspace_invalid'));
+    await assert.rejects(createWorktree({ ...opts, branch: branch(6), workspace: path.join(root, 'linked', 'a', 'b', 'c') }), code('workspace_invalid'), 'no directory is created through the link');
+    symlinkSync(path.join(dir, 'missing-target'), path.join(root, 'dangling'));
+    await assert.rejects(createWorktree({ ...opts, branch: branch(6), workspace: path.join(root, 'dangling', 'x') }), code('workspace_invalid'));
+    // A root that is itself a symlink.
+    const linkRoot = path.join(dir, 'link-root');
+    symlinkSync(root, linkRoot);
+    await assert.rejects(createWorktree({ ...opts, roots: [linkRoot], branch: branch(6), workspace: path.join(linkRoot, 'jobs', 'y') }), code('workspace_invalid'));
+    // Bad identifiers never reach Git.
+    await assert.rejects(createWorktree({ ...opts, branch: 'main', workspace: ws(7) }), code('bad_request'));
+    await assert.rejects(createWorktree({ ...opts, branch: branch(7), baseSha: 'HEAD', workspace: ws(7) }), code('bad_request'));
+    await assert.rejects(createWorktree({ ...opts, branch: branch(7), baseSha: 'e'.repeat(40), workspace: ws(7) }), code('worktree_failed'), 'a SHA the cache does not have');
+    assert.equal(existsSync(ws(7)), false);
+    assert.deepEqual(readdirNames(outside), [], 'nothing was written outside the root');
+  });
+});
+
+function readdirNames(d: string): string[] {
+  return execFileSync('ls', ['-A', d], { encoding: 'utf8' }).split('\n').filter(Boolean);
+}
