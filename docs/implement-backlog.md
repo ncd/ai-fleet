@@ -63,9 +63,9 @@ No task may:
 | O8D-7 | Ruleset verification (D23) | BLOCKED(O8D-2) |
 | O8D-8 | PR and CI polling | BLOCKED(O8D-5) |
 | O8D-9 | Merge verification | BLOCKED(O8D-8) |
-| O8C-1 | Refspec guard and push | READY |
-| O8C-2 | Fleet credential helper and canary | BLOCKED(O8C-1) |
-| O8C-3 | Identity guard before push | BLOCKED(O8C-1) |
+| O8C-1 | Refspec guard and push | DONE |
+| O8C-2 | Fleet credential helper and canary | READY |
+| O8C-3 | Identity guard before push | READY |
 | O8E-1 | Dependencies by `remote_head_sha` | BLOCKED(O8D-5) |
 | O8E-2 | Orchestrator brief and tools for Git | BLOCKED(O8E-1) |
 | O8F-1 | SHA-bound review approvals | BLOCKED(O8D-5) |
@@ -407,7 +407,7 @@ Common to all O8b tasks:
 
 ## O8c — Publish (plan-o8 16.2.1, 16.13)
 
-### O8C-1 Refspec guard and push — READY
+### O8C-1 Refspec guard and push — DONE
 - **Goal:** `git push --porcelain origin <head_sha>:refs/heads/fleet/<job>/<task>`, only for `publish: branch` and `access: push-fleet`.
 - **Files:** `src/agent/git/push.ts` (new).
 - **AC:**
@@ -420,8 +420,26 @@ Common to all O8b tasks:
   - a read-only node refuses;
   - conflict after a retry.
 - **Security/compat:** —
+- **Result:**
+  - `src/agent/git/push.ts`:
+    - `publishRefspec` builds the only refspec, `<head>:refs/heads/<fleet branch>`. It needs `publish: branch`, `access: push-fleet`, a valid fleet branch, a full SHA matching the base's algorithm, and a head different from base.
+    - `assertSafeRefspec` re-checks it right before Git.
+    - `publishBranch` checks the cache integrity (O8B-4A) and requires the recorded head to be the cache's task-branch tip. It pushes from the bare cache with `--porcelain --no-verify --no-follow-tags --no-signed`, `push.*` overrides, and only the URL's protocol.
+    - Porcelain/stderr is classified: non-fast-forward → `publish_conflict` (A-5); a remote or hook rejection → `publish_refused`; auth → `publish_auth_failed`; anything else → `publish_failed`. A guard refusal → `not_publishable`.
+  - `GitError.stdout` is kept for local diagnostics.
+  - *Agent wiring:* a non-interactive session with `publish: branch` and at least one commit publishes at the end. The claims are `workspace → commit → push → completion`, and the Hub records `publish_claimed`. A failure → `git_publish_failed: <code>`.
+  - `GitServer({ anonymousPush })` enables receive-pack on the test daemon. This is for push tests that are not about credentials; credentials are O8C-2.
+  - The static guard now allows `push` only in `git/push.ts`, with no force, mirror, all, tags or delete flags.
+  - *Evidence:*
+    - a push of exactly the head (a local tag does not travel; the remote has only `main` and the task branch), and the Hub guard → `publish_claimed`;
+    - the guard refuses each case (force, tag, `main`, other branch, read-only, `publish: none`, unpublished head, SHA mismatch, moved tip), with nothing reaching the remote;
+    - a rewritten retry → `publish_conflict`, and the remote keeps attempt 1;
+    - a pre-receive refusal → `publish_refused`; an unreachable remote → `publish_failed`;
+    - a cache `pushInsteadOf` tamper → `git_tampered`;
+    - e2e publish → `publish_claimed`.
+    - Default suite 205/205 ×2; ext 23 + 1 skip; Docker e2e 10/10 (read-only node unchanged).
 
-### O8C-2 Fleet credential helper and canary — BLOCKED(O8C-1)
+### O8C-2 Fleet credential helper and canary — READY
 - **Goal:** the PAT is read from a 0600 file named in local policy (`git.credentialFile`) and given only to the push subprocess, through `-c credential.helper= -c credential.helper=<agent helper>`. Docker uses `GIT_SSH_COMMAND` with `IdentitiesOnly=yes` (read-only).
 - **Files:** `src/agent/git/credential.ts` (new), `src/agent/policy.ts`.
 - **AC:**
@@ -435,7 +453,7 @@ Common to all O8b tasks:
   - wrong file mode refused.
 - **Security/compat:** within D20/D21 and TG1/TG17; the real PAT is DG-G2.
 
-### O8C-3 Identity guard before push — BLOCKED(O8C-1)
+### O8C-3 Identity guard before push — READY
 - **Goal:** every commit in `base_sha..head_sha` has the node's fleet author and committer (D24), else the push is refused.
 - **Files:** `src/agent/git/push.ts`.
 - **AC:** an owner or foreign identity is refused with `identity_mismatch`.

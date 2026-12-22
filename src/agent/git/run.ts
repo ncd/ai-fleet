@@ -65,11 +65,14 @@ export class GitError extends Error {
   readonly exitCode: number | null;
   /** Local diagnostics only: never sent to the Hub (it may echo repository content). */
   readonly stderr: string;
-  constructor(code: GitErrorCode, message: string, exitCode: number | null = null, stderr = '') {
+  /** Local diagnostics only (e.g. `push --porcelain` results on a rejected push). */
+  readonly stdout: string;
+  constructor(code: GitErrorCode, message: string, exitCode: number | null = null, stderr = '', stdout = '') {
     super(message);
     this.code = code;
     this.exitCode = exitCode;
     this.stderr = stderr;
+    this.stdout = stdout;
   }
 }
 
@@ -142,7 +145,7 @@ export function runGit(opts: GitRunOptions, args: readonly string[]): Promise<st
       const tail = String(stderr ?? '').slice(-2000);
       if (e.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return reject(new GitError('git_output_limit', `git ${args[0]}: output over ${maxOutput} bytes`));
       if (e.killed || e.signal === 'SIGKILL') return reject(new GitError('git_timeout', `git ${args[0]}: timed out`));
-      reject(new GitError('git_failed', `git ${args[0]} failed`, typeof e.code === 'number' ? e.code : null, tail));
+      reject(new GitError('git_failed', `git ${args[0]} failed`, typeof e.code === 'number' ? e.code : null, tail, String(stdout ?? '').slice(-4000)));
     });
   });
 }

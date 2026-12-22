@@ -7,6 +7,7 @@ import path from 'node:path';
 import { ensureGitHome, gitEnv, GitError, runGit, untrusted, type GitRunOptions } from '../src/agent/git/run.ts';
 import { cachePath, fetchBase, GitCacheError, remoteFor, withRepoLock } from '../src/agent/git/cache.ts';
 import { createWorktree, removeWorktree, worktreeGit, WorktreeError } from '../src/agent/git/worktree.ts';
+import { assertSafeRefspec, publishBranch, publishRefspec, PushGuardError } from '../src/agent/git/push.ts';
 import { commitMessage, commitTurn, fleetIdentity, sanitizeNodeName } from '../src/agent/git/commit.ts';
 import { CHECK_LIMITS, checkChanges, containsSecret, stagedChanges, type StagedEntry } from '../src/agent/git/checks.ts';
 import { applyGitClaim, sanitizeGitClaim, type GitClaim } from '../src/hub/git-guard.ts';
@@ -768,12 +769,123 @@ describe('O8B-6 commit after the turn', () => {
   });
 });
 
-describe('O8b has no publish path', () => {
-  it('no agent code runs `git push` (publishing arrives with O8c, behind its own checks)', () => {
+describe('Only O8c publishes', () => {
+  it('no agent code runs `git push` except src/agent/git/push.ts', () => {
     const dir = path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'src', 'agent');
     const files = execFileSync('find', [dir, '-name', '*.ts'], { encoding: 'utf8' }).split('\n').filter(Boolean);
     assert.ok(files.length > 10);
-    const offenders = files.filter((f) => /['"`]push['"`]/.test(readFileSync(f, 'utf8')));
-    assert.deepEqual(offenders, []);
+    const offenders = files.filter((f) => /['"`]push['"`]/.test(readFileSync(f, 'utf8'))).map((f) => path.relative(dir, f));
+    assert.deepEqual(offenders, ['git/push.ts']);
+    const src = readFileSync(path.join(dir, 'git', 'push.ts'), 'utf8');
+    assert.ok(!/['"`]--force|['"`]-f['"`]|--mirror|--all['"`]|--tags['"`]|--delete/.test(src), 'no force, mirror, all, tags or delete flags');
+  });
+});
+
+describe('O8C-1 refspec guard and push', () => {
+  let server: GitServer;
+  let dir: string;
+  let home: string;
+  let stateDir: string;
+  let root: string;
+  let seed: string;
+  const REPO = 'github.com/acme/pub';
+  const JOB = '99999999-9999-4999-8999-999999999999';
+  const branch = (n: number) => `fleet/${JOB}/aaaaaaaa-aaaa-4aaa-8aaa-${String(n).padStart(12, '0')}`;
+  let remote: string;
+  let cache: string;
+
+  /** A worktree for task n with one agent commit; returns its head. */
+  const committed = async (n: number, content: string, ws = String(n)) => {
+    const wt = await createWorktree({ home, cache, repo: REPO, branch: branch(n), baseSha: seed, workspace: path.join(root, ws), roots: [root] });
+    writeFileSync(path.join(wt.path, 'work.txt'), content);
+    const c = await commitTurn({ home, wt, repo: REPO, parentSha: seed, nodeName: 'pub-node', taskTitle: 't' });
+    assert.equal(c.kind, 'commit');
+    return { wt, head: (c as any).headSha as string };
+  };
+  const req = (n: number, headSha: string, over: Record<string, unknown> = {}) =>
+    ({ repo: REPO, branch: branch(n), headSha, baseSha: seed, publish: 'branch' as const, access: 'push-fleet' as const, ...over });
+
+  before(async () => {
+    server = await GitServer.start({ anonymousPush: true });
+    dir = mkdtempSync(path.join(tmpdir(), 'o8c-push-'));
+    stateDir = path.join(dir, 'state');
+    home = ensureGitHome(stateDir);
+    root = path.join(dir, 'ws');
+    seed = server.createRepo('acme/pub');
+    remote = server.gitUrl('acme/pub');
+    cache = await fetchBase({ stateDir, home, repo: REPO, baseSha: seed, remote });
+  });
+  after(async () => {
+    await server.stop();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('pushes exactly the head to the task branch; the Hub guard moves it to publish_claimed', async () => {
+    const { head } = await committed(1, 'one\n');
+    fixtureGit(cache, ['tag', 'v-local', head]); // a tag in the cache never travels
+    const claim = await publishBranch(req(1, head), { home, cache, remote });
+    assert.deepEqual(claim, { kind: 'push', repo: REPO, branch: branch(1), headSha: head });
+    assert.equal(server.head('acme/pub', branch(1)), head);
+    const refs = fixtureGit(path.join(server.root, 'acme/pub.git'), ['for-each-ref', '--format=%(refname)']).split('\n').sort();
+    assert.deepEqual(refs, ['refs/heads/fleet/' + branch(1).slice(6), 'refs/heads/main'].sort(), 'no tags, no other refs');
+    const ws = { repo: REPO, branch: branch(1), state: 'local_committed' as const, base_sha: seed, head_sha: head };
+    assert.deepEqual(applyGitClaim(ws, sanitizeGitClaim(claim as unknown as Record<string, unknown>) as GitClaim), { state: 'publish_claimed', headSha: head });
+  });
+
+  it('the guard refuses force, tags, other destinations, read-only nodes and unpublished work', async () => {
+    const h = 'a'.repeat(40);
+    const b = branch(9);
+    assert.equal(publishRefspec(req(9, h)), `${h}:refs/heads/${b}`);
+    for (const over of [{ publish: 'none' }, { access: 'read' }, { access: undefined }, { branch: 'main' }, { branch: `fleet/${JOB}/build` }, { headSha: 'HEAD' }, { headSha: seed }, { headSha: 'b'.repeat(64) }]) {
+      assert.throws(() => publishRefspec(req(9, h, over)), PushGuardError, JSON.stringify(over));
+    }
+    for (const spec of [`+${h}:refs/heads/${b}`, `${h}:refs/tags/v1`, `${h}:refs/heads/main`, `${h}:refs/heads/${branch(8)}`, `${'c'.repeat(40)}:refs/heads/${b}`, `${h}:refs/heads/${b}:x`]) {
+      assert.throws(() => assertSafeRefspec(spec, { branch: b, headSha: h }), PushGuardError, spec);
+    }
+    // Through publishBranch: refused before any network.
+    const before = fixtureGit(path.join(server.root, 'acme/pub.git'), ['for-each-ref']);
+    const { head } = await committed(2, 'two\n');
+    assert.deepEqual(await publishBranch(req(2, head, { access: 'read' }), { home, cache, remote }), { kind: 'failed', repo: REPO, branch: branch(2), stage: 'publish', reason: 'not_publishable' });
+    assert.deepEqual(await publishBranch(req(2, head, { publish: 'none' }), { home, cache, remote }), { kind: 'failed', repo: REPO, branch: branch(2), stage: 'publish', reason: 'not_publishable' });
+    // A source that is not the recorded tip of the task branch (e.g. the AI moved it).
+    assert.equal((await publishBranch(req(2, seed.replace(/.$/, (c) => (c === '0' ? '1' : '0'))), { home, cache, remote }) as any).reason, 'not_publishable');
+    assert.equal(fixtureGit(path.join(server.root, 'acme/pub.git'), ['for-each-ref']), before, 'nothing reached the remote');
+  });
+
+  it('a retry that rewrote the branch gets publish_conflict, never a force push (A-5)', async () => {
+    const first = await committed(3, 'attempt 1\n', '3a');
+    assert.equal((await publishBranch(req(3, first.head), { home, cache, remote })).kind, 'push');
+    await removeWorktree(home, cache, first.wt.path);
+    const retry = await committed(3, 'attempt 2\n', '3b'); // fresh from base (O8a fencing)
+    const claim = await publishBranch(req(3, retry.head), { home, cache, remote });
+    assert.deepEqual(claim, { kind: 'failed', repo: REPO, branch: branch(3), stage: 'publish', reason: 'publish_conflict' });
+    assert.equal(server.head('acme/pub', branch(3)), first.head, 'the remote keeps attempt 1');
+  });
+
+  it('a server-side refusal is publish_refused; an unreachable remote is publish_failed', async () => {
+    const hook = path.join(server.root, 'acme/pub.git', 'hooks', 'pre-receive');
+    mkdirSync(path.dirname(hook), { recursive: true });
+    writeFileSync(hook, '#!/bin/sh\necho "protected by policy" >&2\nexit 1\n', { mode: 0o755 });
+    try {
+      const { head } = await committed(4, 'four\n');
+      assert.equal((await publishBranch(req(4, head), { home, cache, remote }) as any).reason, 'publish_refused');
+      assert.equal(server.head('acme/pub', branch(4)), null);
+      assert.equal((await publishBranch(req(4, head), { home, cache, remote: 'git://127.0.0.1:9/acme/pub.git' }) as any).reason, 'publish_failed');
+    } finally {
+      rmSync(hook);
+    }
+  });
+
+  it('a tampered cache config stops the push before it runs', async () => {
+    const { head } = await committed(5, 'five\n');
+    const cfg = path.join(cache, 'config');
+    const clean = readFileSync(cfg, 'utf8');
+    writeFileSync(cfg, `${clean}[url "git://127.0.0.1:1/"]\n\tpushInsteadOf = git://\n`);
+    try {
+      await assert.rejects(publishBranch(req(5, head), { home, cache, remote }), (e: unknown) => e instanceof GitError && e.code === 'git_tampered');
+    } finally {
+      writeFileSync(cfg, clean);
+    }
+    assert.equal(server.head('acme/pub', branch(5)), null);
   });
 });

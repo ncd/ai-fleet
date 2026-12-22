@@ -1,11 +1,13 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { SessionGit } from '../../shared/types.ts';
-import { repoRemote, type LocalPolicy } from '../policy.ts';
+import { gitRepos, repoRemote, type LocalPolicy } from '../policy.ts';
+import { normalizeRepo } from '../../shared/git.ts';
 import { fetchBase, GitCacheError } from './cache.ts';
 import { commitTurn, type TurnClaim } from './commit.ts';
 import { ensureGitHome, GitError, runGit } from './run.ts';
 import { createWorktree, removeWorktree, WorktreeError } from './worktree.ts';
+import { publishBranch, type PushClaim } from './push.ts';
 
 /**
  * O8b-7: the node's Git engine for sessions. On the first launch of a Git assignment it fetches
@@ -24,7 +26,7 @@ export interface GitSessionRecord {
   head: string;
 }
 
-export type GitStage = 'fetch' | 'worktree' | 'integrity' | 'commit' | 'secret_scan' | 'checks';
+export type GitStage = 'fetch' | 'worktree' | 'integrity' | 'commit' | 'secret_scan' | 'checks' | 'publish';
 
 export type FailedClaim = { kind: 'failed'; repo: string; branch: string; stage: GitStage; reason: string; files?: number };
 
@@ -152,6 +154,22 @@ export class GitEngine {
     }
     if (claim.kind === 'commit') this.save(sessionId, { ...r, head: claim.headSha });
     return claim;
+  }
+
+  /**
+   * O8c: publish the recorded head to the task branch (only `publish: branch` on a `push-fleet`
+   * repo; the guard in push.ts decides). Returns the claim to send; never throws.
+   */
+  async publish(sessionId: string, git: SessionGit): Promise<PushClaim> {
+    const r = this.load(sessionId);
+    const access = gitRepos(this.policy).find((e) => e.repo === normalizeRepo(git.repo))?.access;
+    if (!r) return { kind: 'failed', repo: git.repo, branch: git.branch, stage: 'publish', reason: 'not_publishable' };
+    try {
+      return await publishBranch({ repo: git.repo, branch: git.branch, headSha: r.head, baseSha: git.baseSha, publish: git.publish, access },
+        { home: this.home, cache: r.cache, remote: repoRemote(this.policy, git.repo) });
+    } catch (err) {
+      return { kind: 'failed', repo: git.repo, branch: git.branch, stage: 'publish', reason: err instanceof GitError && err.code === 'git_tampered' ? 'not_publishable' : 'publish_failed' };
+    }
   }
 
   head(sessionId: string): string | null {

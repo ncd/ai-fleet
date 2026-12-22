@@ -28,15 +28,15 @@ describe('O8B-7 Git sessions on a node', () => {
   const wsRow = (taskId: string) => f.hub.store.get<any>('SELECT session_id, state, base_sha, head_sha, branch FROM git_workspaces WHERE task_id = ?', taskId)!;
 
   /** A Git task whose base the Hub has "resolved" (O8d stand-in), so it dispatches. */
-  const gitTask = async (title: string, prompt: string) => {
-    const t = await f.owner.call<any>('task_create', { jobId: job, title, kind: 'execution', spec: { prompt }, git: { repo: APP, baseRef: 'main', publish: 'branch' } });
+  const gitTask = async (title: string, prompt: string, publish: 'none' | 'branch' = 'none') => {
+    const t = await f.owner.call<any>('task_create', { jobId: job, title, kind: 'execution', spec: { prompt }, git: { repo: APP, baseRef: 'main', publish } });
     f.hub.store.run('UPDATE git_workspaces SET base_sha = ? WHERE task_id = ?', seed, t.id);
     f.hub.schedule();
     return t;
   };
 
   before(async () => {
-    server = await GitServer.start();
+    server = await GitServer.start({ anonymousPush: true }); // push tests are not about credentials (O8c-2)
     seed = server.createRepo('acme/app', { files: { 'README.md': '# app\n' } });
     flags = mkdtempSync(path.join(tmpdir(), 'o8b7-flags-'));
     f = await Fleet.create({ mode: 'node_subscription', nodes: [
@@ -76,7 +76,7 @@ describe('O8B-7 Git sessions on a node', () => {
     assert.equal(c(['log', '-1', '--format=%an <%ae>', row.head_sha]), 'AI Fleet (git-node) <ai-fleet-git-node@noreply.invalid>');
     assert.equal(c(['show', `${row.head_sha}:out.txt`]), 'hello from the fleet');
     assert.deepEqual(c(['ls-tree', '--name-only', row.head_sha]).split('\n').sort(), ['README.md', 'out.txt']);
-    assert.equal(server.head('acme/app', branch), null, 'O8b never pushes');
+    assert.equal(server.head('acme/app', branch), null, 'publish: none never pushes');
   });
 
   it('a turn that only reads makes no commit: the workspace stays workspace_ready', async () => {
@@ -138,5 +138,16 @@ describe('O8B-7 Git sessions on a node', () => {
     assert.equal(wsRow(t.id).state, 'local_committed');
     const branches = fixtureGit(cache(), ['worktree', 'list', '--porcelain']).split('\n').filter((l) => l.startsWith('branch ') && l.endsWith(t.id));
     assert.equal(branches.length, 1);
+  });
+
+  it('publish: branch pushes the committed head; the Hub records publish_claimed (O8c)', async () => {
+    const t = await gitTask('publish', 'write pub.txt\n<<<\npublished\n>>>\n', 'branch');
+    const done = await until(t.id, ['completed', 'failed']);
+    assert.equal(done.status, 'completed', done.error);
+    const row = wsRow(t.id);
+    assert.equal(row.state, 'publish_claimed', 'never further than publish_claimed without the verifier (O8d)');
+    assert.deepEqual(gitEvents(done.session.id).map((c) => c.kind), ['workspace', 'commit', 'push', 'completion']);
+    assert.equal(server.head('acme/app', `fleet/${job}/${t.id}`), row.head_sha);
+    assert.equal(fixtureGit(path.join(server.root, 'acme/app.git'), ['show', `${row.head_sha}:pub.txt`]), 'published');
   });
 });

@@ -81,10 +81,11 @@ export class GitServer {
   }
 
   /** `daemonPort`: a fixed port, for clients whose config is baked in (the Docker test image). */
-  static async start(opts: { daemonPort?: number } = {}): Promise<GitServer> {
+  /** `anonymousPush`: the daemon also accepts pushes (receive-pack) with no credential — for push tests that are not about credentials. */
+  static async start(opts: { daemonPort?: number; anonymousPush?: boolean } = {}): Promise<GitServer> {
     const s = new GitServer(mkdtempSync(path.join(tmpdir(), 'fleet-git-server-')));
     s.daemonPort = opts.daemonPort ?? await freePort();
-    s.daemon = spawn('git', ['daemon', '--export-all', '--reuseaddr', '--informative-errors', `--base-path=${s.root}`,
+    s.daemon = spawn('git', ['daemon', ...(opts.anonymousPush ? ['--enable=receive-pack'] : []), '--export-all', '--reuseaddr', '--informative-errors', `--base-path=${s.root}`,
       '--listen=127.0.0.1', `--port=${s.daemonPort}`, s.root], {
       // Its own process group: `git daemon` runs `git-daemon` as a child, and stop() must kill both.
       stdio: 'ignore', detached: true, env: { PATH: process.env.PATH!, HOME: s.root, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },

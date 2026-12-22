@@ -553,8 +553,16 @@ export class NodeAgent {
     if (this.crashed) return o;
     this.emit(s, 'git', { ...claim });
     if (claim.kind === 'failed') return { kind: 'failed', error: `git_${claim.stage}_failed: ${claim.reason}` };
-    if (!s.assignment.spec.interactive && claim.kind !== 'completion') {
-      this.emit(s, 'git', { kind: 'completion', repo: git.repo, branch: git.branch, headSha: engine.head(s.id) ?? git.baseSha });
+    if (!s.assignment.spec.interactive) {
+      // O8c: a finished task with commits is published to its fleet branch (publish: branch only).
+      const head = engine.head(s.id) ?? git.baseSha;
+      if (git.publish === 'branch' && head !== git.baseSha) {
+        const pushed = await engine.publish(s.id, git);
+        if (this.crashed) return o;
+        this.emit(s, 'git', { ...pushed });
+        if (pushed.kind === 'failed') return { kind: 'failed', error: `git_publish_failed: ${pushed.reason}` };
+      }
+      if (claim.kind !== 'completion') this.emit(s, 'git', { kind: 'completion', repo: git.repo, branch: git.branch, headSha: head });
     }
     return o;
   }
