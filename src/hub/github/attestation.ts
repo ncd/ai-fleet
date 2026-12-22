@@ -12,9 +12,8 @@ import { GitHubError, repoPath, type GitHubClient } from './client.ts';
  *
  * - Stored on the Hub host in `<data dir>/ruleset-attestations.json` (0600, Hub user). No database.
  * - Bound to repo, ruleset id and the ruleset's `updated_at` as GitHub reports it, plus when and by
- *   which owner. The CLI attests only the exact version the owner was shown. Assumption, to be confirmed
- *   on real GitHub (G2-ro T10c): every ruleset edit, including a bypass-list-only edit, moves `updated_at`;
- *   a moved `updated_at` makes the attestation stop matching.
+ *   which owner. The CLI attests only the exact version the owner was shown. Confirmed on real GitHub
+ *   (G2-ro T10c): a bypass-list-only edit moves `updated_at`, so the attestation stops matching.
  * - Used only when GitHub hides `bypass_actors`. If GitHub shows them, the API answer wins.
  * - Everything else in D23 (active enforcement, the three rules) is still verified on GitHub.
  * - Fail closed: a missing, stale or unreadable attestation (bad mode, owner, JSON) blocks publishing.

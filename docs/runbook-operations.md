@@ -126,7 +126,7 @@ The Hub verifies the `main` ruleset itself (D23): it must apply to `main`, be **
 
 **When it stops counting.** The attestation matches only the exact `updated_at` GitHub reports. An edit that moves `updated_at` therefore voids it.
 
-> Not yet confirmed: whether an edit to **only the bypass list** moves `updated_at` (G2-ro test T10c, owner action). Until then, after any change to a ruleset's bypass list, delete its attestation yourself. Publishing to that repo pauses with `attestation_stale:ruleset_<id>`. Check the bypass list again and re-attest. The same fail-closed pause happens when:
+Confirmed on real GitHub (G2-ro T10c, 2026-12-22): adding or removing a bypass actor moves `updated_at`, even though the read-only App cannot see the list itself. Publishing to that repo pauses with `attestation_stale:ruleset_<id>`. Check the bypass list again and re-attest. The same fail-closed pause happens when:
 - the ruleset is deleted;
 - GitHub cannot be read;
 - the attestation file is not 0600, is not owned by the Hub user, or is damaged (`attestation_file_invalid`; `doctor` shows CRIT).

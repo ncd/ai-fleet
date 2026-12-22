@@ -1126,7 +1126,8 @@ All against the fake API.
     - **Run B (during DG-D23B, log kept):** 1 failure, `test/mvp-git-flow.test.ts:67`. Cause: a race in the test, not in the product. It read B's `remoteHeadSha`/`diffBaseSha` from a snapshot taken when B *completed*, which can be before B is verified (then both are null), and compared the review link with it. **Fixed:** the test now uses the snapshot taken after B is verified.
     - **Since then:** 3 of 3 runs at 289/289; the runs before the fix were 4 of 5 clean.
     - **Next:** every failing run keeps its log (`npm test > log`). Investigate the first recurrence of a run-A-style failure. Close T-6 only after a long clean streak *and* an explanation for run A.
-  - **G2RO-T-pending:** T10b, T10c (does a bypass-list-only edit move `updated_at`? It must be confirmed before G2: DG-D23B rests on it), T12, T13 and T14 wait for owner actions (bypass toggle, key rotation, a runtime key break, an installation scope change).
+  - **T10c PASS (2026-12-22):** on real GitHub, adding and then removing a bypass actor each moved the ruleset's `updated_at` (07:21:15.065Z → 13:02:53.846Z → 13:03:36.682Z), as seen by the read-only App. The DG-D23B binding holds.
+  - **G2RO-T-pending:** T10b, T12, T13 and T14 wait for owner actions (bypass toggle, key rotation, a runtime key break, an installation scope change).
   - **G2RO-H1** (hardening, after G2-ro): limit installation tokens to the job's repositories (`repositories` in the token request). Backlog, not MVP.
 - **O8B2-S** — NEEDS_OWNER_DECISION(DG-B2).
 - **G2** — NEEDS_OWNER_DECISION(DG-G2).
