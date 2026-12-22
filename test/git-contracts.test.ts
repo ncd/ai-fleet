@@ -327,6 +327,17 @@ describe('O8a Hub: Git event claims (forged, replayed, fenced per attempt)', () 
     body: JSON.stringify({ events: [{ sessionId: s, seq: n, type: 'git', data: { repo: APP, branch, ...data }, ts: Date.now() }] }),
   }).then((r) => r.json() as Promise<{ accepted: number }>);
   const ws = () => ({ ...f.hub.store.get<any>('SELECT state, head_sha FROM git_workspaces WHERE task_id = ?', taskId)! });
+  // O8C-4: a push is claimed only through a one-time permit (the event path refuses push claims).
+  const nodeApi = (token: string, p: string, body: unknown) => fetch(`${f.hubUrl}/node/v1/sessions/${p}`, {
+    method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(body),
+  }).then((r) => r.json() as Promise<any>);
+  const pushWithPermit = async (token: string, s: string, headSha: string, extra: Record<string, unknown> = {}) => {
+    const p = await nodeApi(token, `${s}/publish-permit`, { repo: APP, branch, headSha });
+    assert.ok(p.permitId, JSON.stringify(p));
+    const c = await nodeApi(token, `${s}/publish-permit/${p.permitId}/claim`, { repo: APP, branch, headSha, ...extra });
+    assert.equal(c.accepted, true, JSON.stringify(c));
+    return p.permitId as string;
+  };
   const row = () => f.hub.store.get<any>('SELECT * FROM git_workspaces WHERE task_id = ?', taskId)!;
   const refusals = () => f.hub.store.all<{ data: string }>(`SELECT data FROM audit WHERE action = 'git.claim_refused'`).map((r) => JSON.parse(r.data).reason);
   const gitEvents = (s: string) => f.hub.store.all<{ data: string }>(`SELECT data FROM events WHERE type = 'git' AND session_id = ? ORDER BY id`, s).map((e) => JSON.parse(e.data));
@@ -366,10 +377,11 @@ describe('O8a Hub: Git event claims (forged, replayed, fenced per attempt)', () 
     assert.deepEqual(ws(), { state: 'local_committed', head_sha: SHA1('1') });
     await no({ kind: 'commit', parentSha: base, headSha: SHA1('1') }); // replay with a NEW seq: stale parent
     await ok({ kind: 'commit', parentSha: SHA1('1'), headSha: SHA1('2') });
-    await no({ kind: 'push', headSha: SHA1('1') }); // stale push
-    await ok({ kind: 'push', headSha: SHA1('2'), state: 'merged', remoteHeadSha: SHA1('2') }); // extra fields dropped
+    await no({ kind: 'push', headSha: SHA1('1') }); // stale push (and: no push on the event path, O8C-4)
+    const permit = await pushWithPermit(node, x, SHA1('2'), { state: 'merged', remoteHeadSha: SHA1('2') }); // extra fields dropped
     assert.deepEqual(ws(), { state: 'publish_claimed', head_sha: SHA1('2') });
-    await no({ kind: 'push', headSha: SHA1('2') }); // replayed push
+    await no({ kind: 'push', headSha: SHA1('2') }); // replayed push (event path)
+    assert.deepEqual(await nodeApi(node, `${x}/publish-permit/${permit}/claim`, { repo: APP, branch, headSha: SHA1('2') }), { refused: 'publish_permit_used' }, 'replayed permit');
     for (const kind of ['remote_published', 'reviewed', 'merged']) await no({ kind, headSha: SHA1('2') });
     await ok({ kind: 'commit', parentSha: SHA1('2'), headSha: SHA1('3') });
     assert.deepEqual(ws(), { state: 'local_committed', head_sha: SHA1('3') });
@@ -378,19 +390,23 @@ describe('O8a Hub: Git event claims (forged, replayed, fenced per attempt)', () 
     await no({ kind: 'sync', branch: `${branch} ghp_LEAKLEAKLEAK` }); // free text in the branch
     await no({ kind: 'push', headSha: SHA256('3') }); // other object-id algorithm
     const dupSeq = ++seq;
-    await ok({ kind: 'push', headSha: SHA1('3') }, x, dupSeq);
-    assert.equal((await post(node, { kind: 'push', headSha: SHA1('3') }, x, dupSeq)).accepted, 0, 'same (session, seq) is a duplicate');
+    await ok({ kind: 'sync' }, x, dupSeq);
+    assert.equal((await post(node, { kind: 'sync' }, x, dupSeq)).accepted, 0, 'same (session, seq) is a duplicate');
+    await pushWithPermit(node, x, SHA1('3'));
     await no({ kind: 'commit', parentSha: SHA1('3'), headSha: SHA1('4') }, token('other')); // not the node holding the attempt
     const neighbour = f.hub.bootstrapTenant('n', 'n@example.com');
     const { code } = await new McpClient(`${f.hubUrl}/mcp`, neighbour.token).call<any>('fleet_enrollment_code_create');
     const foreign = await NodeAgent.enroll(f.hubUrl, code, 'foreign');
     await no({ kind: 'commit', parentSha: SHA1('3'), headSha: SHA1('4') }, foreign.token); // another tenant
     assert.deepEqual(ws(), { state: 'publish_claimed', head_sha: SHA1('3') });
-    assert.deepEqual(refusals(), ['parent_mismatch', 'head_mismatch', 'push_claim_in_state_publish_claimed', 'branch_mismatch', 'sha_algorithm_mismatch']);
+    // Push claims on the event stream are refused before the guard (O8C-4); the guard's own push
+    // checks (head, state, branch, algorithm) are covered by the applyGitClaim unit tests above.
+    assert.deepEqual(refusals(), ['parent_mismatch', 'publish_claim_requires_permit', 'publish_claim_requires_permit', 'publish_permit_used',
+      'publish_claim_requires_permit', 'publish_claim_requires_permit']);
     assert.equal(f.hub.store.all(`SELECT id FROM audit WHERE action = 'git.event_rejected'`).length, 5, 'unknown kinds and non-fleet branches rejected and audited');
-    // Only the 6 accepted claims are in the session stream (PWA / orchestrator), sanitized.
+    // Only the accepted claims are in the session stream (PWA / orchestrator), sanitized.
     const stored = gitEvents(x);
-    assert.deepEqual(stored.map((e) => e.kind), ['workspace', 'commit', 'commit', 'push', 'commit', 'push'], 'stored kinds');
+    assert.deepEqual(stored.map((e) => e.kind), ['workspace', 'commit', 'commit', 'push', 'commit', 'sync', 'push'], 'stored kinds');
     assert.ok(stored.every((e) => e.branch === branch) && !JSON.stringify(stored).match(/remoteHeadSha|merged|ghp_/), 'sanitized only');
     const visible = await f.owner.call<any>('session_events', { sessionId: x });
     assert.equal(visible.events.filter((e: any) => e.type === 'git').length, stored.length, 'session_events shows accepted claims only');
@@ -415,12 +431,14 @@ describe('O8a Hub: Git event claims (forged, replayed, fenced per attempt)', () 
     // … and builds an independent one from base_sha.
     assert.equal((await post(yTok, { kind: 'workspace', baseSha: base }, y)).accepted, 1);
     assert.equal((await post(yTok, { kind: 'commit', parentSha: base, headSha: SHA1('a') }, y)).accepted, 1);
-    assert.equal((await post(yTok, { kind: 'push', headSha: SHA1('a') }, y)).accepted, 1);
+    await pushWithPermit(yTok, y, SHA1('a'));
     assert.deepEqual(ws(), { state: 'publish_claimed', head_sha: SHA1('a') });
     // X, even claiming on top of Y's head, is fenced out.
     assert.equal((await post(token('git-node'), { kind: 'commit', parentSha: SHA1('a'), headSha: SHA1('5') }, x)).accepted, 0);
-    assert.deepEqual(refusals().slice(before), ['not_the_current_attempt', 'not_the_current_attempt', 'not_the_current_attempt',
-      'commit_claim_in_state_pending', 'push_claim_in_state_pending', 'not_the_current_attempt']);
+    assert.deepEqual(refusals().slice(before), ['not_the_current_attempt', 'publish_claim_requires_permit', 'not_the_current_attempt',
+      'commit_claim_in_state_pending', 'publish_claim_requires_permit', 'not_the_current_attempt']);
+    // Nor can X get a permit any more (fenced).
+    assert.deepEqual(await nodeApi(token('git-node'), `${x}/publish-permit`, { repo: APP, branch, headSha: SHA1('3') }), { denied: 'attempt_cancelled', retry: false });
     // Even if the task pointed back at X (inconsistent row), the workspace stays bound to Y.
     f.hub.store.run('UPDATE tasks SET current_session_id = ? WHERE id = ?', x, taskId);
     assert.equal((await post(token('git-node'), { kind: 'commit', parentSha: SHA1('a'), headSha: SHA1('5') }, x)).accepted, 0);

@@ -1147,7 +1147,63 @@ All against the fake API.
       - Round 2: the revocation query could rewrite finished tasks; the start drop could mislabel a started session, and was not in a transaction.
       - All fixed with tests.
     - **Not covered (owner to confirm scope):** D23 gates dispatch only. A quota-paused publishing session that auto-resumes, a running session, and an attempt assigned before the gate closed but not yet delivered are not stopped by D23. Scope revocation does cover running and assigned attempts.
-  - **O8C-4 Pre-publish D23 re-check (A-21)**: NEEDS_OWNER_DECISION (DG-PUB, public node API addition). **Blocks G2.**
+  - **O8C-4 Pre-publish D23 re-check (A-21)**: **DONE (DG-PUB approved 2026-12-22, option (a))**; see "Result" below.
+    - **Result:**
+      - `src/hub/publish-permit.ts`: `PermitStore` keeps one-time permits in memory, bound to node, session, repo, branch and headSha. A permit lives 60 s and is consumed atomically; any mismatch burns it, and permits are revoked on cancel or when the session ends. A Hub restart drops them all (fail closed).
+      - Hub `requestPublishPermit`, at `POST /node/v1/sessions/{id}/publish-permit`, checks:
+        - the attempt, the workspace `local_committed` at exactly headSha, and the scope;
+        - then D23 **live on GitHub** (`setGitPublishVerifier`, wired by `GitHubIntegration`: `RulesetMonitor.refresh` plus the attestation file);
+        - then everything again after the GitHub call.
+
+        Retryable denials become the task's `wait_reason` (ending in `(D23)`, or the scope text). Without a verifier, publishing fails closed.
+      - Hub `claimWithPermit`, at `POST …/publish-permit/{permitId}/claim`, is the **only** way to reach `publish_claimed`. Push claims on the event stream are refused (`publish_claim_requires_permit`). The push verifier still checks the remote SHA (O8d-5, unchanged).
+      - Agent `publishWithPermit`:
+        - flushes the session's events first, then asks for a permit before every push;
+        - on a denial or no answer, uses exponential backoff (2 s doubling to 5 min) and always asks for a **new** permit;
+        - bounds the push by the permit's remaining lifetime, counted from the request;
+        - reports the claim synchronously; a lost answer is resolved by the next request (`alreadyClaimed`), or by a no-op push and a new claim.
+      - Cancel → `cancelled`. Pause or agent stop → `paused` through the existing pause/resume lifecycle. A failed push fails the attempt (as before).
+      - The agent's event flush is now serialized (mutex).
+    - *Evidence:*
+      - `test/publish-permit.test.ts` (9):
+        - D23 closing during the AI run;
+        - scope revoked before publish, and revocation stopping the retries;
+        - GitHub 500 and timeout during the live check;
+        - expiry (and its `wait_reason`), single use, replay;
+        - two concurrent claims with one permit (exactly one wins);
+        - wrong head, branch and attempt;
+        - everything re-checked after the D23 call;
+        - pause while waiting → no push, then resume → publish;
+        - a claim without a permit;
+        - a push whose claim request was lost, and a push whose answer was lost;
+        - no verifier → fail closed.
+      - `git-contracts` now claims pushes through permits and asserts that the event path refuses them.
+      - The main protections were each checked in reverse: the event-path refusal, single use, and the re-check after the D23 call.
+    - **Independent review:**
+      - Round 1 had 7 findings, all addressed:
+        1. the contract tests;
+        2. a pause or stop now pauses instead of failing;
+        3. stopped is re-checked before the push, and the deadline is counted from the request;
+        4. a failed push fails the attempt instead of looping;
+        5. two reasons were not cleared;
+        6. the flush had a cap;
+        7. a cancel denial is now `cancelled`.
+      - Round 2 had 2 findings, both fixed:
+        1. A Hub restart, or a cancel, between permit and claim (`publish_permit_unknown`) was final after a successful push. It is now retried; the next request re-checks everything. Covered by the new test "the Hub forgets its permits".
+        2. A push failing while cancelled is reported as `cancelled`.
+      - Round 3 had 1 finding, fixed: a refused claim could leave a stale `wait_reason` on a finished task, or on one that moved to another attempt. It is now set only on the live, current attempt, and tested.
+    - **Final evidence:**
+      - default suite 306/306 ×2;
+      - `test:ext` 23 + 1 skip;
+      - `demo:live --check` 8/8: publishing through `hub main` with the real D23 verifier wiring, on the fake GitHub.
+    - **Trade-offs and residual risks (reported to the owner):**
+      - **(T1)** While a session waits for a permit it holds its node slot. Freeing it needs a new "publish pending" lifecycle, which the owner said not to design now.
+      - **(T2)** A pause or agent restart while waiting resumes from the session's last checkpoint, so part of the turn may run again before a new permit is requested. Pushing still needs a fresh permit.
+      - **(R1)** On timeout, `git/run.ts` kills only `git`, not a surviving `git-remote-https`/`ssh` child (pre-existing). Such a child could finish a push after the permit's lifetime. The remote SHA is still verified by the Hub, and the claim would be refused as expired.
+      - **(R2)** The node's events POST has no timeout (pre-existing), so a hung Hub delays the publish loop's reaction to cancel.
+      - **(R3)** The Git preflight in `publishBranch` runs before the push timeout starts. A very slow preflight (over about 10 s) can let the push end after the permit expired. The claim is then refused as expired, and the node asks again.
+      - **(R4)** A push now has at most about 50 s, down from 120 s. A very large push fails the attempt.
+      - **(R5)** Only an owner pause while waiting is tested; an agent stop or restart while waiting is not.
     - **Gap:** the node publishes as soon as the last turn is committed (`src/agent/agent.ts` ~572–577, `GitEngine.publish`). It does not ask the Hub, so D23 is checked only at dispatch (A-20), possibly hours earlier.
     - **Proposed design:**
       1. **Permit request.** Before every push, the agent calls a new `POST /node/v1/sessions/{id}/publish-permit` with `{repo, branch, headSha}`.

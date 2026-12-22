@@ -15,7 +15,7 @@ import { FakeProvider, type ResetSignal } from './fake-provider.ts';
 
 export const TEST_TIMINGS = {
   hub: { tickMs: 20, nodeTimeoutMs: 400, lostAfterMs: 1500, maxPollWaitMs: 150 },
-  agent: { pollWaitMs: 100, retryMs: 50, flushMs: 20 },
+  agent: { pollWaitMs: 100, retryMs: 50, flushMs: 20, publishRetry: { initialMs: 50, maxMs: 400 } },
   driverRetryMs: 50,
 };
 
@@ -85,6 +85,9 @@ export class Fleet {
 
   async startHub(): Promise<void> {
     this.hub = new Hub({ ...this.hubOpts, port: this.hubPort });
+    // Sim only: the D23 live check behind publish permits (O8C-4) is open unless a test sets its own
+    // (tests of D23 and GitHub wire a real RulesetMonitor or a closed stub). A real Hub has no default.
+    this.hub.setGitPublishVerifier(async () => null);
     this.hubUrl = await this.hub.start();
     this.hubPort = Number(new URL(this.hubUrl).port);
   }

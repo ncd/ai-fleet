@@ -10,7 +10,7 @@ import { checkAiLauncher, checkAssignment, gitRepos, verifyAiIsolation, type Loc
 import { AgentStore } from './state.ts';
 import { defaultToolProbe, localResources, probeTools, type ToolProbe } from './capabilities.ts';
 import { stageInputs } from './inputs.ts';
-import { INPUT_LIMITS } from '../shared/types.ts';
+import { INPUT_LIMITS, type SessionGit } from '../shared/types.ts';
 import type { DriverContext, DriverOutcome, SessionDriver } from './driver.ts';
 import { handleMcpRequest, ToolError, type McpTool } from '../shared/mcp.ts';
 import { requestToken, readJson, sendJson, sleep } from '../shared/http.ts';
@@ -62,6 +62,8 @@ export interface AgentOptions {
   localAccounts?: Record<string, LocalAccount>;
   pollWaitMs?: number;
   retryMs?: number;
+  /** O8C-4: backoff between publish-permit attempts (default 2 s doubling to 5 min). */
+  publishRetry?: { initialMs: number; maxMs: number };
   flushMs?: number;
   /** Start the node-level MCP server on 127.0.0.1 (default true). */
   mcp?: boolean;
@@ -139,7 +141,7 @@ export class NodeAgent {
     // (a mode B node has no local logins and still has to connect).
     this.opts = {
       pollWaitMs: 20_000, retryMs: 1000, flushMs: 250, mcp: true, loginProbeIntervalMs: 10 * 60_000, ...opts,
-      localAccounts: opts.localAccounts ?? {}, labels: opts.labels ?? {}, network: opts.network ?? 'unknown', toolProbe: opts.toolProbe ?? defaultToolProbe,
+      publishRetry: opts.publishRetry ?? { initialMs: 2_000, maxMs: 300_000 }, localAccounts: opts.localAccounts ?? {}, labels: opts.labels ?? {}, network: opts.network ?? 'unknown', toolProbe: opts.toolProbe ?? defaultToolProbe,
     };
     this.redactors = (opts.policy.redactPatterns ?? []).map((p) => new RegExp(p, 'g'));
     gitRepos(opts.policy); // O8a: refuse to start with an invalid Git allowlist (fail closed)
@@ -365,7 +367,16 @@ export class NodeAgent {
     await this.flush();
   }
 
+  private flushing: Promise<void> | null = null;
+
+  /** One flush at a time: the loop and O8C-4's pre-permit flush must never send or splice the same batch twice. */
   private async flush(): Promise<void> {
+    while (this.flushing) await this.flushing;
+    this.flushing = this.flushOnce().finally(() => { this.flushing = null; });
+    return this.flushing;
+  }
+
+  private async flushOnce(): Promise<void> {
     if (this.outbox.length === 0 || this.partitioned) return;
     // Batch by count and size (artifact events can carry up to ~256 KB of content).
     const batch: AgentEvent[] = [];
@@ -571,14 +582,94 @@ export class NodeAgent {
       // O8c: a finished task with commits is published to its fleet branch (publish: branch only).
       const head = engine.head(s.id) ?? git.baseSha;
       if (git.publish === 'branch' && head !== git.baseSha) {
-        const pushed = await engine.publish(s.id, git);
+        const published = await this.publishWithPermit(s, git, head);
         if (this.crashed) return o;
-        this.emit(s, 'git', { ...pushed });
-        if (pushed.kind === 'failed') return { kind: 'failed', error: `git_publish_failed: ${pushed.reason}` };
+        if (published) return published;
       }
       if (claim.kind !== 'completion') this.emit(s, 'git', { kind: 'completion', repo: git.repo, branch: git.branch, headSha: head });
     }
     return o;
+  }
+
+  /**
+   * O8C-4 (A-21): every push needs a fresh one-time permit from the Hub, which checks D23 on GitHub at
+   * that moment. Denied, unreachable or unclear → no push; wait (exponential backoff) and ask again
+   * with a NEW permit, never reusing one. The push itself is bounded by the permit's lifetime. The
+   * result is reported synchronously; if the answer is lost, the next permit request learns whether
+   * the claim was accepted (and pushing the same head again is a no-op). Stops when the session is
+   * cancelled or the agent stops. Returns null when published, else the failed outcome.
+   */
+  private async publishWithPermit(s: LocalSession, git: SessionGit, head: string): Promise<DriverOutcome | null> {
+    const engine = this.gitEngine();
+    const { initialMs, maxMs } = this.opts.publishRetry;
+    let delay = initialMs;
+    const call = async (path: string, body: unknown): Promise<Record<string, unknown> | null> => {
+      if (this.partitioned) return null;
+      try {
+        const res = await fetch(`${this.opts.hubUrl}/node/v1/sessions/${encodeURIComponent(s.id)}/${path}`, {
+          method: 'POST', headers: { authorization: `Bearer ${this.opts.token}`, 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(45_000),
+        });
+        return res.ok ? (await res.json()) as Record<string, unknown> : null;
+      } catch {
+        return null;
+      }
+    };
+    // Cancel ends the attempt; a pause (owner pause, or agent stop/restart) keeps it: it resumes from its
+    // last checkpoint like any paused session and asks for a new permit then. Neither ever pushes.
+    const halted = (): DriverOutcome | null => {
+      if (this.crashed) return { kind: 'cancelled' };
+      if (s.stopRequest === 'cancel') return { kind: 'cancelled' };
+      if (s.stopRequest === 'pause' || !this.running) return { kind: 'paused', reason: s.pauseReason ?? 'recovery', checkpoint: s.checkpoint };
+      return null;
+    };
+    const wait = async () => {
+      const until = Date.now() + delay;
+      delay = Math.min(delay * 2, maxMs);
+      while (Date.now() < until && !halted()) await sleep(Math.min(200, until - Date.now()));
+    };
+    const ref = { repo: git.repo, branch: git.branch, headSha: head };
+    for (;;) {
+      const stop = halted();
+      if (stop) return stop;
+      // The Hub decides on the claims it has: deliver this session's pending events (the commit) first.
+      await this.flush();
+      if (this.outbox.some((e) => e.sessionId === s.id)) { await wait(); continue; }
+      const askedAt = Date.now();
+      const answer = await call('publish-permit', ref);
+      if (answer?.alreadyClaimed === true) return null;
+      if (typeof answer?.denied === 'string') {
+        if (answer.denied === 'attempt_cancelled') return { kind: 'cancelled' };
+        if (answer.retry !== true) return { kind: 'failed', error: `git_publish_failed: permit_refused:${String(answer.denied).slice(0, 80)}` };
+        await wait();
+        continue;
+      }
+      const permitId = typeof answer?.permitId === 'string' ? answer.permitId : null;
+      const ttl = Number(answer?.expiresInMs);
+      if (!permitId || !Number.isFinite(ttl)) { await wait(); continue; } // unreachable or unclear: ask again later
+      // The permit's lifetime counts from when it was requested; keep 10 s for the claim. Too little
+      // left, or stopped meanwhile (the Hub then revoked it too): no push, ask again later.
+      const left = askedAt + ttl - 10_000 - Date.now();
+      const late = halted();
+      if (late) return late;
+      if (left < 2_000) { await wait(); continue; }
+      const pushed = await engine.publish(s.id, git, { timeoutMs: left });
+      if (this.crashed) return { kind: 'cancelled' };
+      if (pushed.kind === 'failed') {
+        const why = halted();
+        if (why?.kind === 'cancelled') return why; // cancelled while pushing: not a failure (no retry)
+        // As before O8C-4: a failed push (remote, guard, credential or timeout) fails the attempt.
+        this.emit(s, 'git', { ...pushed });
+        return { kind: 'failed', error: `git_publish_failed: ${pushed.reason}` };
+      }
+      const claim = await call(`publish-permit/${encodeURIComponent(permitId)}/claim`, pushed);
+      if (claim?.accepted === true) return null;
+      const refused = typeof claim?.refused === 'string' ? claim.refused : null;
+      // Lost answer, an expired permit, or a permit the Hub no longer knows (restarted, or the attempt was
+      // cancelled meanwhile): ask again. The next request re-checks everything and says if the attempt
+      // is gone (cancelled) or already claimed. Any other refusal is final.
+      if (refused && refused !== 'publish_permit_expired' && refused !== 'publish_permit_unknown') return { kind: 'failed', error: `git_publish_failed: claim_refused:${refused.slice(0, 80)}` };
+      await wait();
+    }
   }
 
   private async fetchFleetToken(sessionId: string): Promise<{ token: string; tools: string[] }> {

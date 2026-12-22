@@ -24,7 +24,8 @@ describe('O8B-7 Git sessions on a node', () => {
   const task = async (id: string) => f.owner.call<any>('task_get', { taskId: id });
   const until = (id: string, statuses: string[], timeoutMs = 20_000) =>
     f.waitFor(async () => { const t = await task(id); return statuses.includes(t.status) ? t : null; }, `task ${statuses.join('|')}`, timeoutMs);
-  const gitEvents = (sessionId: string) => f.hub.store.all<{ data: string }>(`SELECT data FROM events WHERE session_id = ? AND type = 'git' ORDER BY seq`, sessionId)
+  // By id, as session_events does: since O8C-4 the push claim is recorded by the Hub (no node seq).
+  const gitEvents = (sessionId: string) => f.hub.store.all<{ data: string }>(`SELECT data FROM events WHERE session_id = ? AND type = 'git' ORDER BY id`, sessionId)
     .map((e) => JSON.parse(e.data) as Record<string, unknown>);
   const wsRow = (taskId: string) => f.hub.store.get<any>('SELECT session_id, state, base_sha, head_sha, branch FROM git_workspaces WHERE task_id = ?', taskId)!;
 

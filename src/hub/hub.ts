@@ -9,7 +9,8 @@ import { assertMasterKey, decryptSecret, encryptSecret } from './secrets.ts';
 import { buildHubTools } from './tools.ts';
 import { handoffBrief, ORCHESTRATOR_KEY, orchestratorBrief } from './orchestrator.ts';
 import { applyGitClaim, ATTEMPT_RESETTABLE, sanitizeGitClaim, type GitClaim, type GitState } from './git-guard.ts';
-import { gitLinks, isSha, isValidBaseRef, normalizeRepo, repoScopeGap, taskBranch } from '../shared/git.ts';
+import { PERMIT_TTL_MS, PermitStore } from './publish-permit.ts';
+import { gitLinks, isSha, isValidBaseRef, isValidFleetBranch, normalizeRepo, repoScopeGap, taskBranch } from '../shared/git.ts';
 import { requirementText, safeRelPath, satisfies, statusFromSession, TASK_KEY, TASK_LIMITS, validateRequires } from './tasks.ts';
 import { applySignal, isAvailable, parseRateLimit, type QuotaState } from '../shared/quota.ts';
 import { HttpError, readJson, readRaw, requestToken, sendJson } from '../shared/http.ts';
@@ -243,6 +244,11 @@ export class Hub {
       if (p === '/node/v1/bye' && req.method === 'POST') return sendJson(res, 200, this.bye(node));
       const ft = p.match(/^\/node\/v1\/sessions\/([\w-]{1,64})\/fleet-token$/);
       if (ft && req.method === 'POST') return sendJson(res, 200, this.issueOrchestratorToken(node, ft[1]!));
+      // O8C-4: a push needs a fresh one-time permit (live D23 check); its result is reported synchronously.
+      const pp = p.match(/^\/node\/v1\/sessions\/([\w-]{1,64})\/publish-permit$/);
+      if (pp && req.method === 'POST') return sendJson(res, 200, await this.requestPublishPermit(node, pp[1]!, await readJson(req)));
+      const pc = p.match(/^\/node\/v1\/sessions\/([\w-]{1,64})\/publish-permit\/([\w-]{20,64})\/claim$/);
+      if (pc && req.method === 'POST') return sendJson(res, 200, this.claimWithPermit(node, pc[1]!, pc[2]!, await readJson(req)));
       const art = p.match(/^\/node\/v1\/artifacts\/(\d{1,12})$/);
       if (art && req.method === 'GET') return this.serveInputArtifact(node, Number(art[1]), url.searchParams.get('sessionId') ?? '', res);
     }
@@ -511,7 +517,8 @@ export class Hub {
         return false;
       }
       if (this.store.get('SELECT 1 FROM events WHERE session_id = ? AND seq = ?', s.id, e.seq)) return false; // duplicate delivery
-      const refused = this.applyGitClaimFor(node, s, c);
+      // O8C-4: a push claim counts only through a publish permit (claimWithPermit), never on the event stream.
+      const refused = c.kind === 'push' ? 'publish_claim_requires_permit' : this.applyGitClaimFor(node, s, c);
       if (refused) {
         this.audit(node.tenant_id, `node:${node.id}`, 'git.claim_refused', s.id, { kind: c.kind, reason: refused });
         return false;
@@ -1597,6 +1604,7 @@ export class Hub {
   }
 
   private cancelAttempt(s: SessionRow): void {
+    this.permits.revokeSession(s.id);
     this.updateSession(s.id, { desired: 'cancelled' });
     this.store.run(`UPDATE instructions SET state = 'cancelled' WHERE session_id = ? AND state = 'queued'`, s.id);
     if (!s.node_id || s.state === 'queued') this.markTerminal(s, 'cancelled', 'cancelled_before_start');
@@ -1674,6 +1682,104 @@ export class Hub {
    * Wired to the ruleset monitor when the GitHub integration is on (O8d-10).
    */
   private gitPublishGate: ((tenantId: string, repo: string) => string | null) | null = null;
+  /** O8C-4: the live D23 check behind every publish permit (GitHub, no cache). Null → publishing fails closed. */
+  private gitPublishVerifier: ((tenantId: string, repo: string) => Promise<string | null>) | null = null;
+  /** Clock for publish permits (tests move it to expire permits). */
+  permitClock: () => number = () => Date.now();
+  private readonly permits = new PermitStore(() => this.permitClock());
+
+  setGitPublishVerifier(v: ((tenantId: string, repo: string) => Promise<string | null>) | null): void {
+    this.gitPublishVerifier = v;
+  }
+
+  /**
+   * O8C-4 (A-21): may this attempt push this head now? Checked against the live state, with D23 checked
+   * on GitHub right now; every check is repeated after the (async) D23 call. Fails closed. A retryable
+   * denial (D23, scope, verification error) becomes the task's wait_reason; the node asks again later.
+   */
+  async requestPublishPermit(node: NodeRow, sessionId: string, body: unknown): Promise<{ permitId: string; expiresInMs: number } | { alreadyClaimed: true } | { denied: string; retry: boolean }> {
+    const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+    const want = { repo: normalizeRepo(b.repo), branch: isValidFleetBranch(b.branch) ? String(b.branch) : null, headSha: isSha(b.headSha) ? String(b.headSha) : null };
+    const check = () => this.publishAttemptCheck(node, sessionId, want);
+    const first = check();
+    if ('denied' in first || 'alreadyClaimed' in first) return this.permitDenied(node, sessionId, first);
+    let d23: string | null;
+    try {
+      d23 = this.gitPublishVerifier ? await this.gitPublishVerifier(first.t.tenant_id, first.ws.repo)
+        : 'git: publishing paused, the GitHub integration is not active, so the main ruleset cannot be verified (D23)';
+    } catch {
+      d23 = 'git: publishing paused, main ruleset unverified (verification error) (D23)';
+    }
+    const again = check(); // the attempt, workspace or scope may have changed while GitHub answered
+    if ('denied' in again || 'alreadyClaimed' in again) return this.permitDenied(node, sessionId, again);
+    if (d23) return this.permitDenied(node, sessionId, { denied: d23, retry: true });
+    const permit = this.permits.issue({ nodeId: node.id, sessionId, repo: again.ws.repo, branch: again.ws.branch, headSha: again.ws.head_sha! });
+    this.clearGitHold(again.t.id);
+    this.audit(again.t.tenant_id, `node:${node.id}`, 'git.publish_permit_issued', again.t.id, { sessionId, branch: again.ws.branch, sha: again.ws.head_sha, expiresAt: permit.expiresAt });
+    return { permitId: permit.id, expiresInMs: PERMIT_TTL_MS };
+  }
+
+  /** The synchronous part of a permit request: attempt, workspace, head and scope (no GitHub call). */
+  private publishAttemptCheck(node: NodeRow, sessionId: string, want: { repo: string | null; branch: string | null; headSha: string | null }):
+    { s: SessionRow; t: TaskRow; ws: GitWorkspaceRow } | { denied: string; retry: boolean } | { alreadyClaimed: true } {
+    const no = (denied: string, retry = false) => ({ denied, retry });
+    const s = this.store.get<SessionRow>('SELECT * FROM sessions WHERE id = ? AND tenant_id = ?', sessionId, node.tenant_id);
+    if (!s || s.node_id !== node.id) return no('not_your_session');
+    if (isTerminal(s.state) || s.desired === 'cancelled') return no('attempt_cancelled');
+    const t = s.task_id ? this.task(s.task_id) : undefined;
+    const ws = t ? this.gitWorkspace(t.id) : undefined;
+    if (!t || !ws || t.current_session_id !== s.id || ws.session_id !== s.id || isTaskTerminal(t.status)) return no('not_the_current_attempt');
+    if (ws.publish !== 'branch') return no('not_publishing');
+    if (!want.repo || !want.branch || !want.headSha) return no('bad_request');
+    if (want.repo !== ws.repo || want.branch !== ws.branch) return no('publish_permit_mismatch');
+    // The head was already claimed (a lost answer to an accepted claim): nothing more to push.
+    if (['publish_claimed', 'remote_published', 'publish_unverified', 'reviewed', 'merged'].includes(ws.state) && ws.head_sha === want.headSha) return { alreadyClaimed: true };
+    if (ws.state !== 'local_committed') return no(`workspace_is_${ws.state}`);
+    if (ws.head_sha !== want.headSha) return no('head_mismatch');
+    const gap = this.gitScopeGapForTask(t, ws);
+    if (gap) return no(gap, true);
+    return { s, t, ws };
+  }
+
+  private permitDenied(node: NodeRow, sessionId: string, r: { denied: string; retry: boolean } | { alreadyClaimed: true }): { denied: string; retry: boolean } | { alreadyClaimed: true } {
+    if ('alreadyClaimed' in r) return r;
+    const s = this.store.get<SessionRow>('SELECT * FROM sessions WHERE id = ? AND tenant_id = ?', sessionId, node.tenant_id);
+    const t = s?.task_id ? this.task(s.task_id) : undefined;
+    if (s && t && r.retry) {
+      if (t.wait_reason !== r.denied) this.updateTask(t.id, { wait_reason: r.denied });
+      this.waitingEvent(s, r.denied);
+    }
+    this.audit(node.tenant_id, `node:${node.id}`, 'git.publish_permit_denied', t?.id ?? sessionId, { reason: r.denied.slice(0, 200), retry: r.retry });
+    return r;
+  }
+
+  /**
+   * O8C-4: the node reports its push with the permit. The permit is consumed first (atomically; any
+   * mismatch burns it), then the usual claim guard applies. Only then is `publish_claimed` recorded,
+   * and the push verifier checks the branch on GitHub as before.
+   */
+  claimWithPermit(node: NodeRow, sessionId: string, permitId: string, body: unknown): { accepted: true } | { refused: string } {
+    const s = this.store.get<SessionRow>('SELECT * FROM sessions WHERE id = ? AND tenant_id = ?', sessionId, node.tenant_id);
+    if (!s || s.node_id !== node.id) return { refused: 'not_your_session' };
+    const c = sanitizeGitClaim({ ...(body && typeof body === 'object' ? body : {}), kind: 'push' });
+    if ('error' in c) return { refused: c.error };
+    if (!c.headSha) return { refused: 'push_without_head' };
+    const used = this.permits.consume(permitId, { nodeId: node.id, sessionId, repo: c.repo, branch: c.branch, headSha: c.headSha });
+    const refused = used.ok ? this.applyGitClaimFor(node, s, c) : used.reason;
+    if (refused) {
+      this.audit(node.tenant_id, `node:${node.id}`, 'git.claim_refused', s.id, { kind: 'push', reason: refused });
+      const t = s.task_id ? this.task(s.task_id) : undefined;
+      const why = `git: publish claim refused (${refused}); the node asks for a new permit`;
+      // Only on the task's live, current attempt (never on a finished task or one that moved on).
+      if (t && !isTaskTerminal(t.status) && t.current_session_id === s.id && (refused === 'publish_permit_expired' || refused === 'publish_permit_unknown') && t.wait_reason !== why) {
+        this.updateTask(t.id, { wait_reason: why });
+      }
+      return { refused };
+    }
+    this.hubEvent(s, 'git', { ...c, permit: 'consumed' });
+    if (s.task_id) this.clearGitHold(s.task_id);
+    return { accepted: true };
+  }
   setGitPublishGate(gate: ((tenantId: string, repo: string) => string | null) | null): void {
     this.gitPublishGate = gate;
   }
@@ -1985,7 +2091,7 @@ export class Hub {
   private clearGitHold(taskId: string): void {
     const t = this.task(taskId);
     const r = t?.wait_reason;
-    if (t && r && ((r.startsWith('git: repo ') && r.includes(' is no longer in the ')) || r.endsWith('(D23)'))) this.updateTask(t.id, { wait_reason: null });
+    if (t && r && ((r.startsWith('git: repo ') && r.includes(' is no longer in the ')) || r.endsWith('(D23)') || r.startsWith('git: publish claim refused ('))) this.updateTask(t.id, { wait_reason: null });
   }
 
   /** Keep a waiting Git attempt queued with the reason (A-10): no node, no command, the session stays `queued`. */
@@ -2384,6 +2490,7 @@ export class Hub {
   }
 
   private markTerminal(s: SessionRow, state: 'lost' | 'failed' | 'cancelled', error: string): void {
+    this.permits.revokeSession(s.id);
     this.updateSession(s.id, { state, error, desired: state === 'cancelled' ? 'cancelled' : s.desired });
     this.revokeGatewayTokens(s.id);
     this.hubEvent(s, state, { reason: error });

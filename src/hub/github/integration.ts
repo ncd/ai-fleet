@@ -81,6 +81,13 @@ export class GitHubIntegration {
     this.hub.setGitIntegrationActive(true);
     this.hub.setGitPublishGate((_tenant, repo) => this.rulesets.gate(repo));
     this.hub.setGitDetailsReader(new GitDetailsReader((t) => this.clientFor(t), this.now));
+    // O8C-4 (A-21): every publish permit re-checks D23 on GitHub now (no cached result).
+    this.hub.setGitPublishVerifier(async (tenant, repo) => {
+      const client = this.clientFor(tenant);
+      if (!client) return 'git: publishing paused, no GitHub integration for this tenant (D23)';
+      await this.rulesets.refresh(client, repo);
+      return this.rulesets.gate(repo);
+    });
     const loop = () => {
       if (this.stopped) return;
       this.running = this.tick().finally(() => {
@@ -96,6 +103,7 @@ export class GitHubIntegration {
     if (this.timer) clearTimeout(this.timer);
     await this.running;
     this.hub.setGitPublishGate(null);
+    this.hub.setGitPublishVerifier(null);
     this.hub.setGitDetailsReader(null);
     this.hub.setGitIntegrationActive(false);
   }

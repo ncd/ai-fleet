@@ -187,7 +187,7 @@ export class GitEngine {
    * O8c: publish the recorded head to the task branch (only `publish: branch` on a `push-fleet`
    * repo; the guard in push.ts decides). Returns the claim to send; never throws.
    */
-  async publish(sessionId: string, git: SessionGit): Promise<PushClaim> {
+  async publish(sessionId: string, git: SessionGit, opts: { timeoutMs?: number } = {}): Promise<PushClaim> {
     const r = this.load(sessionId);
     const access = gitRepos(this.policy).find((e) => e.repo === normalizeRepo(git.repo))?.access;
     if (!r) return { kind: 'failed', repo: git.repo, branch: git.branch, stage: 'publish', reason: 'not_publishable' };
@@ -195,7 +195,7 @@ export class GitEngine {
     try {
       cred = this.credential(git.repo);
       return await publishBranch({ repo: git.repo, branch: git.branch, headSha: r.head, baseSha: git.baseSha, publish: git.publish, access, identity: fleetIdentity(this.nodeName) },
-        { home: this.home, cache: r.cache, remote: repoRemote(this.policy, git.repo), config: cred?.config });
+        { home: this.home, cache: r.cache, remote: repoRemote(this.policy, git.repo), config: cred?.config, timeoutMs: opts.timeoutMs });
     } catch (err) {
       return { kind: 'failed', repo: git.repo, branch: git.branch, stage: 'publish', reason: err instanceof CredentialError ? 'publish_auth_failed' : err instanceof GitError && err.code === 'git_tampered' ? 'not_publishable' : 'publish_failed' };
     } finally {
