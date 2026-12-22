@@ -61,8 +61,8 @@ No task may:
 | O8D-10 | Hub wiring: enable the integration when a key is configured | BLOCKED(O8D-2b, O8D-4) |
 | O8D-3 | Installation repo refresh | DONE (`87c8f26`) |
 | O8D-4 | `base_sha` resolution | DONE (`baa8bab`) |
-| O8D-5 | Push verifier (D25) | DONE |
-| O8D-6 | Placement-time scope re-check and revocation | READY |
+| O8D-5 | Push verifier (D25) | DONE (`42e0506`) |
+| O8D-6 | Placement-time scope re-check and revocation | DONE |
 | O8D-7 | Ruleset verification (D23) | READY |
 | O8D-8 | PR and CI polling | READY |
 | O8D-9 | Merge verification | BLOCKED(O8D-8) |
@@ -682,10 +682,19 @@ All against the fake API.
     - an unrelated base → `base_not_ancestor`;
     - `test/github-verifier.test.ts` 3/3; default suite 223/223.
 
-### O8D-6 Placement-time scope re-check and revocation — READY
+### O8D-6 Placement-time scope re-check and revocation — DONE
 - **Goal:** MINOR-2 / A-10: re-validate job grant ∩ installation at placement; cancel running attempts whose repo left the scope.
 - **AC:** a queued attempt waits with the reason; a running one is cancelled and its claims refused; audited.
 - **Tests:** revoke the installation mid-run.
+- **Result:**
+  - Placement already waited with the reason (O8a `gitScopeGapForTask`).
+  - New `Hub.enforceGitScope(tenant)`: for running Git tasks whose repo left the job grant, the installation or the node allowlists, the attempt is cancelled and the task fails with `git_scope_revoked: <reason>` (I1: terminal statuses stay final). It audits `git.scope_revoked` and is idempotent. Called after a refresh (wiring in O8D-10).
+  - *Fencing tightened:* claims from an attempt with `desired = cancelled`, or for a finished task, → `attempt_cancelled`. This also covers owner cancellations.
+  - *Evidence:* `test/github-scope.test.ts`:
+    - the running attempt is cancelled, the task fails with the reason, and a late commit claim is refused;
+    - the session ends cancelled and the task stays failed;
+    - the queued task waits with the reason, then runs once the repo is back.
+    - Default suite green.
 
 ### O8D-7 Ruleset verification (D23) — READY
 - **Goal:** `ruleset_verified` / `ruleset_unverified` with the exact failing condition (16.5.1). Re-checked at verification points and every 15 min during write-enabled jobs.

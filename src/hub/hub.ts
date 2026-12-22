@@ -1598,6 +1598,34 @@ export class Hub {
     });
   }
 
+  /**
+   * O8d-6 (A-10): re-check the Git scope (job grant ∩ installation ∩ node allowlists) of running Git
+   * attempts. An attempt whose repo left the scope is cancelled, and its task fails with the reason
+   * (its later claims are refused). Queued tasks already wait with the reason at placement.
+   * Returns the ids of the tasks it stopped.
+   */
+  enforceGitScope(tenantId: string): string[] {
+    const stopped: string[] = [];
+    this.store.tx(() => {
+      const rows = this.store.all<TaskRow>(`SELECT t.* FROM tasks t JOIN git_workspaces w ON w.task_id = t.id
+        WHERE t.tenant_id = ? AND t.status = 'running' AND t.current_session_id IS NOT NULL`, tenantId);
+      for (const t of rows) {
+        const ws = this.gitWorkspace(t.id)!;
+        const gap = this.gitScopeGapForTask(t, ws);
+        if (!gap) continue;
+        const reason = `git_scope_revoked: ${gap.replace(/^git: /, '')}`;
+        this.updateTask(t.id, { status: 'failed', error: reason, finished_at: Date.now(), wait_reason: null });
+        const s = this.session(t.current_session_id!);
+        if (s && !isTerminal(s.state)) this.cancelAttempt(s);
+        this.audit(tenantId, 'hub', 'git.scope_revoked', t.id, { repo: ws.repo, reason: gap });
+        this.onTaskFinished(t.id);
+        stopped.push(t.id);
+      }
+    });
+    if (stopped.length) queueMicrotask(() => this.bus.emit('task'));
+    return stopped;
+  }
+
   /** I3: re-evaluate direct dependents when a task finishes (cascades through cancelTaskRow). */
   private onTaskFinished(taskId: string): void {
     const t = this.task(taskId)!;
@@ -1807,6 +1835,8 @@ export class Hub {
     if (this.task(ws.task_id)?.current_session_id !== s.id) return 'not_the_current_attempt';
     if (ws.session_id !== s.id) return 'not_the_workspace_attempt';
     if (isTerminal(s.state)) return 'attempt_not_live';
+    // A cancelled attempt (by the owner, or because its repo left the scope, O8d-6) claims nothing more.
+    if (s.desired === 'cancelled' || isTaskTerminal(this.task(ws.task_id)!.status)) return 'attempt_cancelled';
     const r = applyGitClaim(ws, claim);
     if ('refused' in r) return r.refused;
     if (r.state === ws.state && r.headSha === ws.head_sha) return null; // informational
