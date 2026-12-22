@@ -1,6 +1,7 @@
 import { chmodSync, existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { isSha, isValidBaseRef, normalizeRepo } from '../../shared/git.ts';
+import { assertCacheIntact } from './integrity.ts';
 import { GitError, runGit, untrusted, type GitProtocol } from './run.ts';
 
 /**
@@ -140,6 +141,7 @@ async function ensureBare(home: string, dir: string, format: 'sha1' | 'sha256'):
     await runGit({ home, gitDir: dir }, ['init', '-q', '--bare', `--object-format=${format}`]);
   }
   chmodSync(dir, 0o700);
+  await assertCacheIntact(home, dir);
   const actual = (await runGit({ home, gitDir: dir }, ['rev-parse', '--show-object-format'])).trim();
   if (actual !== format) throw new GitCacheError('sha_algorithm_mismatch', `the cache uses ${actual}, base_sha is ${format}`);
 }

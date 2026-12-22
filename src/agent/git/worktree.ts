@@ -1,9 +1,10 @@
-import { lstatSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { isSha, isValidFleetBranch, normalizeRepo } from '../../shared/git.ts';
 import { isInsideRoots } from '../policy.ts';
 import { withRepoLock } from './cache.ts';
-import { GitError, runGit, untrusted } from './run.ts';
+import { assertCacheIntact, assertWorktreeAdmin } from './integrity.ts';
+import { GitError, runGit, untrusted, type GitRunOptions } from './run.ts';
 
 /**
  * O8b-4: one Git worktree per task attempt, made from the repo's bare cache (O8b-3):
@@ -41,6 +42,10 @@ export interface CreateWorktreeOptions {
 
 export interface Worktree {
   path: string;
+  /** The bare cache it belongs to. */
+  cache: string;
+  /** Its admin dir in the cache (`<cache>/worktrees/<id>`), recorded at creation. */
+  gitDir: string;
   branch: string;
   baseSha: string;
   /** The `workspace` claim for the Hub (no paths: the Hub never learns local layout). */
@@ -57,6 +62,7 @@ export function createWorktree(o: CreateWorktreeOptions): Promise<Worktree> {
     return Promise.reject(err);
   }
   return withRepoLock(o.cache, async () => {
+    await assertCacheIntact(o.home, o.cache);
     const git = (args: string[]) => runGit({ home: o.home, gitDir: o.cache, timeoutMs: o.timeoutMs }, args);
     // Entries of worktrees whose directories are gone would block `-B` on their branch.
     await git(['worktree', 'prune']);
@@ -71,15 +77,32 @@ export function createWorktree(o: CreateWorktreeOptions): Promise<Worktree> {
       await git(['worktree', 'prune']).catch(() => undefined);
       throw new WorktreeError('worktree_failed', err instanceof GitError ? `worktree add failed (${err.code})` : 'worktree add failed');
     }
-    const wt = (args: string[]) => runGit({ home: o.home, cwd: ws, timeoutMs: o.timeoutMs }, args);
-    const head = (await wt(['rev-parse', 'HEAD'])).trim();
-    const ref = (await wt(['symbolic-ref', '-q', 'HEAD'])).trim();
-    if (head !== o.baseSha || ref !== `refs/heads/${o.branch}` || !lstatSync(path.join(ws, '.git')).isFile()) {
-      await removeWorktreeUnlocked(o.home, o.cache, ws);
+    // The admin dir is read once, right after Git made it (no AI has run here yet), then kept.
+    let gitDir = '';
+    try {
+      const pointer = readFileSync(path.join(ws, '.git'), 'utf8').trim();
+      gitDir = pointer.startsWith('gitdir: ') ? pointer.slice(8) : '';
+      assertWorktreeAdmin(o.cache, gitDir, ws);
+      const wt = (args: string[]) => runGit({ home: o.home, gitDir, workTree: ws, cwd: ws, timeoutMs: o.timeoutMs }, args);
+      const head = (await wt(['rev-parse', 'HEAD'])).trim();
+      const ref = (await wt(['symbolic-ref', '-q', 'HEAD'])).trim();
+      if (head !== o.baseSha || ref !== `refs/heads/${o.branch}` || !lstatSync(path.join(ws, '.git')).isFile()) throw new Error('not at base');
+    } catch {
+      await removeWorktreeUnlocked(o.home, o.cache, ws).catch(() => undefined);
       throw new WorktreeError('worktree_failed', 'the new worktree is not at base_sha on the task branch');
     }
-    return { path: ws, branch: o.branch, baseSha: o.baseSha, claim: { kind: 'workspace', repo, branch: o.branch, baseSha: o.baseSha } };
+    return { path: ws, cache: o.cache, gitDir, branch: o.branch, baseSha: o.baseSha, claim: { kind: 'workspace', repo, branch: o.branch, baseSha: o.baseSha } };
   });
+}
+
+/**
+ * Runs an agent Git command in a worktree after AI turns: checks the cache and the admin dir first,
+ * and passes `--git-dir`/`--work-tree` explicitly (the `.git` file in the worktree is ignored).
+ */
+export async function worktreeGit(home: string, wt: Pick<Worktree, 'path' | 'cache' | 'gitDir'>, args: string[], opts: Pick<GitRunOptions, 'env' | 'config' | 'protocols' | 'timeoutMs' | 'maxOutput'> = {}): Promise<string> {
+  await assertCacheIntact(home, wt.cache);
+  assertWorktreeAdmin(wt.cache, wt.gitDir, wt.path);
+  return runGit({ ...opts, home, gitDir: wt.gitDir, workTree: wt.path, cwd: wt.path }, args);
 }
 
 /** Removes the worktree directory and its registration in the cache (the branch stays for publishing). */
@@ -90,6 +113,8 @@ export function removeWorktree(home: string, cache: string, workspace: string): 
 async function removeWorktreeUnlocked(home: string, cache: string, workspace: string): Promise<void> {
   // Deleting the directory ourselves (instead of `worktree remove`) never trusts files inside it.
   rmSync(workspace, { recursive: true, force: true });
+  // A tampered cache is reported (git_tampered); its stale registration stays until it is repaired.
+  await assertCacheIntact(home, cache);
   await runGit({ home, gitDir: cache }, ['worktree', 'prune']);
 }
 

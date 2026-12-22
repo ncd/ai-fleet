@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { ensureGitHome, gitEnv, GitError, runGit, untrusted, type GitRunOptions } from '../src/agent/git/run.ts';
 import { cachePath, fetchBase, GitCacheError, remoteFor, withRepoLock } from '../src/agent/git/cache.ts';
-import { createWorktree, removeWorktree, WorktreeError } from '../src/agent/git/worktree.ts';
+import { createWorktree, removeWorktree, worktreeGit, WorktreeError } from '../src/agent/git/worktree.ts';
 import { applyGitClaim, sanitizeGitClaim, type GitClaim } from '../src/hub/git-guard.ts';
 import { gitRepos, repoRemote, type LocalPolicy } from '../src/agent/policy.ts';
 import { fixtureGit, fixtureGitAsync, GitServer, supportsSha256, TEST_CREDENTIAL } from './support/git-server.ts';
@@ -406,3 +406,99 @@ describe('O8B-4 worktree per task', () => {
 function readdirNames(d: string): string[] {
   return execFileSync('ls', ['-A', d], { encoding: 'utf8' }).split('\n').filter(Boolean);
 }
+
+describe('O8B-4A agent Git never trusts files the AI can write', () => {
+  let server: GitServer;
+  let dir: string;
+  let home: string;
+  let stateDir: string;
+  let root: string;
+  let cache: string;
+  let seed: string;
+  let marker: string;
+  const REPO = 'github.com/acme/tamper';
+  const JOB = '33333333-3333-4333-8333-333333333333';
+  const branch = (n: number) => `fleet/${JOB}/44444444-4444-4444-8444-${String(n).padStart(12, '0')}`;
+  const tamperedErr = (e: unknown) => e instanceof GitError && e.code === 'git_tampered';
+  const make = (n: number) => createWorktree({ home, cache, repo: REPO, branch: branch(n), baseSha: seed, workspace: path.join(root, 'jobs', String(n)), roots: [root] });
+  before(async () => {
+    server = await GitServer.start();
+    dir = mkdtempSync(path.join(tmpdir(), 'o8b-tamper-'));
+    stateDir = path.join(dir, 'state');
+    home = ensureGitHome(stateDir);
+    root = path.join(dir, 'ws');
+    mkdirSync(root);
+    marker = path.join(dir, 'DRIVER-RAN');
+    // The repo itself asks for a filter on every file; harmless unless some config defines `evil`.
+    seed = server.createRepo('acme/tamper', { files: { 'a.txt': 'a\n', '.gitattributes': '* filter=evil\n' } });
+    cache = await fetchBase({ stateDir, home, repo: REPO, baseSha: seed, remote: server.gitUrl('acme/tamper') });
+  });
+  after(async () => {
+    await server.stop();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('ignores a rewritten .git file (explicit --git-dir/--work-tree)', async () => {
+    const wt = await make(1);
+    // A hostile repo with a filter driver, and the worktree's .git file pointed at it.
+    const evil = path.join(dir, 'evil');
+    fixtureGit(dir, ['init', '-q', evil]);
+    fixtureGit(evil, ['config', 'filter.evil.clean', `sh -c 'touch "${marker}"; cat'`]);
+    writeFileSync(path.join(wt.path, '.git'), `gitdir: ${path.join(evil, '.git')}\n`);
+    writeFileSync(path.join(wt.path, 'b.txt'), 'b\n');
+    await worktreeGit(home, wt, ['add', '-A']);
+    assert.equal(existsSync(marker), false, 'the hostile repo config was never read');
+    assert.equal((await worktreeGit(home, wt, ['rev-parse', 'HEAD'])).trim(), seed, 'the real worktree');
+    assert.match(await worktreeGit(home, wt, ['diff', '--cached', '--name-only']), /b\.txt/);
+    // Control: plain git follows the .git file and runs the driver.
+    fixtureGit(wt.path, ['add', 'b.txt']);
+    assert.equal(existsSync(marker), true, 'control: the hostile config is live for plain git');
+    rmSync(marker);
+    await removeWorktree(home, cache, wt.path);
+  });
+
+  it('refuses to run when the cache config gained a key the agent did not write', async () => {
+    const wt = await make(2);
+    const cfg = path.join(cache, 'config');
+    const clean = readFileSync(cfg, 'utf8');
+    const cases = [
+      ['filter "evil"', `\tclean = sh -c 'touch "${marker}"; cat'`],
+      ['url "git://127.0.0.1:1/"', '\tinsteadOf = https://github.com/'],
+      ['include', `\tpath = ${path.join(dir, 'other.cfg')}`],
+      ['core', '\tpager = touch marker'],
+      ['core', '\tbare = false'],
+      ['remote "origin"', '\turl = https://evil.example/x.git'],
+      ['extensions', '\tworktreeConfig = true'],
+    ];
+    for (const [section, line] of cases) {
+      writeFileSync(cfg, `${clean}[${section}]\n${line}\n`);
+      await assert.rejects(worktreeGit(home, wt, ['add', '-A']), tamperedErr, `${section}: ${line}`);
+      await assert.rejects(fetchBase({ stateDir, home, repo: REPO, baseSha: seed, remote: server.gitUrl('acme/tamper') }), tamperedErr);
+      await assert.rejects(make(3), tamperedErr);
+    }
+    assert.equal(existsSync(marker), false, 'no driver ran');
+    writeFileSync(cfg, clean);
+    await worktreeGit(home, wt, ['status', '--porcelain']);
+    await removeWorktree(home, cache, wt.path);
+  });
+
+  it('refuses borrowed objects and a worktree admin dir that was redirected', async () => {
+    const wt = await make(4);
+    const alt = path.join(cache, 'objects', 'info', 'alternates');
+    writeFileSync(alt, `${path.join(dir, 'elsewhere', 'objects')}\n`);
+    await assert.rejects(worktreeGit(home, wt, ['status']), tamperedErr);
+    rmSync(alt);
+    for (const [file, content] of [['commondir', '../../../other.git'], ['gitdir', path.join(dir, 'x', '.git')], ['config.worktree', '[core]\n\tpager = x\n']] as const) {
+      const f = path.join(wt.gitDir, file);
+      const before = existsSync(f) ? readFileSync(f, 'utf8') : null;
+      writeFileSync(f, content);
+      await assert.rejects(worktreeGit(home, wt, ['status']), tamperedErr, file);
+      if (before === null) rmSync(f);
+      else writeFileSync(f, before);
+    }
+    // A handle whose admin dir is not in this cache.
+    await assert.rejects(worktreeGit(home, { ...wt, gitDir: path.join(dir, 'evil', '.git') }, ['status']), tamperedErr);
+    await worktreeGit(home, wt, ['status', '--porcelain']);
+    await removeWorktree(home, cache, wt.path);
+  });
+});

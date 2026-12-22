@@ -41,8 +41,10 @@ export type GitProtocol = 'https' | 'ssh' | 'git' | 'http';
 export interface GitRunOptions {
   /** Directory Git runs in (a worktree), or omitted with `gitDir`. */
   cwd?: string;
-  /** For bare caches: passed as `--git-dir`. */
+  /** For bare caches and worktree admin dirs: passed as `--git-dir`. */
   gitDir?: string;
+  /** With `gitDir`: passed as `--work-tree` (worktrees never use their AI-writable `.git` file). */
+  workTree?: string;
   /** The fleet Git home (see `ensureGitHome`): HOME and the fleet-only global config. */
   home: string;
   /** Allowed transports for this command (default: https and ssh). */
@@ -56,7 +58,7 @@ export interface GitRunOptions {
   maxOutput?: number;
 }
 
-export type GitErrorCode = 'git_failed' | 'git_timeout' | 'git_output_limit' | 'git_unsafe_arg';
+export type GitErrorCode = 'git_failed' | 'git_timeout' | 'git_output_limit' | 'git_unsafe_arg' | 'git_tampered';
 
 export class GitError extends Error {
   readonly code: GitErrorCode;
@@ -118,7 +120,7 @@ export function gitArgs(opts: GitRunOptions, args: readonly string[]): string[] 
   const protocols = opts.protocols ?? ['https', 'ssh'];
   const c: string[] = [];
   for (const kv of [...SAFE_CONFIG, ...protocols.map((p) => `protocol.${p}.allow=always`), ...(opts.config ?? [])]) c.push('-c', kv);
-  return [...(opts.gitDir ? [`--git-dir=${opts.gitDir}`] : []), ...c, ...args];
+  return [...(opts.gitDir ? [`--git-dir=${opts.gitDir}`] : []), ...(opts.workTree ? [`--work-tree=${opts.workTree}`] : []), ...c, ...args];
 }
 
 /** Run one Git command; resolves with stdout, rejects with a GitError (stderr kept for local logs only). */
