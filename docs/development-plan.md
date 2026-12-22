@@ -51,7 +51,8 @@ Invariants that every milestone keeps:
 | | O8c | **Done** (O8C-1…3, O8C-2b) |
 | | O8e, O8f, O8g, O8h-1 | **Done**: Git dependencies, orchestrator brief, SHA-bound reviews and links, PWA Git state, diff and CI, MVP Git flow e2e |
 | | O8b2 (code) | **Done** (O8B2-1…5 incl. runbook); real users are DG-B2 |
-| | G2-ro, G2 | Owner gates |
+| | G2-ro | **Done 2026-12-22** on real GitHub (read-only). Findings fixed: G2RO-F1 token format, G2RO-F2 → owner attestation (DG-D23B), G2RO-F3 placement re-check (DG-F3). T12 DEFERRED_BY_OWNER; T13 waits for owner approval. Plan and results: plan-g2ro.md |
+| | G2 | Owner gate DG-G2; also needs DG-B2 and O8C-4 (DG-PUB, pre-publish D23 re-check, A-21) |
 | Stats | O9 | Proposal, owner gate DG-O9 |
 | Productization | P1–P3 | **Done** (doctor, service templates and runbook, backup/restore/retention); P4 is DG-P4 |
 
@@ -103,9 +104,10 @@ P1 ─ P2 ─ P3 (independent) ;  P4 push notifications [DG-P4]
 | Docker deploy key | O8C-2b | **Done** |
 | Operations | P1, P2, P3 | **Done** |
 | Follow-ups | O8A-F1, O8A-F2 | **Done** |
-| Real-world gates | G2-ro (DG-G2RO), O8B2-S (DG-B2), G2 (DG-G2) | owner |
+| Real-world gates | G2-ro (DG-G2RO) **done**; O8B2-S (DG-B2), G2 (DG-G2) | owner |
+| Before G2 | O8C-4 pre-publish D23 re-check (A-21) | **NEEDS_OWNER_DECISION (DG-PUB)**: a node API addition |
 
-**Critical path:** O8D-2a → O8D-3 → O8D-4 → O8D-5 → (O8E, O8F, O8D-8 → O8D-9, O8G) → O8H-1 → [DG-G2RO] G2-ro → [DG-B2] O8b2 setup → [DG-G2] G2. O8D-2b/O8D-10 must close before G2-ro, but nothing before it waits on them.
+**Critical path:** O8D-2a → O8D-3 → O8D-4 → O8D-5 → (O8E, O8F, O8D-8 → O8D-9, O8G) → O8H-1 → [DG-G2RO] G2-ro (done) → [DG-PUB] O8C-4 → [DG-B2] O8b2 setup → [DG-G2] G2. O8D-2b/O8D-10 must close before G2-ro, but nothing before it waits on them.
 
 **Order while gates are closed:**
 1. O8D-2a, 3, 4, 5, 6, 7, 8, 9

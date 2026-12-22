@@ -1147,6 +1147,26 @@ All against the fake API.
       - Round 2: the revocation query could rewrite finished tasks; the start drop could mislabel a started session, and was not in a transaction.
       - All fixed with tests.
     - **Not covered (owner to confirm scope):** D23 gates dispatch only. A quota-paused publishing session that auto-resumes, a running session, and an attempt assigned before the gate closed but not yet delivered are not stopped by D23. Scope revocation does cover running and assigned attempts.
+  - **O8C-4 Pre-publish D23 re-check (A-21)**: NEEDS_OWNER_DECISION (DG-PUB, public node API addition). **Blocks G2.**
+    - **Gap:** the node publishes as soon as the last turn is committed (`src/agent/agent.ts` ~572–577, `GitEngine.publish`). It does not ask the Hub, so D23 is checked only at dispatch (A-20), possibly hours earlier.
+    - **Proposed design:**
+      1. **Permit request.** Before every push, the agent calls a new `POST /node/v1/sessions/{id}/publish-permit` with `{repo, branch, headSha}`.
+      2. **Live checks.** The Hub checks:
+         - the attempt is current (fencing, not cancelled);
+         - the task is `publish: branch` and the workspace is `local_committed` at exactly `headSha`;
+         - the scope still holds;
+         - D23, with a **live ruleset check** (`RulesetMonitor.refresh`, attestation file read again), not the cached 5-minute result.
+      3. **Allowed:** a single-use permit bound to session, branch and `headSha`, valid for 60 s, recorded in memory and in the audit.
+      4. **Denied, or the Hub unreachable:** the agent does not push. The Hub sets the task's `wait_reason` (for example `git: publishing paused, main ruleset unverified (attestation_stale:…) (D23)`).
+      5. **Waiting.** The session keeps its local commit and retries the permit with backoff while it is alive. The work is not redone, and no earlier permit is reused.
+      6. **Push claims.** The Hub accepts a `publish_claimed` claim only together with a permit it issued and that has not been used. An unpermitted claim is refused and audited.
+    - **Tests (fake GitHub):**
+      - the permit is denied when D23 closes during a long session, and no branch appears;
+      - a permit is single-use and expires;
+      - an unpermitted push claim is refused;
+      - the Hub being unreachable means no push;
+      - the task publishes once D23 is valid again.
+    - **Open design point for the owner:** where a denied session waits, either alive on the node retrying (simple; it holds a node slot) or ended as `local_committed` with a Hub-driven publish-only step later (frees the node, but adds a new step type).
   - **T14 PASS on re-run (2026-12-22, after `6b24054`):**
     - A waiting attempt on a removed repo stayed queued with the scope reason; the node came online and assigned nothing.
     - New tasks were refused.
