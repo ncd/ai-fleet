@@ -72,9 +72,9 @@ No task may:
 | O8C-2b | Docker read-only deploy key for fetch (D21, `GIT_SSH_COMMAND`) | READY |
 | O8C-3 | Identity guard before push | DONE (`39e59a3`) |
 | O8E-1 | Dependencies by `remote_head_sha` | DONE (`21b3d91`) |
-| O8E-2 | Orchestrator brief and tools for Git | DONE |
-| O8F-1 | SHA-bound review approvals | READY |
-| O8F-2 | Inbox compare / open-PR links | BLOCKED(O8F-1) |
+| O8E-2 | Orchestrator brief and tools for Git | DONE (`865ffa3`) |
+| O8F-1 | SHA-bound review approvals | DONE |
+| O8F-2 | Inbox compare / open-PR links | READY |
 | O8G-1 | PWA Git state on the job page | READY |
 | O8G-2 | Diff and CI from GitHub in the PWA | BLOCKED(O8G-1, O8D-8) |
 | O8H-1 | MVP Git flow end to end (fake GitHub) and live-demo step | BLOCKED(O8E-2, O8F-2, O8D-9) |
@@ -803,11 +803,29 @@ All against the fake API.
 
 ## O8f — Review and merge (D18)
 
-### O8F-1 SHA-bound review approvals — READY
+### O8F-1 SHA-bound review approvals — DONE
 - **Goal:** on `remote_published`, an Inbox approval "review" bound to `remote_head_sha`. Answering it sets `reviewed` and `reviewed_sha`; a branch move makes the review stale (→ `remote_published`).
 - **Tests:** stale on a move; a replayed answer is refused.
+- **Result** (A-14, no schema change):
+  - `Hub.openReviews(tenant)` creates one approval per verified head, requested by `hub:review`, with options `approve-<sha>` and `changes`, linked through the existing `git_workspaces.review_approval_id` (compare-and-set). The verifier calls it after `remote_published`.
+  - `answerApproval`:
+    - checks that a review's bound SHA is still the workspace's `remote_head_sha` in `remote_published`; otherwise the approval is cancelled and the answer refused with `stale_review`;
+    - "approve" → `reviewed` + `reviewed_sha` (compare-and-set), audited as `git.reviewed`;
+    - "changes" → no state change;
+    - a replay → `approval is answered` (unchanged).
+  - `Hub.gitBranchMoved(ws, old, new, containsBase)`, called by `PrCiPoller` when GitHub shows the task branch at another SHA:
+    - the pending review is cancelled and `reviewed_sha` cleared;
+    - → `remote_published` at the new head (base still an ancestor) or `publish_unverified` (`branch_moved`);
+    - a new review is opened;
+    - a deleted branch (404, e.g. after merge) is not a move.
+  - *Evidence:* `test/git-review.test.ts` 3/3 on the full path (node publish → verifier → Inbox):
+    - approve → `reviewed` with the exact SHA, and a replay is refused;
+    - a GitHub push → stale: the old approval is cancelled and unanswerable, and a new one is bound to the new SHA;
+    - "changes" leaves `remote_published`;
+    - an answer after an unseen move → `stale_review`.
+    - Default suite 241/241 ×2; ext 23 + 1 skip.
 
-### O8F-2 Inbox compare / open-PR links — BLOCKED(O8F-1)
+### O8F-2 Inbox compare / open-PR links — READY
 - **Goal:** SHA-bound GitHub URLs (compare `diff_base_sha...remote_head_sha`, open PR) in the approval and the PWA.
 - **Tests:** URL shape; UI check.
 

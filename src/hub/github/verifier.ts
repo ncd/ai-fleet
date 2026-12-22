@@ -83,6 +83,7 @@ export class PushVerifier {
       }
     }
     if (changed) this.hub.schedule();
+    if (sum.published) this.hub.openReviews(tenantId); // O8f-1: ask the owner to review the verified head
     return sum;
   }
 

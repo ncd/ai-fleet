@@ -112,8 +112,11 @@ interface GitWorkspaceRow {
   repo: string; branch: string; base_ref: string; publish: 'none' | 'branch';
   base_sha: string | null; head_sha: string | null; remote_head_sha: string | null; diff_base_sha: string | null;
   state: GitState; verified_at: number | null; last_error: string | null; created_at: number; updated_at: number;
+  review_approval_id: string | null; reviewed_sha: string | null; pr_number: number | null; pr_state: string | null; ci_state: string | null; merge_sha: string | null;
 }
 /** Why a Git task cannot get a session in O8a: nothing resolves base_sha until O8d. */
+/** O8f-1: the requester of Hub-created, SHA-bound review approvals. */
+export const REVIEW_ACTOR = 'hub:review';
 export const GIT_BASE_WAIT = 'git: base commit not resolved — GitHub Read Integration (O8d) not configured';
 interface ApprovalRow {
   id: string; tenant_id: string; job_id: string; task_id: string | null; requested_by: string; question: string; options: string;
@@ -1672,6 +1675,60 @@ export class Hub {
     return `git: waiting for dependency ${d?.key ?? dep.task_id} to be verified on GitHub (now ${dep.state})`;
   }
 
+  /**
+   * O8f-1: one SHA-bound review approval per verified head. For each `remote_published` workspace
+   * without a review for its current head, the Hub asks the owner in the Inbox. Approving marks
+   * exactly that SHA `reviewed`; the owner merges in GitHub (D18). Returns the new approval ids.
+   */
+  openReviews(tenantId: string): string[] {
+    const created: string[] = [];
+    const rows = this.store.all<GitWorkspaceRow>(`SELECT w.* FROM git_workspaces w LEFT JOIN approvals a ON a.id = w.review_approval_id
+      WHERE w.tenant_id = ? AND w.state = 'remote_published' AND w.remote_head_sha IS NOT NULL AND w.review_approval_id IS NULL`, tenantId);
+    for (const w of rows) {
+      const t = this.task(w.task_id);
+      if (!t) continue;
+      const sha = w.remote_head_sha!;
+      const id = randomUUID();
+      const now = Date.now();
+      const options = [
+        { id: `approve-${sha}`, label: `Approve ${sha.slice(0, 12)}`, description: `Marks exactly ${sha} as reviewed. You merge it in GitHub.` },
+        { id: 'changes', label: 'Request changes' },
+      ];
+      const question = `Review "${t.title}" in ${w.repo}: branch ${w.branch}, ${w.diff_base_sha ? `${w.diff_base_sha.slice(0, 12)}…` : ''}${sha.slice(0, 12)}.`;
+      this.store.tx(() => {
+        const r = this.store.run(`UPDATE git_workspaces SET review_approval_id = ? WHERE id = ? AND review_approval_id IS NULL AND state = 'remote_published' AND remote_head_sha = ?`, id, w.id, sha);
+        if (Number(r.changes) !== 1) return;
+        this.store.run(`INSERT INTO approvals (id, tenant_id, job_id, task_id, requested_by, question, options, multi, allow_text, status, created_at, expires_at)
+          VALUES (?,?,?,?,?,?,?,0,1,'pending',?,?)`, id, tenantId, w.job_id, w.task_id, REVIEW_ACTOR, question, JSON.stringify(options), now, now + 30 * 86_400_000);
+        this.audit(tenantId, 'hub', 'git.review_requested', w.task_id, { approvalId: id, sha });
+        created.push(id);
+      });
+    }
+    return created;
+  }
+
+  /**
+   * O8f-1: GitHub shows the task branch at a new SHA (someone pushed to it). A review of the old SHA
+   * is stale: it is cancelled, and the workspace returns to `remote_published` at the new head when
+   * that head still contains the base, else to `publish_unverified`. Compare-and-set on the old head.
+   */
+  gitBranchMoved(wsId: string, oldSha: string, newSha: string, containsBase: boolean): boolean {
+    return this.store.tx(() => {
+      const w = this.store.get<GitWorkspaceRow>('SELECT * FROM git_workspaces WHERE id = ?', wsId);
+      if (!w || !['remote_published', 'reviewed'].includes(w.state) || w.remote_head_sha !== oldSha || !isSha(newSha)) return false;
+      const state = containsBase ? 'remote_published' : 'publish_unverified';
+      this.store.run(`UPDATE git_workspaces SET state = ?, remote_head_sha = ?, reviewed_sha = NULL, review_approval_id = NULL, last_error = ?, updated_at = ? WHERE id = ? AND remote_head_sha = ?`,
+        state, containsBase ? newSha : w.remote_head_sha, containsBase ? null : 'branch_moved', Date.now(), w.id, oldSha);
+      if (w.review_approval_id) {
+        this.store.run(`UPDATE approvals SET status = 'cancelled', answered_at = ? WHERE id = ? AND status = 'pending'`, Date.now(), w.review_approval_id);
+        this.bus.emit(`approval:${w.review_approval_id}`);
+      }
+      this.audit(w.tenant_id, 'hub:github', 'git.branch_moved', w.task_id, { from: oldSha, to: newSha, state });
+      queueMicrotask(() => this.bus.emit('task'));
+      return true;
+    });
+  }
+
   /** I3: re-evaluate direct dependents when a task finishes (cascades through cancelTaskRow). */
   private onTaskFinished(taskId: string): void {
     const t = this.task(taskId)!;
@@ -2099,6 +2156,15 @@ export class Hub {
     requireOwner(ctx);
     const a = this.approvalFor(ctx, String(args.approvalId));
     if (a.status !== 'pending') throw new ToolError('invalid_state', `approval is ${a.status}`);
+    // O8f-1: a review is bound to one exact SHA; once the branch moved it can no longer be answered.
+    const review = a.requested_by === REVIEW_ACTOR ? this.store.get<GitWorkspaceRow>('SELECT * FROM git_workspaces WHERE review_approval_id = ?', a.id) : undefined;
+    const bound = a.requested_by === REVIEW_ACTOR ? (JSON.parse(a.options) as { id: string }[]).find((o) => o.id.startsWith('approve-'))?.id.slice(8) : undefined;
+    if (a.requested_by === REVIEW_ACTOR && (!review || review.state !== 'remote_published' || review.remote_head_sha !== bound)) {
+      this.store.run(`UPDATE approvals SET status = 'cancelled', answered_at = ? WHERE id = ? AND status = 'pending'`, Date.now(), a.id);
+      this.audit(ctx.tenantId, actorOf(ctx), 'git.review_stale', a.id, { boundSha: bound ?? null, now: review?.remote_head_sha ?? null });
+      this.bus.emit(`approval:${a.id}`);
+      throw new ToolError('invalid_state', 'stale_review: the branch moved since this review was requested');
+    }
     const options = JSON.parse(a.options) as { id: string }[];
     const choices = args.choices === undefined ? [] : Array.isArray(args.choices) ? [...new Set(args.choices.map(String))] : null;
     if (!choices || choices.some((c) => !options.some((o) => o.id === c))) throw new ToolError('invalid_spec', 'choices must be ids of the offered options');
@@ -2110,6 +2176,12 @@ export class Hub {
     this.store.run(`UPDATE approvals SET status = 'answered', answer = ?, answered_by = ?, answered_at = ? WHERE id = ? AND status = 'pending'`,
       JSON.stringify({ choices, text: text || null }), ctx.userId, Date.now(), a.id);
     this.audit(ctx.tenantId, actorOf(ctx), 'approval.answer', a.id, { choices: choices.length, text: !!text });
+    if (review && bound && choices.includes(`approve-${bound}`)) {
+      const r = this.store.run(`UPDATE git_workspaces SET state = 'reviewed', reviewed_sha = ?, updated_at = ? WHERE id = ? AND state = 'remote_published' AND remote_head_sha = ? AND review_approval_id = ?`,
+        bound, Date.now(), review.id, bound, a.id);
+      if (Number(r.changes) === 1) this.audit(ctx.tenantId, actorOf(ctx), 'git.reviewed', review.task_id, { sha: bound });
+      queueMicrotask(() => this.bus.emit('task'));
+    }
     this.bus.emit(`approval:${a.id}`);
     return this.approvalView(this.approval(a.id)!);
   }
