@@ -1,6 +1,14 @@
 # G2-ro execution plan — first contact with real GitHub, read-only (DG-G2RO)
 
-Status: **approved 2026-12-22** (decisions in §10: probe yes, Mac host node, Orca generates the deploy key). **Not started:** waiting for the owner to confirm this machine may hold the keys. Nothing has been executed against GitHub yet. No repository, GitHub App, key or deploy key exists yet, and the Hub has never connected to GitHub. DG-B2 and DG-G2 stay separate gates. P4 and O9 are outside the MVP.
+Status: **approved 2026-12-22** (decisions in §10: probe yes, Mac host node, Orca generates the deploy key). **Run 1 (2026-12-22), paused on finding G2RO-F1:**
+- Setup done: the keys are installed (§4 paths and modes), `known_hosts` is pinned (Ed25519, fingerprint checked against the docs and `ssh-keyscan`), P-1…P-7 pass. P-6 note: unauthenticated API calls from this egress IP are rate-limited (60/h used up), so `/meta` could not be read; TLS itself verifies.
+- Results:
+  - T1 pass;
+  - T2 pass (granted exactly the six reads, `selected`);
+  - T7 and T9 pass at the transport level (deploy key `ls-remote` gives `main` = `3a73751`; a wrong pinned host key is refused);
+  - T15 pass so far (0 hits in 60 files).
+- Blocked: the Hub rejects GitHub's new installation-token format (G2RO-F1, backlog), so T3–T6, T8, T10, T11 and the Hub part of T7/T9 wait for the owner's decision on the fix.
+- Evidence: `~/.local/share/ai-fleet/g2ro/evidence/`. No repository, GitHub App, key or deploy key exists yet, and the Hub has never connected to GitHub. DG-B2 and DG-G2 stay separate gates. P4 and O9 are outside the MVP.
 
 Scope rule: **no feature work.** G2-ro runs the code and contracts as they are at `39519a1`. The only code it may need is listed in §3 (readiness gaps). Each such item needs its own owner OK.
 

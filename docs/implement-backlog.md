@@ -1090,6 +1090,11 @@ All against the fake API.
     - The output is check results, SHAs, ids and field types only. `--out` writes 0600.
     - *Evidence:* `test/g2ro-probe.test.ts` 5/5 on the fake: pass case; over-wide installation; missing ruleset; tampered grants (write, fewer); guard refusals; CLI fail-closed and pass; no key/JWT/token in any output. Default suite 279/279.
   - **G2RO-R3** Docker deploy key: **decided 2026-12-22: G2-ro runs on a Mac host node.** The Docker path is follow-up G2RO-D: the image has no `openssh-client` and `docker-node.ts` cannot pass a key; fixing that is an isolation change, not approved.
+  - **G2RO-F1** (found by G2-ro, 2026-12-22): **real installation tokens do not match the client's format check.**
+    - GitHub returned a `ghs_` token of 383 characters containing `.`. `GitHubClient.installationToken()` accepts only `^[\w-]{20,255}$`, so every Hub read fails with `malformed: unexpected installation token response` (fail closed). The fake issues old-style tokens, so no test caught it.
+    - The granted permissions were correct: exactly the six reads, `selected`.
+    - Proposed fix: accept `^[A-Za-z0-9_.-]{20,4096}$` (still no whitespace or header-breaking characters). Make the fake issue new-style tokens, and add a client test.
+    - NEEDS_OWNER_DECISION: a product code change during G2-ro. It blocks T3–T6, T8, T10, T11 and the Hub part of T7/T9.
   - **G2RO-H1** (hardening, after G2-ro): limit installation tokens to the job's repositories (`repositories` in the token request). Backlog, not MVP.
 - **O8B2-S** — NEEDS_OWNER_DECISION(DG-B2).
 - **G2** — NEEDS_OWNER_DECISION(DG-G2).
