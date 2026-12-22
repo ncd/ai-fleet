@@ -43,7 +43,8 @@ No task may:
 | O8A-R | Review fixes (fencing, refused claims, CAS, capability filter, baseRef) | DONE (`ba81375`) |
 | O8A-F1 | Precise node scope at `task_create` | READY (low) |
 | O8A-F2 | Migration test on a pre-O8a database | READY (low) |
-| O8B-1 | Safe Git runner | READY |
+| O8B-1 | Safe Git runner | DONE |
+| T-1 | Flaky V3 test: graceful-stop state assertion under load | READY (next) |
 | O8B-2 | Test Git server (daemon + http-backend) | READY |
 | O8B-3 | Bare cache and fetch at an exact SHA | BLOCKED(O8B-1, O8B-2) |
 | O8B-4 | Worktree per task | BLOCKED(O8B-3) |
@@ -104,6 +105,16 @@ No task may:
 
 ---
 
+## Tech debt
+
+### T-1 Flaky V3 test: graceful-stop state assertion — READY (next)
+- **Found:** during O8B-1 verification (2026-12-22), 2 of 6 full default-suite runs failed one case: `test/helpers/durable-suite.ts:161`, "graceful stop really stops". After `stop()` the session state was `disconnected`, not `paused`/`resuming`. The file has been unchanged since O0, and O8B-1 does not touch the agent or the Hub. The first assertion of that case (no work after stop) passed every time.
+- **Goal:** find out whether this is a test timing assumption (the Hub may not have processed the recovery pause under load) or a real ordering bug in graceful stop; fix whichever it is.
+- **Files:** `test/helpers/durable-suite.ts`; possibly `src/agent/agent.ts` (stop) and `src/hub/hub.ts` (`bye`).
+- **AC:** 10 consecutive full runs green, and the case still proves that no work runs after `stop()`.
+- **Tests:** the existing case, with a deterministic wait on the Hub state instead of a fixed sleep (if it is a test issue).
+- **Security/compat:** none.
+
 ## O8b — Node Git engine (plan-o8 16.2.1, 16.13)
 
 Common to all O8b tasks:
@@ -111,7 +122,7 @@ Common to all O8b tasks:
 - No credential.
 - Repo content is treated as untrusted.
 
-### O8B-1 Safe Git runner — READY
+### O8B-1 Safe Git runner — DONE
 - **Goal:** a single function through which the agent runs every Git command, with the 16.2.1 safe configuration.
 - **Files:** `src/agent/git/run.ts` (new), `test/git-engine.test.ts` (new).
 - **Deps:** O8A.
