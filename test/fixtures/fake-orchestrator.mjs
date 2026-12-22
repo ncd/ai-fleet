@@ -3,7 +3,7 @@
 // orchestrating AI towards the Hub: it reads the --mcp-config it was given and calls the Fleet MCP
 // tools with the job-scoped token in that file.
 // Usage (via ClaudeCodeDriver binArgs): node fake-orchestrator.mjs <plan> [--record=<file>] [--hold-ms=N] -- <claude args…>
-//   plans: pipeline | forbidden | hold | approve | checkpoint-hold | takeover | git
+//   plans: pipeline | forbidden | hold | approve | checkpoint-hold | takeover | git | git-chain
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
@@ -174,6 +174,16 @@ if (plan === 'pipeline') {
     git: { repo: 'github.com/acme/not-granted', baseRef: 'main' } });
   say(`inside: ${inside.error ?? inside.git?.state}; outside: ${outside.error ?? 'created'}`);
   finish(`git plan done (${repos.length} repo(s) in the brief)`);
+} else if (plan === 'git-chain') {
+  // O8h-1: two Git tasks on the job's repo; b builds on a's verified head.
+  const repo = (prompt.match(/Git: this job may change these repos only: ([^\n,]+)/)?.[1] ?? '').replace(/\.$/, '');
+  const a = await call('task_create', { jobId, key: 'a', title: 'add a feature', kind: 'execution', git: { repo, baseRef: 'main', publish: 'branch' },
+    spec: { prompt: 'write feature.txt\n<<<\nfeature v1\n>>>\n' } });
+  const b = await call('task_create', { jobId, key: 'b', title: 'document the feature', kind: 'execution', dependsOn: ['a'], git: { repo, baseRef: 'main', publish: 'branch' },
+    spec: { prompt: 'write docs.txt\n<<<\ndocs for the feature\n>>>\nrun python3 -c "print(open(\'feature.txt\').read())"\n' } });
+  const waited = await call('task_wait', { taskIds: [a.id, b.id], mode: 'all', timeoutMs: 30000 });
+  await call('report_publish', { jobId, kind: 'final', title: 'Feature ready for review', body: `Tasks: ${waited.done.map((t) => `${t.key}=${t.status}/${t.git?.state}`).join(', ')}` });
+  finish(`git chain: ${waited.done.map((t) => `${t.key}=${t.status}`).join(', ')}`);
 } else if (plan === 'hold') {
   const until = Date.now() + Number(opt('hold-ms') ?? 60000);
   await call('fleet_capabilities');

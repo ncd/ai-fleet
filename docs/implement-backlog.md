@@ -76,8 +76,9 @@ No task may:
 | O8F-1 | SHA-bound review approvals | DONE (`1ffe8fc`) |
 | O8F-2 | Inbox compare / open-PR links | DONE (`d649e95`) |
 | O8G-1 | PWA Git state on the job page | DONE (`4611e66`) |
-| O8G-2 | Diff and CI from GitHub in the PWA | DONE |
-| O8H-1 | MVP Git flow end to end (fake GitHub) and live-demo step | READY |
+| O8G-2 | Diff and CI from GitHub in the PWA | DONE (`7ee564b`) |
+| O8H-1 | MVP Git flow end to end (fake GitHub) | DONE |
+| O8H-2 | Live demo: Git step on the fake GitHub (headless Chrome) | BLOCKED(O8D-10) |
 | O8B2-1 | AI launcher (run AI CLI as another user) | READY |
 | O8B2-2 | UID self-check, fail closed | BLOCKED(O8B2-1) |
 | O8B2-3 | Worktree permissions for two users | BLOCKED(O8B2-1) |
@@ -876,7 +877,7 @@ All against the fake API.
 
 ## O8h — MVP acceptance
 
-### O8H-1 MVP Git flow end to end — READY
+### O8H-1 MVP Git flow end to end — DONE
 - **Goal:** one test drives the whole MVP Git path against the test Git server and the fake GitHub:
   1. a job with a repo grant;
   2. the orchestrator (scripted fake CLI) creates two dependent Git tasks;
@@ -891,6 +892,25 @@ All against the fake API.
   The PWA job page shows the states (`demo:live` gains a Git step on the fake).
 - **AC:** every transition is evidence-based (a node claim alone never reaches `remote_published`); no real GitHub, credentials or AI.
 - **Tests:** the e2e itself; `demo:live --check` with the new step.
+
+- **Result:** `test/mvp-git-flow.test.ts` (fake orchestrator plan `git-chain`). The flow, end to end:
+  1. Orchestrate with `allowedRepos`.
+  2. A and B (B depends on A, same repo) are created inside the grant.
+  3. A's base is resolved on the fake GitHub, and A commits and publishes on the `coder` node.
+  4. The verifier gives `remote_published`.
+  5. B gets A's verified head and reads A's file.
+  6. B is verified.
+  7. The orchestrator finishes with a report.
+  8. The Inbox review of B carries the SHA-bound compare link; approving it → `reviewed`.
+  9. The owner merges (main fast-forwards, the PR is merged on the fake).
+  10. The merge verifier → `merged` with `merge_sha`.
+
+  A, never reviewed, stays `remote_published`. Every step is in the audit trail: `git.base_resolved`, `git.remote_published`, `git.base_from_dependency`, `git.review_requested`, `git.reviewed`, `git.merged`. The integration schedulers are stood in by a loop (O8D-10 wires the real ones). Default suite 247/247 ×2.
+- **Split:** O8H-2, the `demo:live` Git step. It needs the integration wired in `hub main` (O8D-10), so it is BLOCKED behind DG-KEY.
+
+### O8H-2 Live demo Git step — BLOCKED(O8D-10)
+- **Goal:** `demo:live` gains a step that runs the O8H-1 flow against a fake GitHub started by the demo, and checks the job page (Git line, links, Diff & CI panel) in headless Chrome.
+- **AC:** `demo:live --check` passes with the new step; no real GitHub, credentials or AI.
 
 ## O8b2 — OS-user isolation (D19)
 
