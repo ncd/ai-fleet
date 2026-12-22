@@ -45,8 +45,8 @@ No task may:
 | O8A-F2 | Migration test on a pre-O8a database | READY (low) |
 | O8B-1 | Safe Git runner | DONE (`b454554`) |
 | T-1 | Flaky V3 test: graceful-stop state assertion under load | DONE (`e3224f3`) |
-| T-2 | Flaky O4 test: CLI cancel delayed by endpoint antivirus | READY |
-| O8B-2 | Test Git server (daemon + http-backend) | DONE |
+| T-2 | Flaky O4 test: CLI cancel delayed by endpoint antivirus | DONE |
+| O8B-2 | Test Git server (daemon + http-backend) | DONE (`22c8ac6`) |
 | O8B-3 | Bare cache and fetch at an exact SHA | READY |
 | O8B-4 | Worktree per task | BLOCKED(O8B-3) |
 | O8B-5 | Secret scan and commit checks | READY |
@@ -122,7 +122,7 @@ No task may:
   - *Evidence:* 10 consecutive full runs, 163/163 each.
   - *Follow-up:* P1 `doctor` warns when `FLEET_NODE_TIMEOUT_MS` < 10 s.
 
-### T-2 Flaky O4 test: CLI cancel delayed by endpoint antivirus — READY
+### T-2 Flaky O4 test: CLI cancel delayed by endpoint antivirus — DONE
 - **Found:** during O8B-2 verification (2026-12-22), the full default suite failed `test/orchestrator.test.ts`, "only the assigned node gets a token…", with `timeout waiting for: cli stopped`. Alone, the case fails about 1 run in 20–30. Unrelated to O8B-2 (no shared files).
 - **Root cause (instrumented, reverted):**
   - The fake orchestrator's synchronous `readFileSync` of the freshly written `--mcp-config` file blocked for 5.9–10.8 s. The event loop did not run, so the SIGINT the agent sent ~160 ms after spawn was handled only after the read returned.
@@ -133,6 +133,7 @@ No task may:
 - **Files:** `test/orchestrator.test.ts`.
 - **AC:** the cancel wait tolerates a delayed CLI start; 30 runs of the case alone green; full suite green.
 - **Security/compat:** test only.
+- **Result:** the `cli stopped` wait allows 30 s, with a comment on why. *Evidence:* the case alone 30/30; full default suite 165/165 three times in a row; ext 23 + 1 skip.
 - **Follow-up:** the real CLI on a managed host can be delayed the same way at startup. Cancel still works, because SIGINT stays pending until the CLI handles it. Worth a line in the operations doc (P3).
 
 ## O8b — Node Git engine (plan-o8 16.2.1, 16.13)

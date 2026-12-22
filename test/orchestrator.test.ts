@@ -219,7 +219,10 @@ describe('orchestrator token delivery (O4)', () => {
 
       await f.owner.call('job_cancel', { jobId: job.id });
       await waitTask(f, orchestrator.id, ['cancelled']);
-      await f.waitFor(async () => (await f.owner.call('task_get', { taskId: orchestrator.id })).session.state === 'cancelled', 'cli stopped');
+      // The CLI may still be starting when the cancel lands. On hosts with on-access antivirus
+      // scanning, its first read of the fresh --mcp-config file can block for seconds; the SIGINT
+      // stays pending until then (T-2). Allow for that instead of racing the scanner.
+      await f.waitFor(async () => (await f.owner.call('task_get', { taskId: orchestrator.id })).session.state === 'cancelled', 'cli stopped', 30_000);
       assert.deepEqual(f.hub.store.all(`SELECT hash FROM tokens WHERE kind = 'job' AND subject_id = ? AND revoked = 0`, job.id), []);
       assert.equal((await ask(f.agent('ai').opts.token, running.session.id)).status, 404, 'no token after the session ended');
     } finally {
