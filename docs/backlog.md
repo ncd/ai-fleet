@@ -1,5 +1,7 @@
 # 7. MVP-first Implementation Backlog
 
+> **Superseded as a plan** (2026-12-22): the current roadmap is [development-plan.md](development-plan.md) and the task backlog is [implement-backlog.md](implement-backlog.md). This file is kept as the original product intent.
+
 Each milestone ends in something **usable**, and each is about 1–2 weeks of
 part-time work for one developer. Stories are sized S/M/L. "DoD" = definition
 of done.

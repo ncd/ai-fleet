@@ -1,0 +1,56 @@
+# Decision log — AI Fleet
+
+Status: living document. Roadmap: [development-plan.md](development-plan.md) · tasks: [implement-backlog.md](implement-backlog.md).
+Frozen decisions are listed by reference to the document that holds their full text. **Do not change them without an owner decision.**
+
+## 1. Frozen decisions (owner-approved)
+
+| Area | Decisions | Source |
+|---|---|---|
+| Direction | Mode A only (subscription login stays on the node). Mode B disabled behind `FLEET_EXT_HUB_API`, code kept dormant. The orchestrator is an existing AI CLI (Claude Code) driving the fleet through the Fleet MCP. Execution is capability-based, including non-AI nodes. | proposal-orchestrator.md 15.1, 15.00, 15.0 |
+| Invariants | I1 task status from the current attempt; I2 one live attempt per task; I3 failure propagation; I4 artifact isolation (an id is never a credential); I5 built-in local account runs execution only | proposal-orchestrator.md 15.10 |
+| Tokens | Job-scoped orchestrator tokens, minted per turn, revoked on stop/handover; owner tokens and provider credentials never reach an AI session | proposal-orchestrator.md 15.7, O3/O4/O6 |
+| Orchestrator lockdown | `--tools ""`, `dontAsk`, no slash commands, project/local settings only, managed instructions only, fail-closed tool guard at `init` | proposal-orchestrator.md 15.15–15.17 |
+| Git workspaces | D1–D25 (GitHub is the source of truth; worktree per task; `fleet/<job>/<task>`; Hub holds no Git credential and never writes to GitHub; read-only App incl. Administration: read; ruleset fails closed; D24 identity; D25 cadence; D19 two macOS users before write; D20 single-repo PAT; D21 Docker read-only deploy key; D22 Stats separate) | plan-o8-git-workspaces.md 16.1 |
+| O8a | O8a-1…O8a-6 (explicit job repo grant; Hub-built branch; full transition guard; `github_integration` schema-only; nullable `base_sha`, no dispatch without it; SHA-1 and SHA-256) and the review fixes (attempt fencing, refused claims never stored, CAS, capability filtering, strict `baseRef`) | plan-o8a.md §0, §0a |
+| Safety rules | No real AI CLI run or quota use without per-run approval. No push or merge. No credentials created or used without permission. `~/.claude` work profile never used (personal profile `~/.claude-personal`). | owner instructions |
+
+## 2. Implementation decisions and assumptions (made autonomously)
+
+Each entry is reversible and inside the frozen contracts. A-numbers are stable.
+
+| # | Decision / assumption | Why | Revisit if |
+|---|---|---|---|
+| A-1 | **Branches:** one branch per milestone, stacked on the previous one (`feat/o8b-git-engine` from `feat/interaction-prototype`, then `feat/o8d-…`, …). One commit per backlog task. Nothing is merged; the owner decides how to land them (DG-REL). | Owner rule: a fitting branch per task, never `main`; stacking keeps history reviewable | The owner prefers one long branch |
+| A-2 | **Test transports:** Git integration tests use a local `git daemon` (fetch) and a small Node HTTP server wrapping `git http-backend` (push with Basic auth from a canary credential). No `file://`: `protocol.file.allow=never` stays on, as in production. | plan-o8 16.10; tests exercise the real safe config | — |
+| A-3 | **Remote URL:** the node derives `https://github.com/<owner>/<name>.git` from the canonical repo id. Local policy may set a `remote` override per repo (local only, never reported to the Hub) for tests and for SSH deploy keys (Docker). | Capabilities must never contain URLs (O8a); tests need local transports | — |
+| A-4 | **Commit granularity:** the agent commits after every completed turn that changed files (interactive sessions get one commit per turn). Empty turns make no commit. | plan-o8 16.2.1 "commit after the turn"; the O8a chain accepts successive commits | — |
+| A-5 | **Retry on a published branch:** a new attempt starts from `base_sha` (O8a fencing). If the branch already exists on the remote with commits that are not ancestors, the non-force push is refused and the task fails with `publish_conflict`; the owner decides (cancel, or a new task). No automatic force push. | D3 forbids force push; safest default | The owner wants per-attempt branches |
+| A-6 | **App private key configuration (O8d):** set only from the Hub host by a CLI command that reads a PEM file (`fleet-hub github-app set --key-file`), encrypted with the existing master key. Never through MCP, the PWA or the network. | D12: the key lives only in the Hub; smallest exposure | — |
+| A-7 | **Secret scan (O8b):** a fixed pattern set (GitHub tokens/PATs, AWS keys, private-key blocks, Slack, Anthropic/OpenAI-style keys, generic `password=` assignments with long values) plus per-file and total size limits. Matches block the commit; the event carries only a code and a file count, never the match. | TG10; no new dependency | A real scanner is approved |
+| A-8 | **Docker image:** add `git` (Debian package) to the node-agent image for O8b. Docker nodes stay `read` (D21). | Needed for the Docker e2e in plan-o8 16.10 | — |
+| A-9 | **O8a follow-ups** (MINOR-1 precise node scope at `task_create`; MINOR-7 pre-O8a database test) are low-priority backlog items. They are not safety issues. | Owner instruction (O8a review) | — |
+| A-10 | **Placement-time revocation policy (O8d-6):** when the job grant or the installation stops covering a repo, queued attempts wait, and running attempts are cancelled; their later claims are refused by the fencing. The owner sees the reason. | MINOR-2; fail closed | The owner prefers letting running attempts finish locally |
+
+## 3. Owner decision gates
+
+The work pauses at these points. Each entry lists the decision needed, its impact and the recommendation.
+
+| Gate | Decision needed | Impact | Recommendation | State |
+|---|---|---|---|---|
+| **DG-G2RO** | Create a dedicated test repo, the read-only GitHub App (Metadata, Contents, Pull requests, Checks, Commit statuses, Administration: read) installed only on it, and a read-only deploy key; approve a read-only run | First real GitHub contact; validates API assumptions (16.15 item 7) | Approve after O8d is done | Not yet reachable |
+| **DG-B2** | Create the macOS users `fleet-node` / `fleet-ai`, the group and the narrow sudo rule (runbook from O8b2) | System change on the owner's Mac | Do it after the O8b2 code and runbook are reviewed | Not yet reachable |
+| **DG-G2** | Create the single-repo fine-grained PAT (D20) and approve the write-enabled run | Writes to GitHub; uses quota | Only after G2-ro and DG-B2 pass and the ruleset is verified (D23) | Not yet reachable |
+| **DG-AI** | Any real AI CLI run (Claude Code on the subscription) | Consumes quota | Per run, with a stated budget | Closed |
+| **DG-O9** | Approve the O9 Stats proposal (metrics, levels, no transcripts) | Adds a feature track | Approve V1/V2 metrics now, V3 after O8d | Open, not blocking |
+| **DG-P4** | Enable Web Push to external push services (Apple/Google) | Outward-facing traffic; a VAPID key on the Hub | Implement against a fake endpoint first; enable later | Not yet reachable |
+| **DG-REL** | Push branches, merge to `main`, deploy | Irreversible or outward-facing | Owner-driven | Closed |
+
+## 4. Resolved questions log
+
+| Date | Question | Resolution |
+|---|---|---|
+| 2026-12-21 | O8 A1–A3 | D23–D25 |
+| 2026-12-21 | O8a Q1–Q5 | plan-o8a.md §6 |
+| 2026-12-22 | O8a review (`b85bcba`) | APPROVE_WITH_CHANGES; fixed in `ba81375` (plan-o8a.md §0a) |
+| 2026-12-22 | Workflow | Autonomous milestone execution with decision gates (development-plan.md §7) |

@@ -1,0 +1,118 @@
+# Development plan — AI Fleet (roadmap to a complete product)
+
+Status: **living document**, updated after every task. Last update: 2026-12-22.
+Detailed tasks: [implement-backlog.md](implement-backlog.md) · decisions and owner gates: [decision-log.md](decision-log.md).
+This plan does not repeat finished designs. It points to them: [proposal-orchestrator.md](proposal-orchestrator.md) (O0–O7, G1), [plan-o8-git-workspaces.md](plan-o8-git-workspaces.md) (O8, D1–D25), [plan-o8a.md](plan-o8a.md) (O8a as built), [plan-o9-stats.md](plan-o9-stats.md) (O9 proposal), [sprint-mvp-validation.md](sprint-mvp-validation.md) (V0–V6, R1–R6).
+The original M0–M8 backlog in [backlog.md](backlog.md) is **superseded** as a plan. Its product goals are kept, but the architecture changed (Hub on SQLite + HTTP long-poll, Native Agent, Fleet MCP, an AI CLI as orchestrator).
+
+## 1. Product definition (what "complete" means)
+
+AI Fleet is the control plane for the owner's own machines, the AI CLIs logged in on them, and the work they do.
+
+The product is complete when the owner can do all of the following:
+1. **Hand a goal to the fleet.** Click **Orchestrate**. An existing AI CLI (Claude Code on the owner's subscription) plans the work and dispatches tasks through the Fleet MCP to capable nodes (AI and non-AI). *(Done: O0–O7, G1.)*
+2. **Get code changes through GitHub.** Each task works in its own worktree from a verified base SHA. The node commits and publishes `fleet/<job>/<task>`. The Hub verifies that state on GitHub. The owner reviews and merges in GitHub, and the Hub verifies the merge. *(O8a–O8g, G2-ro, G2.)*
+3. **Follow and steer everything from the phone.** The LIVE PWA shows jobs, nodes, attempts, Git state, approvals and reports, plus notifications for approvals and finished jobs. *(Mostly done: O7, O8.0; Git state in O8g; push notifications in P4.)*
+4. **See verified statistics** from Hub records, CLI-reported usage and GitHub, never from transcripts. *(O9, gated.)*
+5. **Run it as personal infrastructure.** The Hub runs as a service on a private network (Tailscale). There are backups, a health check, and runbooks for setup, rotation and recovery. *(P track.)*
+
+**Out of scope** (owner decisions): Mode B (Hub-owned API keys; dormant), multi-user teams, billing, Codex (later), Hub write access to GitHub.
+
+## 2. Architecture (as built, with O8 additions)
+
+```
+ PWA (LIVE, /app)  ──HTTPS (tailnet)──▶  Hub (Node 26, SQLite WAL)
+ Orchestrator CLI  ──Fleet MCP (job token)──▶  │ tasks · jobs · sessions · approvals · reports
+                                               │ git_workspaces · verifier (O8d) · GitHub Read Integration (read-only App)
+ Native Agents  ◀──HTTP long-poll (node token)─┘
+  │ local policy (agents, roots, commands, git.repos) — the Hub cannot change it
+  │ drivers: claude-code (subscription login on the node), script-runner, scripted
+  │ Git engine (O8b): bare cache, worktree per task, safe config, commit after the turn, secret scan
+  └ publish (O8c): fleet/<job>/<task> only, node credential, refspec guard
+```
+
+Invariants that every milestone keeps:
+- **I1–I5** (proposal-orchestrator.md 15.10): task status derived from the current attempt; one live attempt per task; failure propagation; artifact isolation; the built-in local account runs execution only.
+- **Credentials:** the Hub holds no Git or provider login credentials. The only exceptions are the read-only App key (O8d, D12) and the dormant Mode B.
+- **The node has the final say:** its local policy is enforced on the node.
+- **Claims vs evidence:** node Git claims are never trusted as remote state (D15). Verified states come only from GitHub evidence (D25).
+
+## 3. Status (2026-12-22)
+
+| Track | Milestones | State |
+|---|---|---|
+| Validation | V0–V5, spike #1 | Done (V6 spike #2 superseded by G1) |
+| Interaction prototype | R1–R6, U1–U2 | Done (Docker node, LIVE PWA, 7-step demo) |
+| Orchestration | O0–O7, G1 | Done and accepted (G1 real run 13/13) |
+| Git workspaces | O8.0 | Done and accepted |
+| | O8a | **Done** (`b85bcba` + review fixes `ba81375`); owner review of the fixes pending, non-blocking |
+| | O8b → O8g, O8b2 | Planned (backlog) |
+| | G2-ro, G2 | Owner gates |
+| Stats | O9 | Proposal, owner gate DG-O9 |
+| Productization | P1–P5 | Planned (backlog) |
+
+Evidence baseline at `ba81375`: typecheck clean; default suite 155/155; `test:ext` 23 pass + 1 skip; Docker e2e 6/6; `demo:live --check` 7/7.
+
+## 4. Milestones and dependencies
+
+```
+O8a ─┬─▶ O8b ──▶ O8c ──┐
+     │    └─▶ O8b2 (code) ──────────────┐
+     └─▶ O8d ─────────┼─▶ O8e ──▶ O8f ──▶ O8g ──▶ [DG-G2RO] G2-ro ──▶ [DG-B2] O8b2 setup ──▶ [DG-G2] G2
+                      │
+O9 (V1/V2 metrics) ◀── [DG-O9] ;  O9 (V3 GitHub metrics) needs O8d
+P1 ─ P2 ─ P3 (independent) ;  P4 push notifications [DG-P4]
+```
+
+| Milestone | Goal | Depends on | Acceptance (summary; details in the backlog and plan-o8 16.13) |
+|---|---|---|---|
+| **O8b** Node Git engine | Worktree per task at `base_sha`, safe Git, commit after the turn, secret scan | O8a | Real `git` over a local `git daemon`. Hooks, filters, fsmonitor and `file://` never run. Commit with the D24 identity gives `local_committed`, accepted by the O8a guard. A planted secret blocks the commit. The AI env has no Git credential (canary). |
+| **O8b2** OS-user isolation | AI CLI runs as `fleet-ai` through a fixed launcher; UID self-check fails closed | O8b | Code and tests with a fake launcher. Real macOS users are set up by the owner (DG-B2). |
+| **O8c** Publish | Push only `refs/heads/fleet/<job>/<task>` with the node's credential | O8b | Refspec guard (no force, no tags, no other refs). Identity guard. Read-only nodes never push. Push claim gives `publish_claimed` only. Credential canary never leaves the Git subprocess. |
+| **O8d** GitHub Read Integration | Read-only App auth, `base_sha` resolution, verifier, ruleset check, PR/CI polling | O8a | Fake GitHub API only. Evidence rule, D25 schedule on a fake clock, D23 ruleset cases (16.14), placement-time scope re-check (MINOR-2). |
+| **O8e** Git dependencies and orchestrator | Dependent base = dependency `remote_head_sha`; brief and tools carry Git | O8c, O8d | A `local_committed` dependency blocks its dependents. No artifact is used as a Git transport. |
+| **O8f** Review and merge | SHA-bound review approvals; Inbox compare/PR links; `merged` from evidence | O8d (O8e for full flow) | Stale review when the branch moves; merge only with `reviewed_sha` contained. |
+| **O8g** PWA Git state | Job page shows repo, branch, verified state, diff and CI from GitHub | O8d, O8f | Headless Chrome checks. |
+| **G2-ro** | Real GitHub, read-only | O8a–O8d + **DG-G2RO** | plan-o8 16.13 |
+| **G2** | Real GitHub, write-enabled | O8a–O8g, O8b2 setup + **DG-G2** | plan-o8 16.13 |
+| **O9** Stats | Verified-source statistics in the PWA | **DG-O9**; V3 needs O8d | plan-o9-stats.md |
+| **P1** Hub doctor | Bind-address safety, tailnet URL, config checks | — | A public or `0.0.0.0` bind is flagged (unit test). |
+| **P2** Service runbook | launchd/systemd units and setup runbook | P1 | Files and docs only. Installing them on a machine is the owner's step. |
+| **P3** Backup and retention | Online SQLite backup, restore check, event retention | — | Restore test. Retention never deletes evidence of open jobs. |
+| **P4** Push notifications | Web Push for approvals and finished jobs | **DG-P4** | Fake push endpoint in tests. No real push service before approval. |
+
+## 5. Critical path
+
+**O8b → O8c → O8e → O8f → O8g → G2-ro → O8b2 setup → G2**, with **O8d** feeding O8e/O8f/O8g and parallel to O8b/O8c.
+
+Implementation order while gates are closed (no owner action needed):
+1. O8b (all tasks)
+2. O8d-1…O8d-5
+3. O8c
+4. O8d-6…O8d-9
+5. O8e
+6. O8f
+7. O8g
+8. O8b2 code
+9. P1, P3, P2
+10. O8a follow-ups (any time)
+
+Everything above runs against local bare repos, a fake GitHub API and the scripted driver: no real GitHub, no credentials, no quota.
+
+## 6. Decision gates (owner)
+
+The register is in [decision-log.md §3](decision-log.md#3-owner-decision-gates).
+- **DG-G2RO:** real GitHub, read-only (test repo, read-only App, deploy key).
+- **DG-B2:** create the macOS users and the sudo rule on the real Mac.
+- **DG-G2:** write-enabled run with the PAT.
+- **DG-O9:** approve the O9 proposal.
+- **DG-P4:** enable Web Push to external push services.
+- **DG-AI:** any real AI CLI run.
+- **DG-REL:** push, merge or release.
+
+## 7. Working agreement (autonomous mode)
+
+- Tasks are taken from [implement-backlog.md](implement-backlog.md) in dependency order. One focused commit per task, on the milestone branch (decision-log A-1). Never on `main`; no push or merge.
+- Each task is done only with evidence: typecheck, the default suite, the task's own tests, and `test:ext` / Docker e2e / live demo when the task touches their area. Then a self-review of the diff for security and compatibility. Findings are fixed before the task is marked DONE.
+- After every task: update the backlog status and this plan's §3, then report the commit, files, tests, findings and next task.
+- Work pauses only at a decision gate, or when no safe work is left.

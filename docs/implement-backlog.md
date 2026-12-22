@@ -1,0 +1,478 @@
+# Implement backlog — AI Fleet
+
+Status: living document. Roadmap: [development-plan.md](development-plan.md) · decisions: [decision-log.md](decision-log.md).
+
+Each task is sized for one implement → test → review pass and lands as one commit on its milestone branch (A-1).
+
+**States:**
+- `READY`: dependencies are done.
+- `BLOCKED(x)`: waits for x.
+- `GATE(x)`: needs an owner decision.
+- `IN_PROGRESS`
+- `DONE (sha)`
+
+**Fields per task:**
+- **Goal**
+- **Files**
+- **Deps**
+- **AC**: acceptance criteria
+- **Tests**
+- **Security/compat**
+- **Done when**: everything in **Common DoD** below, plus anything listed on the task.
+
+**Common DoD (every task):**
+- typecheck clean;
+- default suite green;
+- the task's tests green;
+- `test:ext`, Docker e2e and `demo:live --check` green when the task touches their area;
+- self-review of the diff (security, compatibility, frozen contracts);
+- docs updated;
+- backlog state updated.
+
+No task may:
+- contact real GitHub;
+- create or use real credentials;
+- run a real AI CLI;
+- push or merge.
+
+## Summary
+
+| ID | Title | State |
+|---|---|---|
+| O8A | Contracts, schema, scope checks | DONE (`b85bcba`) |
+| O8A-R | Review fixes (fencing, refused claims, CAS, capability filter, baseRef) | DONE (`ba81375`) |
+| O8A-F1 | Precise node scope at `task_create` | READY (low) |
+| O8A-F2 | Migration test on a pre-O8a database | READY (low) |
+| O8B-1 | Safe Git runner | READY |
+| O8B-2 | Test Git server (daemon + http-backend) | READY |
+| O8B-3 | Bare cache and fetch at an exact SHA | BLOCKED(O8B-1, O8B-2) |
+| O8B-4 | Worktree per task | BLOCKED(O8B-3) |
+| O8B-5 | Secret scan and commit checks | BLOCKED(O8B-1) |
+| O8B-6 | Commit after the turn (D24 identity) | BLOCKED(O8B-4, O8B-5) |
+| O8B-7 | Session wiring: Git sessions end to end on a node | BLOCKED(O8B-6) |
+| O8B-8 | Docker node with Git (read-only) | BLOCKED(O8B-7) |
+| O8D-1 | Fake GitHub API (test support) | READY |
+| O8D-2 | App auth (JWT → installation token) and key storage | BLOCKED(O8D-1) |
+| O8D-3 | Installation repo refresh | BLOCKED(O8D-2) |
+| O8D-4 | `base_sha` resolution | BLOCKED(O8D-3) |
+| O8D-5 | Push verifier (D25) | BLOCKED(O8D-4, O8C-1) |
+| O8D-6 | Placement-time scope re-check and revocation | BLOCKED(O8D-3) |
+| O8D-7 | Ruleset verification (D23) | BLOCKED(O8D-2) |
+| O8D-8 | PR and CI polling | BLOCKED(O8D-5) |
+| O8D-9 | Merge verification | BLOCKED(O8D-8) |
+| O8C-1 | Refspec guard and push | BLOCKED(O8B-7) |
+| O8C-2 | Fleet credential helper and canary | BLOCKED(O8C-1) |
+| O8C-3 | Identity guard before push | BLOCKED(O8C-1) |
+| O8E-1 | Dependencies by `remote_head_sha` | BLOCKED(O8D-5) |
+| O8E-2 | Orchestrator brief and tools for Git | BLOCKED(O8E-1) |
+| O8F-1 | SHA-bound review approvals | BLOCKED(O8D-5) |
+| O8F-2 | Inbox compare / open-PR links | BLOCKED(O8F-1) |
+| O8G-1 | PWA Git state on the job page | BLOCKED(O8D-5) |
+| O8G-2 | Diff and CI from GitHub in the PWA | BLOCKED(O8G-1, O8D-8) |
+| O8B2-1 | AI launcher (run AI CLI as another user) | BLOCKED(O8B-7) |
+| O8B2-2 | UID self-check, fail closed | BLOCKED(O8B2-1) |
+| O8B2-3 | Worktree permissions for two users | BLOCKED(O8B2-1) |
+| O8B2-4 | Setup and rotation runbook | BLOCKED(O8B2-3) |
+| G2-RO | Real GitHub, read-only | GATE(DG-G2RO) |
+| O8B2-S | Real macOS users on the Mac | GATE(DG-B2) |
+| G2 | Real GitHub, write-enabled | GATE(DG-G2) |
+| O9-1…4 | Stats | GATE(DG-O9) |
+| P1 | Hub doctor | READY |
+| P2 | Service units and runbook | BLOCKED(P1) |
+| P3 | Backup, restore and retention | READY |
+| P4 | Web Push notifications | GATE(DG-P4) |
+
+---
+
+## O8A follow-ups
+
+### O8A-F1 Precise node scope at `task_create` — READY (low)
+- **Goal:** the node scope used at `task_create` is limited to the nodes that could actually take the task, instead of every node in the tenant (O8a MINOR-1): respect the pin, the grant's `allowedNodeIds` and `requires.nodeIds`; offline nodes still count.
+- **Files:** `src/hub/hub.ts` (`nodeRepos`, `gitScopeGap`); `test/git-contracts.test.ts`.
+- **Deps:** —
+- **AC:** a repo allowed only on a node that the pin or grant excludes is refused with `node allowlist`.
+- **Tests:** a pinned node without the repo while another node has it → refused; a token with `allowedNodeIds` excluding the only Git node → refused.
+- **Security/compat:** stricter only; no API change.
+
+### O8A-F2 Migration test on a pre-O8a database — READY (low)
+- **Goal:** prove that the additive migration works on a database created by the pre-O8a schema, with data in it (MINOR-7).
+- **Files:** `test/git-contracts.test.ts` (embedded fixture SQL copied from the `eef5ac5` schema).
+- **Deps:** —
+- **AC:** opening the old database adds both tables; existing jobs, tasks and tokens are unchanged.
+- **Tests:** as in the AC.
+- **Security/compat:** test only.
+
+---
+
+## O8b — Node Git engine (plan-o8 16.2.1, 16.13)
+
+Common to all O8b tasks:
+- No network: only local transports (A-2).
+- No credential.
+- Repo content is treated as untrusted.
+
+### O8B-1 Safe Git runner — READY
+- **Goal:** a single function through which the agent runs every Git command, with the 16.2.1 safe configuration.
+- **Files:** `src/agent/git/run.ts` (new), `test/git-engine.test.ts` (new).
+- **Deps:** O8A.
+- **AC:**
+  - `execFile('git', args)` without a shell.
+  - Always passes `-c core.hooksPath=/dev/null -c protocol.file.allow=never -c protocol.ext.allow=never -c core.fsmonitor=false -c submodule.recurse=false -c commit.gpgsign=false -c tag.gpgsign=false`.
+  - Only agent-owned config is read: `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=<fleet-only file>`, and the bare cache's own config (written by the agent; Git never fetches config from a remote). So `filter.*`, `diff.*.textconv` and `merge.*.driver` are never defined, and a repo's `.gitattributes` naming them stays inert. `GIT_ATTR_NOSYSTEM=1`, `core.attributesFile=/dev/null`.
+  - Env is an allowlist (`PATH`, `HOME`=fleet home, `LANG`) plus `GIT_TERMINAL_PROMPT=0`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL`, `GIT_ATTR_NOSYSTEM=1`. Never `SSH_AUTH_SOCK`, `GIT_ASKPASS` or tokens.
+  - Arguments are validated: refs and paths come after `--` where Git supports it; no argument starting with `-` from untrusted input.
+  - Timeout and output cap; errors carry a code, never raw output with secrets.
+- **Tests:**
+  - a repo with a `post-checkout` hook and `core.hooksPath` in its config: the hook never runs (marker file absent);
+  - `.gitattributes` with a `filter` whose driver writes a marker: no marker after checkout;
+  - a user global config with an `alias`/`credential.helper`: ignored;
+  - an `ext::` and `file://` URL: refused;
+  - env of the child has no `SSH_AUTH_SOCK`/`GH_TOKEN` (canary).
+- **Security/compat:** new module; no behaviour change for non-Git sessions.
+
+### O8B-2 Test Git server — READY
+- **Goal:** test support for real Git transports with no network: `git daemon` for fetch, and `git http-backend` behind a Node HTTP server with Basic auth for push.
+- **Files:** `test/support/git-server.ts` (new).
+- **Deps:** —
+- **AC:**
+  - starts on 127.0.0.1 with a free port;
+  - creates bare repos with seed commits (SHA-1, and SHA-256 when `git init --object-format=sha256` is available);
+  - accepts or refuses push by credential;
+  - cleans up on teardown.
+- **Tests:** smoke test: clone over `git://`, then push over `http://` with and without the canary credential.
+- **Security/compat:** test code only; binds loopback only.
+
+### O8B-3 Bare cache and fetch at an exact SHA — BLOCKED(O8B-1, O8B-2)
+- **Goal:** one bare cache per repo at `<stateDir>/git/<owner>__<name>.git`, with a per-repo lock, fetching the exact `base_sha`.
+- **Files:** `src/agent/git/cache.ts` (new), `src/agent/policy.ts` (`git.repos[].remote` override, A-3).
+- **Deps:** O8B-1, O8B-2.
+- **AC:**
+  - the cache is created on first use; the remote URL comes from the repo id or the local override;
+  - `git fetch --no-tags origin <sha>` (fallback: fetch the base branch, then verify the SHA exists);
+  - the object id length must match `base_sha` (SHA-1 vs SHA-256);
+  - concurrent tasks on one repo serialize on the lock;
+  - the cache directory is 0700.
+- **Tests:**
+  - fetch at an exact SHA;
+  - an unknown SHA → `failed` with code `base_sha_not_found`;
+  - two parallel fetches on the same repo serialize;
+  - a remote override is never reported in `capabilities`.
+- **Security/compat:** the policy gains an optional field; old policies are valid.
+
+### O8B-4 Worktree per task — BLOCKED(O8B-3)
+- **Goal:** `git worktree add -b fleet/<job>/<task> <root>/jobs/<job>/<task> <base_sha>` from the cache.
+- **Files:** `src/agent/git/worktree.ts` (new).
+- **Deps:** O8B-3.
+- **AC:**
+  - the path is inside a policy workspace root; an existing path is refused;
+  - after creation, `HEAD == base_sha` and the branch matches `isValidFleetBranch`;
+  - the agent emits the `workspace` claim (`baseSha`);
+  - cleanup removes the worktree and prunes;
+  - the worktree's `.git` is a file that points into the cache.
+- **Tests:**
+  - HEAD at base;
+  - the claim is accepted by the Hub guard (integration with a Hub fixture that sets `base_sha`);
+  - a path collision is refused;
+  - a symlinked workspace root is refused.
+- **Security/compat:** confinement reuses `isInsideRoots`.
+
+### O8B-5 Secret scan and commit checks — BLOCKED(O8B-1)
+- **Goal:** pre-commit checks run by the agent (not the AI): secret patterns (A-7), size limits, no symlink escaping the worktree, nothing under `.git`, no new executable hooks.
+- **Files:** `src/agent/git/checks.ts` (new).
+- **Deps:** O8B-1.
+- **AC:**
+  - returns `ok` or `{ code, files }`;
+  - never returns or logs the matched text;
+  - limits: 5 MB per file, 50 MB in total, 2,000 files (constants).
+- **Tests:**
+  - each pattern family is detected;
+  - a benign file passes;
+  - a symlink to `/etc/passwd` and a symlink to `../../x` are refused;
+  - an oversized file is refused;
+  - no match text appears in the result (canary).
+- **Security/compat:** pure function over the staged tree.
+
+### O8B-6 Commit after the turn — BLOCKED(O8B-4, O8B-5)
+- **Goal:** after a turn that changed files: `git add -A`, run the checks, commit with `AI Fleet (<node>) <ai-fleet-<node>@noreply.invalid>` as author and committer, unsigned; emit the `commit` claim (`parentSha`, `headSha`, counts).
+- **Files:** `src/agent/git/commit.ts` (new).
+- **Deps:** O8B-4, O8B-5.
+- **AC:**
+  - an empty turn makes no commit and emits a `completion` claim;
+  - the commit message is a fixed template (task title, sanitized);
+  - a failed check emits `failed` (stage `secret_scan` / `checks`) and the session fails with that code;
+  - the node name in the email is sanitized to `[a-z0-9-]`.
+- **Tests:**
+  - commit → `local_committed` accepted by the Hub;
+  - two turns → two chained commits;
+  - a planted secret blocks the commit (canary absent from events, logs and the Hub DB);
+  - author and committer identity;
+  - not signed even when the user's global config says `commit.gpgsign=true`.
+- **Security/compat:** —
+
+### O8B-7 Session wiring — BLOCKED(O8B-6)
+- **Goal:** replace `git_engine_unavailable`: an assignment with `spec.git` prepares the cache and worktree, runs the driver with the worktree as its workspace, commits after each turn, and ends with a `completion` claim.
+- **Files:** `src/agent/agent.ts`, `src/agent/git/index.ts`.
+- **Deps:** O8B-6.
+- **AC:**
+  - the policy checks from O8a still run first;
+  - the AI env still has no Git credential;
+  - a failure anywhere → a `failed` claim with a stage code, and the session fails;
+  - crash recovery (V3): a restarted agent does not create a second worktree for the same session;
+  - D9: no artifact inputs.
+- **Tests:**
+  - e2e with the scripted driver writing a file → `local_committed` on the Hub;
+  - a retry X → Y gets a fresh worktree from base (O8a fencing);
+  - an agent restart mid-session;
+  - non-Git sessions unchanged;
+  - O8a node tests are updated: the allowed assignment now runs.
+- **Security/compat:** behaviour change only for Git assignments (which cannot dispatch in production until O8d).
+
+### O8B-8 Docker node with Git (read-only) — BLOCKED(O8B-7)
+- **Goal:** the node-agent image contains `git` (A-8); a Docker node with `access: read` clones over `git daemon` and stays `local_committed`.
+- **Files:** `docker/node-agent/Dockerfile`, `test/docker-node.test.ts`, `scripts/docker-node.ts`.
+- **Deps:** O8B-7.
+- **AC:**
+  - the image builds;
+  - the Docker e2e Git case passes;
+  - a Docker node never pushes (O8C refspec/policy).
+- **Tests:** a Docker e2e case (opt-in `FLEET_DOCKER_E2E=1`).
+- **Security/compat:** image size grows a little; no host credential is mounted.
+
+---
+
+## O8c — Publish (plan-o8 16.2.1, 16.13)
+
+### O8C-1 Refspec guard and push — BLOCKED(O8B-7)
+- **Goal:** `git push --porcelain origin <head_sha>:refs/heads/fleet/<job>/<task>`, only for `publish: branch` and `access: push-fleet`.
+- **Files:** `src/agent/git/push.ts` (new).
+- **AC:**
+  - the guard refuses `+` (force), tags, any destination other than the assignment's fleet branch, and a source other than the current head;
+  - a non-fast-forward rejection gives `publish_conflict` (A-5);
+  - a successful push emits a `push` claim → `publish_claimed`, never further.
+- **Tests:**
+  - push to the test server;
+  - guard unit cases (force, tag, `main`, other fleet branch);
+  - a read-only node refuses;
+  - conflict after a retry.
+- **Security/compat:** —
+
+### O8C-2 Fleet credential helper and canary — BLOCKED(O8C-1)
+- **Goal:** the PAT is read from a 0600 file named in local policy (`git.credentialFile`) and given only to the push subprocess, through `-c credential.helper= -c credential.helper=<agent helper>`. Docker uses `GIT_SSH_COMMAND` with `IdentitiesOnly=yes` (read-only).
+- **Files:** `src/agent/git/credential.ts` (new), `src/agent/policy.ts`.
+- **AC:**
+  - the file must be 0600 and owned by the agent's UID (else refuse);
+  - the credential is never in the AI env, events, logs, MCP configs or Hub tables;
+  - redaction covers it;
+  - the user's `osxkeychain` helper is never consulted.
+- **Tests:**
+  - push with the canary credential;
+  - grep for the canary across events, logs, the Hub DB and the AI env → none;
+  - wrong file mode refused.
+- **Security/compat:** within D20/D21 and TG1/TG17; the real PAT is DG-G2.
+
+### O8C-3 Identity guard before push — BLOCKED(O8C-1)
+- **Goal:** every commit in `base_sha..head_sha` has the node's fleet author and committer (D24), else the push is refused.
+- **Files:** `src/agent/git/push.ts`.
+- **AC:** an owner or foreign identity is refused with `identity_mismatch`.
+- **Tests:** a planted foreign commit is refused.
+- **Security/compat:** —
+
+---
+
+## O8d — GitHub Read Integration (plan-o8 16.5, 16.13, 16.14)
+
+All against the fake API.
+
+### O8D-1 Fake GitHub API — READY
+- **Goal:** test support implementing the endpoints the Hub will call, backed by the O8B-2 bare repos:
+  - `/app/installations/:id/access_tokens`;
+  - `/installation/repositories`;
+  - `/repos/:o/:r/commits/:ref`;
+  - `/repos/:o/:r/git/ref/heads/*`;
+  - `/repos/:o/:r/compare/:a...:b`;
+  - `/repos/:o/:r/pulls`;
+  - `/repos/:o/:r/commits/:sha/check-runs`;
+  - `/repos/:o/:r/rules/branches/main`;
+  - `/repos/:o/:r/rulesets/:id`.
+
+  It also supports injecting errors (5xx, 403 rate limit with `Retry-After`, malformed JSON, timeouts) and verifies the JWT signature with the test App's public key.
+- **Files:** `test/support/fake-github.ts` (new).
+- **Deps:** — (O8B-2 for repo-backed answers; can start with static fixtures).
+- **AC:** each endpoint returns GitHub-shaped JSON; requests are recorded for assertions.
+- **Tests:** smoke tests.
+- **Security/compat:** test only; loopback.
+
+### O8D-2 App auth and key storage — BLOCKED(O8D-1)
+- **Goal:**
+  - RS256 JWT with `node:crypto`, exchanged for an installation token held in memory only;
+  - `github_integration.private_key_enc` (additive `ALTER TABLE ADD COLUMN`), encrypted with `secrets.ts`;
+  - configuration only through the Hub-host CLI (A-6).
+- **Files:** `src/hub/github/app.ts` (new), `src/hub/store.ts`, `src/hub/main.ts` (CLI subcommand), `src/hub/secrets.ts` (reuse).
+- **AC:**
+  - the key is never returned by any API, MCP tool, log or event;
+  - the token is refreshed before expiry;
+  - the base URL is configurable (fake in tests, `https://api.github.com` by default);
+  - no write permission is requested.
+- **Tests:**
+  - JWT verified by the fake;
+  - a canary key is never found in DB plaintext, logs or responses;
+  - a wrong key gives a clear error and no state change.
+- **Security/compat:** schema change is additive (migration rule: noted in the commit); D12.
+
+### O8D-3 Installation repo refresh — BLOCKED(O8D-2)
+- **Goal:** refresh `github_integration.repos` from `/installation/repositories` (canonical ids) on a schedule and on demand.
+- **AC:** removed repos disappear from the scope; an error keeps the last good list and records the error.
+- **Tests:** add/remove a repo in the fake; error injection.
+
+### O8D-4 `base_sha` resolution — BLOCKED(O8D-3)
+- **Goal:** for each pending Git workspace without `base_sha`, resolve `base_ref` on GitHub, store the SHA, and let the O8a gate dispatch.
+- **AC:**
+  - a full-SHA `baseRef` must exist (`commits/:sha`);
+  - a branch resolves to its tip;
+  - the SHA algorithm must be consistent;
+  - not found → the task fails with `base_ref_not_found`;
+  - transient errors → wait, then retry with backoff.
+- **Tests:** resolve a branch and a SHA; not found; 5xx; rate limit honoured.
+
+### O8D-5 Push verifier (D25) — BLOCKED(O8D-4, O8C-1)
+- **Goal:** after `publish_claimed`, check at 5/15/45 s and then every 2 min. On evidence (ref exists, SHA equals head, base is an ancestor via compare `ahead|identical`, fleet author recorded for audit only) → `remote_published` with `remote_head_sha`, `diff_base_sha` and `verified_at`. After 10 min → `publish_unverified`, still checking every 15 min.
+- **Files:** `src/hub/github/verifier.ts` (new), `src/hub/hub.ts`.
+- **AC:**
+  - the evidence rule: errors never move a state;
+  - compare-and-set writes (O8a);
+  - one request queue per installation;
+  - `Retry-After` honoured.
+- **Tests (fake clock):**
+  - the schedule;
+  - a late ref at 12 min;
+  - a wrong SHA, a missing ref, a non-descendant;
+  - 5xx, 403 and malformed JSON;
+  - a forged claim stays unverified.
+
+### O8D-6 Placement-time scope re-check and revocation — BLOCKED(O8D-3)
+- **Goal:** MINOR-2 / A-10: re-validate job grant ∩ installation at placement; cancel running attempts whose repo left the scope.
+- **AC:** a queued attempt waits with the reason; a running one is cancelled and its claims refused; audited.
+- **Tests:** revoke the installation mid-run.
+
+### O8D-7 Ruleset verification (D23) — BLOCKED(O8D-2)
+- **Goal:** `ruleset_verified` / `ruleset_unverified` with the exact failing condition (16.5.1). Re-checked at verification points and every 15 min during write-enabled jobs.
+- **AC:** all cases in 16.14 fail closed.
+- **Tests:** each 16.14 case.
+
+### O8D-8 PR and CI polling — BLOCKED(O8D-5)
+- **Goal:** `pr_number`, `pr_state`, `ci_state` every 2 min while the job is open, every 15 min when inactive.
+- **Tests:** cadence on a fake clock; error injection.
+
+### O8D-9 Merge verification — BLOCKED(O8D-8)
+- **Goal:** `merged` only when GitHub shows the PR merged, or `main` contains `reviewed_sha`; record `merge_sha`.
+- **Tests:** a merged PR whose merge does not contain `reviewed_sha` is not `merged`.
+
+---
+
+## O8e — Git dependencies and orchestrator
+
+### O8E-1 Dependencies by `remote_head_sha` — BLOCKED(O8D-5)
+- **Goal:** a dependent Git task on the same repo gets `base_sha` = the dependency's `remote_head_sha`. A dependency that is only `local_committed` (or `publish_unverified`) keeps it blocked, with a reason.
+- **AC:** D9 is preserved; a cross-repo dependency gives no base.
+- **Tests:** chain A→B; A unverified blocks B.
+
+### O8E-2 Orchestrator brief and tools — BLOCKED(O8E-1)
+- **Goal:** the brief explains `task_create.git`, the job's repos, and that only verified states count. `task_result` already carries Git.
+- **AC:** the brief text is covered by a test; the job-token tool list is unchanged.
+- **Tests:** a scripted orchestrator creates a Git task within its grant; outside the grant → refused.
+
+---
+
+## O8f — Review and merge (D18)
+
+### O8F-1 SHA-bound review approvals — BLOCKED(O8D-5)
+- **Goal:** on `remote_published`, an Inbox approval "review" bound to `remote_head_sha`. Answering it sets `reviewed` and `reviewed_sha`; a branch move makes the review stale (→ `remote_published`).
+- **Tests:** stale on a move; a replayed answer is refused.
+
+### O8F-2 Inbox compare / open-PR links — BLOCKED(O8F-1)
+- **Goal:** SHA-bound GitHub URLs (compare `diff_base_sha...remote_head_sha`, open PR) in the approval and the PWA.
+- **Tests:** URL shape; UI check.
+
+---
+
+## O8g — PWA Git state
+
+### O8G-1 Job page Git state — BLOCKED(O8D-5)
+- **Goal:** per task:
+  - repo and branch;
+  - local (unverified) vs verified with time;
+  - reviewed and merged;
+  - author shown as audit-only.
+- **Files:** `ui/js/live/*`.
+- **Tests:** headless Chrome checks (`scripts/ui-check`).
+
+### O8G-2 Diff and CI from GitHub — BLOCKED(O8G-1, O8D-8)
+- **Goal:** a Hub endpoint serves compare file stats and check runs (read through the App) for a task; the PWA shows them.
+- **Tests:** fake GitHub data rendered; no node-reported stats used.
+
+---
+
+## O8b2 — OS-user isolation (D19)
+
+### O8B2-1 AI launcher — BLOCKED(O8B-7)
+- **Goal:** local policy `aiLauncher: { user, command }`. The agent starts AI CLIs as `sudo -n -u <user> <command> <args>` (fixed command, no shell). The default is unchanged (same user).
+- **Tests:** a fake launcher records argv and env; the env is still scrubbed.
+
+### O8B2-2 UID self-check — BLOCKED(O8B2-1)
+- **Goal:** before loading any write credential, run the launcher's UID probe; if it equals the agent's UID → refuse to load the PAT (TG17), with a clear startup error.
+- **Tests:** a fake launcher with the same / a different UID.
+
+### O8B2-3 Worktree permissions — BLOCKED(O8B2-1)
+- **Goal:** worktree group `fleet-work`, 2770; cache and `.git` internals 0700.
+- **Tests:** modes checked (the current user's group in tests).
+
+### O8B2-4 Runbook — BLOCKED(O8B2-3)
+- **Goal:** `docs/runbook-macos-isolation.md`:
+  - users, group, sudoers line;
+  - `fleet-ai` Claude login;
+  - verification commands (16.10 list);
+  - PAT rotation.
+- **Done when:** reviewed (DG-B2 follows).
+
+---
+
+## Gated
+
+- **G2-RO** — GATE(DG-G2RO).
+- **O8B2-S** — GATE(DG-B2).
+- **G2** — GATE(DG-G2).
+
+Scope and acceptance for these: plan-o8 16.13.
+
+### O9-1…O9-4 Stats — GATE(DG-O9)
+The plan is in plan-o9-stats.md:
+- O9-1: V1 Hub metrics query layer.
+- O9-2: V2 usage aggregation.
+- O9-3: the PWA Stats screen replaces the mock.
+- O9-4: V3 GitHub metrics (after O8d).
+
+---
+
+## Productization
+
+### P1 Hub doctor — READY
+- **Goal:** `npm run hub -- doctor`: warn on a non-loopback, non-tailnet bind; show the tailnet URL when `tailscale` is present; check the master key, the DB path permissions and the mode flags.
+- **Files:** `src/hub/doctor.ts` (new), `src/hub/main.ts`.
+- **AC:** `0.0.0.0` / a public bind is flagged; no network calls except the local `tailscale status --json` (optional).
+- **Tests:** unit tests for the bind classifier.
+
+### P2 Service units and runbook — BLOCKED(P1)
+- **Goal:** launchd plists and systemd units (templates) for the Hub and the agent, plus `docs/runbook-operations.md` (install, upgrade, logs, rotate tokens).
+- **AC:** templates are validated by a test (well-formed plist/unit, no secrets inline).
+- **Note:** installing them is an owner action.
+
+### P3 Backup, restore and retention — READY
+- **Goal:**
+  - `npm run hub -- backup <file>` (`VACUUM INTO`, online);
+  - `restore-check <file>` (opens the copy and checks integrity and table counts);
+  - event retention for terminal sessions older than N days. Never for open jobs; never audit rows.
+- **Tests:** backup while writing; integrity; retention keeps open jobs.
+
+### P4 Web Push — GATE(DG-P4)
+- **Goal:** VAPID (ES256) and aes128gcm payload encryption with `node:crypto`; subscriptions per user; notify on approval requested and on a job finished.
+- **Note:** implemented and tested against a fake push endpoint once DG-P4 is approved.

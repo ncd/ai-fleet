@@ -8,6 +8,12 @@ run. You submit a task from a PWA. A worker machine runs it through an executor
 (Orca, a direct CLI, or later an API). You follow its progress, approve risky
 steps and read the results from any device.
 
+## Start here (current plan)
+
+- [development-plan.md](development-plan.md) — roadmap to a complete product, status, critical path, decision gates
+- [implement-backlog.md](implement-backlog.md) — task-level backlog with acceptance criteria and states
+- [decision-log.md](decision-log.md) — frozen decisions, autonomous assumptions, owner gates
+
 ## Documents
 
 | # | Doc | What it answers |
@@ -18,7 +24,7 @@ steps and read the results from any device.
 | 4 | [api-contracts.md](api-contracts.md) | REST API, worker WebSocket protocol, executor port |
 | 5 | [orca-adapter.md](orca-adapter.md) | How Orca plugs in without lock-in |
 | 6 | [risks.md](risks.md) | Architectural risks and mitigations |
-| 7 | [backlog.md](backlog.md) | MVP-first milestones and stories |
+| 7 | [backlog.md](backlog.md) | Original M0–M8 milestones (superseded as a plan by development-plan.md) |
 | 8 | [architecture-review.md](architecture-review.md) | v0.2 review: Hub & distributed agents; kept/changed decisions; gaps |
 | 9 | [ab-evaluation.md](ab-evaluation.md) | A/B prototype results and the default-mode recommendation |
 | 10 | [provider-terms.md](provider-terms.md) | Provider terms we rely on (policy), and how they're enforced |
@@ -26,6 +32,9 @@ steps and read the results from any device.
 | 12 | [sprint-mvp-validation.md](sprint-mvp-validation.md) | Approved MVP validation sprint (V0–V6) |
 | 13 | [ui-prototype.md](ui-prototype.md) | Clickable PWA prototype (mock data): structure, design system, approach |
 | 14 | [orchestration-and-human-input.md](orchestration-and-human-input.md) | Orchestrator-led dispatch, participants, orchestrator failure/handoff, approvals vs replies vs questions |
+| 15 | [proposal-orchestrator.md](proposal-orchestrator.md) | O0–O7 and G1 (as built) |
+| 16 | [plan-o8-git-workspaces.md](plan-o8-git-workspaces.md) · [plan-o8a.md](plan-o8a.md) | O8 Git workspaces (D1–D25) and O8a as built |
+| 17 | [plan-o9-stats.md](plan-o9-stats.md) | O9 Stats proposal |
 
 ## Five decisions that shape everything
 
