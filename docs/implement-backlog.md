@@ -90,9 +90,9 @@ No task may:
 | O8B2-S | Real macOS users on the Mac | NEEDS_OWNER_DECISION(DG-B2) |
 | G2 | Real GitHub, write-enabled | NEEDS_OWNER_DECISION(DG-G2) |
 | O9-1…4 | Stats | NEEDS_OWNER_DECISION(DG-O9) |
-| P1 | Hub doctor | DONE |
+| P1 | Hub doctor | DONE (`b970864`) |
 | P2 | Service units and runbook | READY |
-| P3 | Backup, restore and retention | READY |
+| P3 | Backup, restore and retention | DONE |
 | P4 | Web Push notifications | NEEDS_OWNER_DECISION(DG-P4) |
 
 ---
@@ -1074,12 +1074,25 @@ The plan is in plan-o9-stats.md:
 - **AC:** templates are validated by a test (well-formed plist/unit, no secrets inline).
 - **Note:** installing them is an owner action.
 
-### P3 Backup, restore and retention — READY
+### P3 Backup, restore and retention — DONE
 - **Goal:**
   - `npm run hub -- backup <file>` (`VACUUM INTO`, online);
   - `restore-check <file>` (opens the copy and checks integrity and table counts);
   - event retention for terminal sessions older than N days. Never for open jobs; never audit rows.
 - **Tests:** backup while writing; integrity; retention keeps open jobs.
+- **Result:**
+  - `src/hub/maintenance.ts` and CLI subcommands (`npm run hub -- …`, run before the server starts):
+    - `backup <file>`: `VACUUM INTO` from a read-only connection; 0600; refuses to overwrite. `master.key` is not included and is kept separately.
+    - `restore-check <file>`: read-only; `integrity_check`, row counts per table, and the core tables must exist; exit 1 otherwise.
+    - `retention --days N [--apply]`: N ≥ 7, dry run by default. It deletes only events of sessions in `completed|failed|cancelled` last updated before the cutoff whose task's job is not open. Audit, sessions, tasks, jobs, approvals and reports are kept; one `retention.apply` audit row is added.
+  - Nothing runs on real data; only owner-run commands.
+  - *Evidence:* `test/maintenance.test.ts`:
+    - a backup taken during concurrent writes passes the restore check;
+    - a junk file fails;
+    - overwrite is refused;
+    - retention: dry run deletes nothing, `--apply` deletes only the plain and closed-job sessions' events, the open job's events and all audit rows stay, and it is idempotent;
+    - the CLI round trip works.
+    - Default suite green.
 
 ### P4 Web Push — NEEDS_OWNER_DECISION(DG-P4)
 - **Goal:** VAPID (ES256) and aes128gcm payload encryption with `node:crypto`; subscriptions per user; notify on approval requested and on a job finished.

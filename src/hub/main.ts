@@ -9,6 +9,7 @@
  *   FLEET_UI_DIR                PWA directory served at /app/ (empty string disables)
  *   FLEET_EXT_HUB_API=1         enable the dormant mode B extension (Hub-owned API keys + gateway); off by default
  * `doctor` (npm run hub -- doctor): check the configuration above without starting (P1).
+ * `backup <file>`, `restore-check <file>`, `retention --days N [--apply]`: database maintenance (P3).
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
@@ -21,6 +22,33 @@ if (process.argv[2] === 'doctor') {
   const checks = doctor({ env: process.env, tailscale: await readTailscale() });
   console.log(formatChecks(checks));
   process.exit(checks.some((c) => c.level === 'crit') ? 1 : 0);
+}
+
+// P3: maintenance commands on the database (no server started).
+if (['backup', 'restore-check', 'retention'].includes(process.argv[2] ?? '')) {
+  const m = await import('./maintenance.ts');
+  const db = path.join(path.resolve(process.env.FLEET_DATA_DIR ?? '.fleet'), 'hub.db');
+  const [cmd, arg] = [process.argv[2], process.argv[3]];
+  try {
+    if (cmd === 'backup') {
+      if (!arg) throw new Error('usage: npm run hub -- backup <file>');
+      const r = m.backup(db, arg);
+      console.log(`[hub] backup written to ${path.resolve(arg)} (${r.bytes} bytes, 0600). Keep master.key with it, separately.`);
+    } else if (cmd === 'restore-check') {
+      if (!arg) throw new Error('usage: npm run hub -- restore-check <file>');
+      const r = m.restoreCheck(arg);
+      console.log(JSON.stringify(r, null, 2));
+      process.exit(r.ok ? 0 : 1);
+    } else {
+      const i = process.argv.indexOf('--days');
+      const r = m.retention(db, Number(i > 0 ? process.argv[i + 1] : NaN), process.argv.includes('--apply'));
+      console.log(`[hub] retention: ${r.events} event(s) of ${r.sessions} ended session(s)${r.applied ? ' deleted' : ' would be deleted (dry run; add --apply)'}`);
+    }
+    process.exit(0);
+  } catch (err) {
+    console.error(`[hub] ${cmd} failed: ${(err as Error).message}`);
+    process.exit(1);
+  }
 }
 
 const dataDir = path.resolve(process.env.FLEET_DATA_DIR ?? '.fleet');
