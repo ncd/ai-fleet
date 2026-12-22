@@ -1,6 +1,6 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Fleet } from '../src/sim/fleet.ts';
@@ -204,5 +204,48 @@ describe('O8C-2 the credential never leaves the push subprocess', () => {
       assert.equal(r.status, 1, `grep exit 1 = not found in ${d}: ${r.stdout}`);
     }
     assert.equal(execFileSync('find', [f.stateDir('cred-node'), '-name', 'cred-*'], { encoding: 'utf8' }).trim(), '', 'no helper left behind');
+  });
+});
+
+describe('O8B2-3 worktree shared with the AI user through a group', () => {
+  it('worktrees get the group, 2770 dirs and 660/770 files; caches stay 0700; commits keep file modes', async () => {
+    const server = await GitServer.start();
+    const seed = server.createRepo('acme/app', { files: { 'README.md': '# app\n', 'bin/tool.sh': '#!/bin/sh\necho hi\n', 'src/a.txt': 'a\n' } });
+    const gid = process.getgid!();
+    const f = await Fleet.create({ mode: 'node_subscription', nodes: [
+      { name: 'shared', durable: true, policy: { git: { worktreeGid: gid, repos: [{ repo: APP, access: 'read', remote: server.gitUrl('acme/app') }] } } },
+    ] });
+    try {
+      f.hub.store.run(`INSERT INTO github_integration (tenant_id, app_id, installation_id, repos, created_at, updated_at) VALUES (?,?,?,?,?,?)`, f.tenantId, 'app-test', 'inst-test', JSON.stringify([APP]), Date.now(), Date.now());
+      await f.waitFor(async () => (await f.owner.call<any[]>('fleet_capabilities')).find((n) => n.name === 'shared')?.git, 'git capabilities');
+      const job = (await f.owner.call('job_create', { title: 'shared', allowedRepos: [APP] })).id;
+      const t = await f.owner.call<any>('task_create', { jobId: job, title: 'w', kind: 'execution', spec: { prompt: 'write src/new.txt\n<<<\nnew\n>>>\n' }, git: { repo: APP, baseRef: 'main' } });
+      f.hub.store.run('UPDATE git_workspaces SET base_sha = ? WHERE task_id = ?', seed, t.id);
+      f.hub.schedule();
+      const done = await f.waitFor(async () => { const x = await f.owner.call<any>('task_get', { taskId: t.id }); return ['completed', 'failed'].includes(x.status) ? x : null; }, 'done', 20_000);
+      assert.equal(done.status, 'completed', done.error);
+      const ws = path.join(f.workspaceRoot, 'jobs', job, t.id);
+      const mode = (p: string) => (statSync(p).mode & 0o7777).toString(8);
+      assert.equal(mode(ws), '2770');
+      assert.equal(mode(path.join(ws, 'src')), '2770');
+      assert.equal(mode(path.join(ws, 'README.md')), '660');
+      assert.equal(mode(path.join(ws, 'bin/tool.sh')), '660', 'not executable in the repo');
+      assert.equal(mode(path.join(ws, '.git')), '640');
+      assert.equal(statSync(path.join(ws, 'README.md')).gid, gid);
+      const cache = path.join(f.stateDir('shared'), 'git', 'acme__app.git');
+      assert.equal(mode(cache), '700');
+      assert.equal(mode(path.dirname(cache)), '700');
+      const head = f.hub.store.get<any>('SELECT head_sha FROM git_workspaces WHERE task_id = ?', t.id)!.head_sha;
+      assert.equal(fixtureGit(cache, ['diff', '--name-status', seed, head]), 'A\tsrc/new.txt', 'no mode changes were committed');
+      // Executable files keep their exec bit for owner and group.
+      const { shareWorktree } = await import('../src/agent/git/worktree.ts');
+      const tmp = mkdtempSync(path.join(f.workspaceRoot, 'share-'));
+      writeFileSync(path.join(tmp, 'run.sh'), '#!/bin/sh\n', { mode: 0o755 });
+      shareWorktree(tmp, gid);
+      assert.equal(mode(path.join(tmp, 'run.sh')), '770');
+    } finally {
+      await f.teardown();
+      await server.stop();
+    }
   });
 });

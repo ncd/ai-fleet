@@ -6,7 +6,7 @@ import { normalizeRepo } from '../../shared/git.ts';
 import { fetchBase, GitCacheError } from './cache.ts';
 import { commitTurn, fleetIdentity, type TurnClaim } from './commit.ts';
 import { ensureGitHome, GitError, runGit } from './run.ts';
-import { createWorktree, removeWorktree, WorktreeError } from './worktree.ts';
+import { createWorktree, removeWorktree, shareWorktree, WorktreeError } from './worktree.ts';
 import { publishBranch, type PushClaim } from './push.ts';
 import { CredentialError, credentialHelper, sshFetchEnv, type CredentialHelper } from './credential.ts';
 import { remoteFor } from './cache.ts';
@@ -135,6 +135,7 @@ export class GitEngine {
     try {
       await this.clearStaleAttempt(sessionId, cache, git.branch, workspace);
       const wt = await createWorktree({ home: this.home, cache, repo: git.repo, branch: git.branch, baseSha: git.baseSha, workspace, roots: this.policy.workspaceRoots });
+      if (this.policy.git?.worktreeGid !== undefined) shareWorktree(wt.path, this.policy.git.worktreeGid);
       const record: GitSessionRecord = { path: wt.path, cache, gitDir: wt.gitDir, branch: git.branch, head: git.baseSha };
       this.save(sessionId, record);
       return { record, claim: wt.claim };

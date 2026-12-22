@@ -35,6 +35,12 @@ export interface LocalPolicy {
     /** O8c-2b: a read-only deploy key and pinned host keys for fetching over ssh (Docker, D21). Never used to push. */
     sshKeyFile?: string;
     knownHostsFile?: string;
+    /**
+     * O8b2-3: numeric group shared by the agent's user and the AI user (e.g. `fleet-work`). New
+     * worktrees get this group, directories 2770 and files 660/770, so the AI user can work in them;
+     * caches and Git internals stay 0700 (agent only).
+     */
+    worktreeGid?: number;
   };
 }
 
@@ -62,6 +68,7 @@ export function checkAssignment(policy: LocalPolicy, a: SessionAssignment, activ
 export function gitRepos(policy: LocalPolicy): { repo: string; access: RepoAccess }[] {
   // Fail closed at start: a configured credential file must be private (the token is never echoed).
   if (policy.git?.credentialFile !== undefined) checkCredentialFile(policy.git.credentialFile);
+  if (policy.git?.worktreeGid !== undefined && (!Number.isInteger(policy.git.worktreeGid) || policy.git.worktreeGid < 0)) throw new Error('git.worktreeGid must be a numeric group id');
   if (policy.git?.sshKeyFile !== undefined || policy.git?.knownHostsFile !== undefined) {
     if (!policy.git?.sshKeyFile || !policy.git?.knownHostsFile) throw new Error('git.sshKeyFile and git.knownHostsFile go together');
     checkSshFiles(policy.git.sshKeyFile, policy.git.knownHostsFile);

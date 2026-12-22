@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { chmodSync, lchownSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { isSha, isValidFleetBranch, normalizeRepo } from '../../shared/git.ts';
 import { isInsideRoots } from '../policy.ts';
@@ -162,4 +162,28 @@ function exists(p: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * O8b2-3: share a fresh worktree with the AI user through a common group: group `gid`, directories
+ * 2770 (setgid, so new files keep the group), files 660 (770 if executable). Symlinks are not
+ * followed or changed. The `.git` pointer file stays agent-owned (0640): the AI may read it but the
+ * agent never trusts it anyway (O8b-4A).
+ */
+export function shareWorktree(root: string, gid: number): void {
+  const uid = process.getuid?.() ?? -1;
+  const walk = (p: string) => {
+    const st = lstatSync(p);
+    if (st.isSymbolicLink()) return;
+    lchownSync(p, uid, gid);
+    if (st.isDirectory()) {
+      chmodSync(p, 0o2770);
+      for (const e of readdirSync(p)) walk(path.join(p, e));
+    } else if (p === path.join(root, '.git')) {
+      chmodSync(p, 0o640);
+    } else {
+      chmodSync(p, st.mode & 0o111 ? 0o770 : 0o660);
+    }
+  };
+  walk(root);
 }

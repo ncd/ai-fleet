@@ -82,9 +82,9 @@ No task may:
 | O8H-1 | MVP Git flow end to end (fake GitHub) | DONE (`97f55fe`) |
 | O8H-2 | Live demo: Git step on the fake GitHub (headless Chrome) | BLOCKED(O8D-10) |
 | O8B2-1 | AI launcher (run AI CLI as another user) | DONE (`7c8b9c7`) |
-| O8B2-2 | UID self-check, fail closed | DONE |
-| O8B2-3 | Worktree permissions for two users | READY |
-| O8B2-4 | Setup and rotation runbook | BLOCKED(O8B2-3) |
+| O8B2-2 | UID self-check, fail closed | DONE (`3d08fe2`) |
+| O8B2-3 | Worktree permissions for two users | DONE |
+| O8B2-4 | Setup and rotation runbook | READY |
 | G2-RO | Real GitHub, read-only | NEEDS_OWNER_DECISION(DG-G2RO) |
 | O8B2-S | Real macOS users on the Mac | NEEDS_OWNER_DECISION(DG-B2) |
 | G2 | Real GitHub, write-enabled | NEEDS_OWNER_DECISION(DG-G2) |
@@ -964,11 +964,23 @@ All against the fake API.
   - Nodes without a write credential, or with execution drivers only (Docker, script-runner), are unaffected.
   - *Evidence:* scope cases; probe outcomes (other UID ok; same UID, garbage or failure refused); a real agent with `/usr/bin/id -u` as the probe refuses to start. Default suite 254/254 ×2.
 
-### O8B2-3 Worktree permissions — READY
+### O8B2-3 Worktree permissions — DONE
 - **Goal:** worktree group `fleet-work`, 2770; cache and `.git` internals 0700.
 - **Tests:** modes checked (the current user's group in tests).
+- **Result:**
+  - `policy.git.worktreeGid` (numeric; validated at start).
+  - `shareWorktree(root, gid)`, run by `GitEngine.prepare` right after the worktree is made:
+    - `lchown` to the group (symlinks are never followed or changed);
+    - directories 2770, files 660 (770 if executable);
+    - the `.git` pointer 0640.
+  - Caches and their parents stay 0700, so the AI user cannot reach the Git internals; O8B-4A still never trusts what it could write.
+  - *Evidence:* e2e on a node with the group:
+    - modes and group on the worktree, `.git` 0640, cache 0700;
+    - the agent's commit contains only the new file (no mode changes);
+    - an executable file → 770.
+    - Default suite 255/255 ×2.
 
-### O8B2-4 Runbook — BLOCKED(O8B2-3)
+### O8B2-4 Runbook — READY
 - **Goal:** `docs/runbook-macos-isolation.md`:
   - users, group, sudoers line;
   - `fleet-ai` Claude login;
