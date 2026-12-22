@@ -54,7 +54,7 @@ No task may:
 | O8B-6 | Commit after the turn (D24 identity) | DONE (`e8ec218`) |
 | O8B-7 | Session wiring: Git sessions end to end on a node | DONE (`bb26691`) |
 | O8B-8 | Docker node with Git (read-only) | DONE (`7c025e9`) |
-| O8D-1 | Fake GitHub API (test support) | DONE |
+| O8D-1 | Fake GitHub API (test support) | DONE (`ea082d9`) |
 | O8D-2 | App auth (JWT → installation token) and key storage | GATE (DB migration: owner OK needed) |
 | O8D-3 | Installation repo refresh | BLOCKED(O8D-2) |
 | O8D-4 | `base_sha` resolution | BLOCKED(O8D-3) |
@@ -63,7 +63,7 @@ No task may:
 | O8D-7 | Ruleset verification (D23) | BLOCKED(O8D-2) |
 | O8D-8 | PR and CI polling | BLOCKED(O8D-5) |
 | O8D-9 | Merge verification | BLOCKED(O8D-8) |
-| O8C-1 | Refspec guard and push | BLOCKED(O8B-7) |
+| O8C-1 | Refspec guard and push | READY |
 | O8C-2 | Fleet credential helper and canary | BLOCKED(O8C-1) |
 | O8C-3 | Identity guard before push | BLOCKED(O8C-1) |
 | O8E-1 | Dependencies by `remote_head_sha` | BLOCKED(O8D-5) |
@@ -72,7 +72,7 @@ No task may:
 | O8F-2 | Inbox compare / open-PR links | BLOCKED(O8F-1) |
 | O8G-1 | PWA Git state on the job page | BLOCKED(O8D-5) |
 | O8G-2 | Diff and CI from GitHub in the PWA | BLOCKED(O8G-1, O8D-8) |
-| O8B2-1 | AI launcher (run AI CLI as another user) | BLOCKED(O8B-7) |
+| O8B2-1 | AI launcher (run AI CLI as another user) | READY |
 | O8B2-2 | UID self-check, fail closed | BLOCKED(O8B2-1) |
 | O8B2-3 | Worktree permissions for two users | BLOCKED(O8B2-1) |
 | O8B2-4 | Setup and rotation runbook | BLOCKED(O8B2-3) |
@@ -391,11 +391,6 @@ Common to all O8b tasks:
   - a Docker node never pushes (O8C refspec/policy).
 - **Tests:** a Docker e2e case (opt-in `FLEET_DOCKER_E2E=1`).
 - **Security/compat:** image size grows a little; no host credential is mounted.
-
----
-
-## O8c — Publish (plan-o8 16.2.1, 16.13)
-
 - **Result** (owner approved A-8 on 2026-12-22):
   - The image changes: `docker/node-agent/Dockerfile` installs `git`, and `.dockerignore` gains one entry. Runtime privileges are unchanged.
   - A new **test-only** target `git-read` uses `agent-git-read.json`: one repo, `access: read`, and a remote at the host's test git daemon on a fixed port, 19418 (`GIT_READ_IMAGE`, `GIT_READ_DAEMON_PORT` in `scripts/docker-node.ts`). `GitServer.start({ daemonPort })`.
@@ -408,7 +403,11 @@ Common to all O8b tasks:
   - *Found and fixed:* an O8B-2 test-server leak. `git daemon` runs `git-daemon` as a child, and killing the parent left the daemon orphaned; earlier checks used the wrong process name. The daemon now runs in its own process group, and `stop()` kills the group.
   - *Evidence:* Docker e2e 10/10 ×2; default suite 194/194 ×2; ext 23 + 1 skip; `demo:live --check` 7/7; no orphaned `git-daemon` and no temp-dir leaks. The stale `fleet-g1-docker` container and its dangling image were removed (owner item 5).
 
-### O8C-1 Refspec guard and push — BLOCKED(O8B-7)
+---
+
+## O8c — Publish (plan-o8 16.2.1, 16.13)
+
+### O8C-1 Refspec guard and push — READY
 - **Goal:** `git push --porcelain origin <head_sha>:refs/heads/fleet/<job>/<task>`, only for `publish: branch` and `access: push-fleet`.
 - **Files:** `src/agent/git/push.ts` (new).
 - **AC:**
@@ -603,7 +602,7 @@ All against the fake API.
 
 ## O8b2 — OS-user isolation (D19)
 
-### O8B2-1 AI launcher — BLOCKED(O8B-7)
+### O8B2-1 AI launcher — READY
 - **Goal:** local policy `aiLauncher: { user, command }`. The agent starts AI CLIs as `sudo -n -u <user> <command> <args>` (fixed command, no shell). The default is unchanged (same user).
 - **Tests:** a fake launcher records argv and env; the env is still scrubbed.
 
