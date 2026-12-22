@@ -65,8 +65,8 @@ No task may:
 | O8D-6 | Placement-time scope re-check and revocation | DONE (`423f156`) |
 | O8D-7 | Ruleset verification (D23) | DONE (`a5b847c`; test fix `289413d`) |
 | T-3 | O8D-6 scope test raced placement under load | DONE (`289413d`) |
-| O8D-8 | PR and CI polling | READY |
-| O8D-9 | Merge verification | BLOCKED(O8D-8) |
+| O8D-8 | PR and CI polling | DONE |
+| O8D-9 | Merge verification | READY |
 | O8C-1 | Refspec guard and push | DONE (`0aabf30`) |
 | O8C-2 | Fleet credential helper and canary | DONE (`b04dbb5`) |
 | O8C-2b | Docker read-only deploy key for fetch (D21, `GIT_SSH_COMMAND`) | READY |
@@ -722,11 +722,27 @@ All against the fake API.
     - freshness;
     - the Hub gate holds publishing tasks only.
 
-### O8D-8 PR and CI polling — READY
+### O8D-8 PR and CI polling — DONE
 - **Goal:** `pr_number`, `pr_state`, `ci_state` every 2 min while the job is open, every 15 min when inactive.
 - **Tests:** cadence on a fake clock; error injection.
+- **Result:**
+  - `src/hub/github/pulls.ts` `PrCiPoller.run(tenant, client)`:
+    - polls workspaces in `remote_published` or `reviewed`;
+    - the newest PR whose `head.ref` is the task branch, via `pulls?head=owner:branch&state=all`: `open`, `closed`, or `merged` (from `merged_at`, a fact only);
+    - CI from check runs on `remote_head_sha` (`ciStateOf`: none, pending, success, failure);
+    - every 2 min while the job is open, 15 min otherwise; a new head restarts the schedule;
+    - writes only on change, compare-and-set on state + `remote_head_sha`, and audits `git.pr_ci_changed`;
+    - errors change nothing, and a rate limit stops the run.
+  - Commit statuses (the legacy status API) are not read yet. CI here means check runs; add statuses if G2-ro shows the test repo uses them.
+  - *Evidence:*
+    - the classifier;
+    - cadence 2 min (open) and 15 min (closed);
+    - newest PR chosen, others ignored;
+    - a merged PR does **not** set `merged` (O8D-9);
+    - 502s change nothing;
+    - `test/github-pulls.test.ts` 3/3; default suite 231/231.
 
-### O8D-9 Merge verification — BLOCKED(O8D-8)
+### O8D-9 Merge verification — READY
 - **Goal:** `merged` only when GitHub shows the PR merged, or `main` contains `reviewed_sha`; record `merge_sha`.
 - **Tests:** a merged PR whose merge does not contain `reviewed_sha` is not `merged`.
 
