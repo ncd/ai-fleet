@@ -16,7 +16,7 @@ import { PushVerifier } from './verifier.ts';
  * - the `main` ruleset (D23) of every repo with a publishing task waiting or running, kept fresher
  *   than the 5-minute gate; publishing waits behind that gate (O8d-7).
  * Each module decides its own cadence; the tick only calls them. Errors never stop the loop.
- * The private key comes from a KeyProvider; where it is stored is the owner's decision (DG-KEY).
+ * The private key comes from a KeyProvider: in `hub main`, the PEM file of O8d-2b (keyfile.ts).
  */
 
 export interface IntegrationOptions {
@@ -128,4 +128,22 @@ export class GitHubIntegration {
       if (!last || last.at + RULESET_REFRESH_MS <= this.now()) await this.rulesets.refresh(client, repo);
     }
   }
+}
+
+/**
+ * O8d-10b: bind the configured installation to a tenant (`tenantId`, or the Hub's only tenant).
+ * A changed App or installation starts from an empty repo scope (the next refresh fills it).
+ * Returns the tenant id; throws when the tenant is ambiguous or unknown.
+ */
+export function bindInstallation(hub: Hub, cfg: { appId: string; installationId: string; tenantId: string | null }, now = Date.now()): string {
+  const tenants = hub.store.all<{ id: string }>('SELECT id FROM tenants').map((t) => t.id);
+  const tenant = cfg.tenantId ?? (tenants.length === 1 ? tenants[0]! : null);
+  if (!tenant) throw new Error(tenants.length ? 'several tenants: set FLEET_GITHUB_TENANT' : 'no tenant yet: bootstrap the owner first');
+  if (!tenants.includes(tenant)) throw new Error('FLEET_GITHUB_TENANT is not a tenant of this Hub');
+  hub.store.run(`INSERT INTO github_integration (tenant_id, app_id, installation_id, repos, created_at, updated_at) VALUES (?,?,?,'[]',?,?)
+    ON CONFLICT (tenant_id) DO UPDATE SET
+      repos = CASE WHEN app_id = excluded.app_id AND installation_id = excluded.installation_id THEN repos ELSE '[]' END,
+      app_id = excluded.app_id, installation_id = excluded.installation_id, updated_at = excluded.updated_at`,
+  tenant, cfg.appId, cfg.installationId, now, now);
+  return tenant;
 }

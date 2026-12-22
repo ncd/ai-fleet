@@ -8,6 +8,10 @@
  *   FLEET_NODE_TIMEOUT_MS / FLEET_LOST_AFTER_MS / FLEET_TICK_MS   optional timing overrides
  *   FLEET_UI_DIR                PWA directory served at /app/ (empty string disables)
  *   FLEET_EXT_HUB_API=1         enable the dormant mode B extension (Hub-owned API keys + gateway); off by default
+ *   FLEET_GITHUB_APP_KEY_FILE / FLEET_GITHUB_APP_ID / FLEET_GITHUB_INSTALLATION_ID
+ *                               the read-only GitHub App (all three or none; the key is a 0600 PEM file,
+ *                               see docs/runbook-operations.md). Invalid → the Hub refuses to start.
+ *   FLEET_GITHUB_API_URL / FLEET_GITHUB_TENANT   optional API origin (tests) and tenant to bind
  * `doctor` (npm run hub -- doctor): check the configuration above without starting (P1).
  * `backup <file>`, `restore-check <file>`, `retention --days N [--apply]`: database maintenance (P3).
  */
@@ -51,6 +55,17 @@ if (['backup', 'restore-check', 'retention'].includes(process.argv[2] ?? '')) {
   }
 }
 
+// O8d-2b/O8d-10b: the GitHub App configuration is checked before anything is created (fail closed).
+const { AppKeyError, githubConfigFromEnv, readAppKeyFile, appKeyFileProvider } = await import('./github/keyfile.ts');
+let githubCfg: ReturnType<typeof githubConfigFromEnv> = null;
+try {
+  githubCfg = githubConfigFromEnv(process.env);
+  if (githubCfg) readAppKeyFile(githubCfg.keyFile);
+} catch (err) {
+  console.error(`[hub] refusing to start: ${err instanceof AppKeyError ? err.message : 'the GitHub App configuration is invalid'}`);
+  process.exit(1);
+}
+
 const dataDir = path.resolve(process.env.FLEET_DATA_DIR ?? '.fleet');
 mkdirSync(dataDir, { recursive: true, mode: 0o700 });
 const keyFile = path.join(dataDir, 'master.key');
@@ -79,10 +94,28 @@ if (email && !hub.store.get('SELECT id FROM tenants LIMIT 1')) {
   console.log(`[hub] bootstrapped owner ${email}; token written to ${tokenFile}`);
 }
 
+let github: { start(): void; stop(): Promise<void> } | null = null;
+if (githubCfg) {
+  const { GitHubIntegration, bindInstallation } = await import('./github/integration.ts');
+  let tenant: string;
+  try {
+    tenant = bindInstallation(hub, githubCfg);
+  } catch (err) {
+    console.error(`[hub] refusing to start: GitHub integration: ${(err as Error).message}`);
+    process.exit(1);
+  }
+  const integration = new GitHubIntegration(hub, { key: appKeyFileProvider(githubCfg.keyFile), baseUrl: githubCfg.baseUrl });
+  github = integration;
+  console.log(`[hub] GitHub read integration configured (app ${githubCfg.appId}, installation ${githubCfg.installationId}, tenant ${tenant})`);
+} else {
+  console.log('[hub] GitHub read integration off (no FLEET_GITHUB_APP_KEY_FILE)');
+}
+
 const url = await hub.start();
+github?.start();
 console.log(`[hub] listening on ${url} (MCP: ${url}/mcp)`);
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
   process.on(sig, () => {
-    hub.stop().finally(() => process.exit(0));
+    (github?.stop() ?? Promise.resolve()).catch(() => undefined).then(() => hub.stop()).finally(() => process.exit(0));
   });
 }

@@ -65,3 +65,49 @@ npm run hub -- retention --days 30 --apply    # deletes old events of ended sess
 - **The owner token:** issue a new owner token, update the clients, then revoke the old one.
 - **The Git PAT** (D20) and the macOS isolation: see `docs/runbook-macos-isolation.md` §7.
 - **The master key:** not rotatable in place yet. Keep it with the backups, never in the repository or a chat.
+- **The GitHub App private key:** see section 8.
+
+## 8. GitHub App private key (O8d-2b, DG-KEY = B)
+
+The Hub reads GitHub with a read-only GitHub App. Its private key is a PEM file on the Hub host. It never goes into the database, the PWA, MCP, events, logs or Git. **Creating the App and its key, and connecting to real GitHub, are separate owner approvals (DG-G2RO).** The Hub never creates a key.
+
+**Install** (as the Hub's service user `__HUB_USER__`):
+
+```sh
+install -d -m 700 ~/.config/ai-fleet/github                 # the key directory: owned by the Hub user (or root), 0700
+install -m 600 ~/Downloads/<app>.private-key.pem ~/.config/ai-fleet/github/app.pem
+rm -P ~/Downloads/<app>.private-key.pem                     # no copy left behind (Linux: shred -u)
+```
+
+Then add three variables to the Hub service (plist `EnvironmentVariables`, or systemd `Environment=`), all three or none:
+
+| Variable | Value |
+|---|---|
+| `FLEET_GITHUB_APP_KEY_FILE` | absolute path of the PEM, e.g. `/Users/me/.config/ai-fleet/github/app.pem` |
+| `FLEET_GITHUB_APP_ID` | the App id (numeric) |
+| `FLEET_GITHUB_INSTALLATION_ID` | the installation id on the owner's account (numeric) |
+| `FLEET_GITHUB_TENANT` | optional: only when the Hub has several tenants |
+
+Run `npm run hub -- doctor` first: the `github` line must be `ok … key file ok`.
+
+**Fail closed.** The Hub refuses to start (and `doctor` reports `CRIT`) when:
+- only some of the variables are set, or an id is not numeric;
+- the key file is missing, a symlink, not owned by the Hub user, readable by group or others (must be 0600 or 0400), empty, over 16 KiB, or not an RSA private key;
+- the key directory is a symlink, owned by another user (root is allowed), writable by group or others, or open to others.
+
+The error names the rule that failed, never the content. While the Hub runs, the key is checked and read again each time a token is minted (about hourly). If the file breaks at that point, GitHub reads stop with a generic `auth` error in the task's Git state. Publishing stays gated, and nothing falls back to anything else.
+
+**Rotate** (no restart needed):
+1. In the App settings on GitHub, generate a new private key. GitHub keeps the old key valid until you delete it.
+2. Swap the file atomically in the same directory: `install -m 600 new.pem ~/.config/ai-fleet/github/app.pem.new && mv ~/.config/ai-fleet/github/app.pem.new ~/.config/ai-fleet/github/app.pem`.
+3. Wait for the next token mint, or restart the Hub to use the new key at once. Check that `doctor` is ok and the PWA shows verified Git states.
+4. Delete the old key in the App settings. Delete any other copy.
+
+On a suspected leak, delete the key in the App settings first; that revokes it everywhere. Then install a new one as above.
+
+**Backup and recovery.**
+- `npm run hub -- backup` does not contain the key, by design.
+- A key can always be regenerated in the App settings, so a backup is optional. If you keep one, store it like `master.key`: offline or in a password manager, never next to the DB backup, in the repository or in a chat.
+- **Recovery after losing the host:** restore the DB (section 6). Then either install the backed-up PEM, or generate a new key in the App settings (deleting the old one) and install it as above. The installation id and the repo scope stay the same.
+- **Recovery after losing the key file only:** generate a new key, install it, and delete the old one in the App settings.
+- **Turning the integration off:** remove the three variables and restart. Git tasks then stay on the no-integration path, as before O8d.

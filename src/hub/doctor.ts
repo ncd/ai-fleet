@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { isIP } from 'node:net';
 import path from 'node:path';
+import { AppKeyError, githubConfigFromEnv, readAppKeyFile } from './github/keyfile.ts';
 
 /**
  * P1: `npm run hub -- doctor`. Read-only checks of a Hub's configuration before it serves:
@@ -89,7 +90,7 @@ export function doctor(input: DoctorInput): Check[] {
   if (env.FLEET_EXT_HUB_API === '1') out.push({ level: 'warn', check: 'mode B', detail: 'FLEET_EXT_HUB_API=1: the dormant Hub-owned API key extension is enabled' });
   if (env.FLEET_BOOTSTRAP_EMAIL) out.push({ level: 'warn', check: 'bootstrap', detail: 'FLEET_BOOTSTRAP_EMAIL is set; remove it after the first start' });
   if (env.FLEET_UI_DIR !== '' && env.FLEET_UI_DIR && !existsSync(env.FLEET_UI_DIR)) out.push({ level: 'warn', check: 'ui', detail: `FLEET_UI_DIR=${env.FLEET_UI_DIR} does not exist` });
-  out.push({ level: 'ok', check: 'github', detail: 'GitHub read integration: off (key storage is an open owner decision, DG-KEY)' });
+  out.push(githubCheck(env));
   if (input.tailscale) {
     try {
       const st = JSON.parse(input.tailscale) as { Self?: { TailscaleIPs?: string[]; DNSName?: string } };
@@ -101,6 +102,18 @@ export function doctor(input: DoctorInput): Check[] {
     }
   }
   return out;
+}
+
+/** O8d-2b: the GitHub App configuration, with the same rules the Hub applies at start (fail closed). */
+export function githubCheck(env: Record<string, string | undefined>): Check {
+  try {
+    const cfg = githubConfigFromEnv(env);
+    if (!cfg) return { level: 'ok', check: 'github', detail: 'GitHub read integration: off (FLEET_GITHUB_APP_KEY_FILE not set)' };
+    readAppKeyFile(cfg.keyFile);
+    return { level: 'ok', check: 'github', detail: `GitHub read integration: on (app ${cfg.appId}, installation ${cfg.installationId}, ${cfg.baseUrl}; key file ok)` };
+  } catch (err) {
+    return { level: 'crit', check: 'github', detail: `${err instanceof AppKeyError ? err.message : 'invalid configuration'}; the Hub will refuse to start` };
+  }
 }
 
 /** The local `tailscale status --json`, or null (no binary, not running, or slow). */
