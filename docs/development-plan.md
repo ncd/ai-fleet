@@ -47,7 +47,7 @@ Invariants that every milestone keeps:
 | Git workspaces | O8.0 | Done and accepted |
 | | O8a | **Done** (`b85bcba` + review fixes `ba81375`); owner review of the fixes pending, non-blocking |
 | | O8b | **Done** on `feat/o8b-git-engine` (O8B-1…O8B-8, incl. O8B-4A); owner closed the O8b decisions 2026-12-22 |
-| | O8d | In progress on `feat/o8d-github-read` (O8D-1 next) |
+| | O8d | In progress on `feat/o8d-github-read`: O8D-1 done; O8D-2 waits for the owner's OK on an additive Hub DB migration |
 | | O8c, O8e → O8g, O8b2 | Planned (backlog) |
 | | G2-ro, G2 | Owner gates |
 | Stats | O9 | Proposal, owner gate DG-O9 |

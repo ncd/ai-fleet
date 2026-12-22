@@ -116,15 +116,18 @@ export class GitServer {
     return this.commit(repo, 'main', opts.files ?? { 'README.md': `# ${repo}\n` }, 'seed');
   }
 
-  /** Add a commit to `branch` of the bare repo (through a scratch clone); returns its SHA. */
-  commit(repo: string, branch: string, files: Record<string, string>, message = 'change'): string {
+  /** Add a commit to `branch` of the bare repo (through a scratch clone); returns its SHA. A new branch starts at `from`. */
+  commit(repo: string, branch: string, files: Record<string, string>, message = 'change', from?: string): string {
     const bare = path.join(this.root, `${repo}.git`);
     const work = mkdtempSync(path.join(tmpdir(), 'fleet-git-work-'));
     try {
       const fmt = fixtureGit(bare, ['rev-parse', '--show-object-format']);
       fixtureGit(work, ['init', '-q', '-b', branch, `--object-format=${fmt}`]);
       try {
-        fixtureGit(work, ['-c', 'protocol.file.allow=always', 'fetch', '-q', bare, branch]);
+        // A new branch starts from `from` (a branch of the same repo), else from nothing.
+        const start = this.head(repo, branch) ? branch : from;
+        if (!start) throw new Error('new branch');
+        fixtureGit(work, ['-c', 'protocol.file.allow=always', 'fetch', '-q', bare, start]);
         fixtureGit(work, ['reset', '-q', '--hard', 'FETCH_HEAD']);
       } catch { /* new branch / empty repo */ }
       for (const [f, content] of Object.entries(files)) {

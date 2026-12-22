@@ -53,9 +53,9 @@ No task may:
 | O8B-5 | Secret scan and commit checks | DONE (`cacf73f`) |
 | O8B-6 | Commit after the turn (D24 identity) | DONE (`e8ec218`) |
 | O8B-7 | Session wiring: Git sessions end to end on a node | DONE (`bb26691`) |
-| O8B-8 | Docker node with Git (read-only) | DONE |
-| O8D-1 | Fake GitHub API (test support) | READY |
-| O8D-2 | App auth (JWT → installation token) and key storage | BLOCKED(O8D-1) |
+| O8B-8 | Docker node with Git (read-only) | DONE (`7c025e9`) |
+| O8D-1 | Fake GitHub API (test support) | DONE |
+| O8D-2 | App auth (JWT → installation token) and key storage | GATE (DB migration: owner OK needed) |
 | O8D-3 | Installation repo refresh | BLOCKED(O8D-2) |
 | O8D-4 | `base_sha` resolution | BLOCKED(O8D-3) |
 | O8D-5 | Push verifier (D25) | BLOCKED(O8D-4, O8C-1) |
@@ -449,7 +449,7 @@ Common to all O8b tasks:
 
 All against the fake API.
 
-### O8D-1 Fake GitHub API — READY
+### O8D-1 Fake GitHub API — DONE
 - **Goal:** test support implementing the endpoints the Hub will call, backed by the O8B-2 bare repos:
   - `/app/installations/:id/access_tokens`;
   - `/installation/repositories`;
@@ -467,8 +467,30 @@ All against the fake API.
 - **AC:** each endpoint returns GitHub-shaped JSON; requests are recorded for assertions.
 - **Tests:** smoke tests.
 - **Security/compat:** test only; loopback.
+- **Result:** `test/support/fake-github.ts`, branch `feat/o8d-github-read` (A-1).
+  - *App auth:*
+    - RS256 JWTs are verified with the test App's public key: `iss`, `iat`/`exp`, a 10-minute limit, and the RS256 header.
+    - `POST /app/installations/:id/access_tokens` mints `ghs_…` tokens with an expiry, scoped to the installation's repos.
+    - Requesting a permission the installation does not have (any `write` for the read-only App) → 422.
+    - Every token-request body is recorded (O8D-2 will assert that only read permissions are asked for).
+  - *Endpoints:*
+    - `/installation/repositories` with pagination and `Link`;
+    - `commits/:ref` (sha, tree, parents; an unknown SHA → 422, an unknown ref → 404);
+    - `git/ref/heads/*`;
+    - `compare/a...b` (status, ahead/behind, merge base, commits, files), backed by the real bare repos of the O8B-2 `GitServer`;
+    - `pulls?head=&state=`, `commits/:sha/check-runs`, `rules/branches/:b`, `rulesets/:id`, all set by the test.
+  - Repos outside the installation → 404, like GitHub.
+  - *Realism:*
+    - a missing User-Agent → 403;
+    - any write method → 403 "Resource not accessible by integration";
+    - token expiry follows an injectable clock, and `revokeTokens()` revokes them.
+  - *Faults:* one-shot (or n-shot) 5xx, primary 403 and secondary 429 rate limits with `Retry-After` and `x-ratelimit-*`, malformed JSON, and hang.
+  - *Recording:* requests are kept as method, path, auth kind, installation and status; raw tokens are never kept.
+  - `GitServer.commit(…, from)` starts a new branch from an existing one.
+  - Test App keys are 2048-bit RSA, the size GitHub issues; test only.
+  - *Evidence:* `test/fake-github.test.ts` 5/5; default suite 199/199 ×2; ext 23 + 1 skip.
 
-### O8D-2 App auth and key storage — BLOCKED(O8D-1)
+### O8D-2 App auth and key storage — GATE (DB migration)
 - **Goal:**
   - RS256 JWT with `node:crypto`, exchanged for an installation token held in memory only;
   - `github_integration.private_key_enc` (additive `ALTER TABLE ADD COLUMN`), encrypted with `secrets.ts`;
@@ -484,6 +506,7 @@ All against the fake API.
   - a canary key is never found in DB plaintext, logs or responses;
   - a wrong key gives a clear error and no state change.
 - **Security/compat:** schema change is additive (migration rule: noted in the commit); D12.
+- **Gate:** it adds a column to the Hub database (`ALTER TABLE github_integration ADD COLUMN private_key_enc`). Owner rule: ask before database migrations, so this waits for an explicit OK.
 
 ### O8D-3 Installation repo refresh — BLOCKED(O8D-2)
 - **Goal:** refresh `github_integration.repos` from `/installation/repositories` (canonical ids) on a schedule and on demand.
