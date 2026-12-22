@@ -1136,7 +1136,17 @@ All against the fake API.
     - Impact this time: a read-only fetch and a local commit, nothing written to GitHub.
     - **Same gap for D23:** a publishing attempt created while the ruleset was verified could be placed and push after the attestation went stale.
     - Proposed fix (small): in `schedule()` step 2, for a task session with a Git workspace, re-run `gitScopeGapForTask` and, for `publish: branch`, the publishing gate before assigning. On a gap, leave the session queued and set the task's wait reason (A-10: queued attempts wait). Add tests: a scope removed while waiting for a node, and a gate closed while waiting.
-    - NEEDS_OWNER_DECISION: a product code change.
+    - **DONE (DG-F3 approved 2026-12-22):**
+      - `schedule()` step 2 calls `gitPlacementGap` before assigning a Git task's session: the scope re-check, plus the D23 gate for `publish: branch`. On a gap, `holdGitAttempt` keeps the session `queued`, sets the task's `wait_reason` and a `waiting` event, and assigns no node (A-10).
+      - `clearGitHold` drops that reason once the gap is gone, so a later blocker such as quota is not shown as a Git one.
+      - `enforceGitScope` also revokes a queued task whose attempt is `assigned` (start not delivered yet), never a finished task.
+      - `pendingCommands` drops an undelivered `start` of a cancelled or ended session (in a transaction). It marks the session `cancelled_before_start` only while it is still `assigned`.
+    - *Evidence:* `test/git-placement-recheck.test.ts` (7): scope revoked while waiting; D23 closed while waiting (no branch pushed until reopened); publish:none not held; a stale reason cleared; an assigned attempt revoked and never started; a cancelled task left untouched; a lost ack not mislabelled. Each of tests 1, 2 and 4–7 fails with its fix removed.
+    - **Independent review:** 2 rounds.
+      - Round 1: a stale wait reason; assigned sessions escaped revocation.
+      - Round 2: the revocation query could rewrite finished tasks; the start drop could mislabel a started session, and was not in a transaction.
+      - All fixed with tests.
+    - **Not covered (owner to confirm scope):** D23 gates dispatch only. A quota-paused publishing session that auto-resumes, a running session, and an attempt assigned before the gate closed but not yet delivered are not stopped by D23. Scope revocation does cover running and assigned attempts.
   - **T14:**
     - Partial pass: scope refreshed at 13:21:40 (≤ 10 min); a new task on the removed repo was refused.
     - **Fail:** the waiting attempt ran (G2RO-F3).

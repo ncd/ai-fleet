@@ -420,6 +420,19 @@ export class Hub {
   }
 
   private pendingCommands(nodeId: string) {
+    // A `start` for a session cancelled or finished before delivery is dropped (acked), so a revoked
+    // attempt never starts on the node (G2RO-F3 review). The matching `cancel` is then a no-op there.
+    const dropped = this.store.all<{ id: number; session_id: string }>(`SELECT id, session_id FROM commands WHERE node_id = ? AND acked = 0
+      AND json_extract(payload,'$.type') = 'start' AND session_id IN (SELECT id FROM sessions WHERE desired = 'cancelled' OR state IN ('completed','failed','cancelled','lost'))`, nodeId);
+    for (const c of dropped) {
+      this.store.tx(() => {
+        this.store.run('UPDATE commands SET acked = 1 WHERE id = ? AND acked = 0', c.id);
+        // Only a session still `assigned` is known not to have started; otherwise the node may have
+        // started it (an ack can be lost), and its own `cancelled` report ends it.
+        const sess = this.store.get<SessionRow>('SELECT * FROM sessions WHERE id = ?', c.session_id);
+        if (sess && sess.state === 'assigned') this.markTerminal(sess, 'cancelled', 'cancelled_before_start');
+      });
+    }
     return this.store
       .all<{ id: number; payload: string }>('SELECT id, payload FROM commands WHERE node_id = ? AND acked = 0 ORDER BY id LIMIT 100', nodeId)
       .map((c) => ({ id: c.id, ...JSON.parse(c.payload) }));
@@ -713,6 +726,15 @@ export class Hub {
           this.waitingEvent(s, 'hub_api extension disabled');
           continue;
         }
+        // G2RO-F3: a Git attempt is re-checked when it is placed, not only when it was created. While it
+        // waited for a node, its repo may have left a scope or the D23 publishing gate may have closed.
+        // Then it stays queued with the reason (A-10) and is not assigned.
+        const gitGap = s.task_id ? this.gitPlacementGap(s.task_id) : null;
+        if (gitGap) {
+          this.holdGitAttempt(s, gitGap);
+          continue;
+        }
+        if (s.task_id) this.clearGitHold(s.task_id);
         const a = this.account(s.account_id);
         if (this.accountBlocked(a, now) || !this.accountHasCapacity(a)) continue;
         const spec = JSON.parse(s.spec) as SessionSpec;
@@ -1626,8 +1648,9 @@ export class Hub {
   enforceGitScope(tenantId: string): string[] {
     const stopped: string[] = [];
     this.store.tx(() => {
-      const rows = this.store.all<TaskRow>(`SELECT t.* FROM tasks t JOIN git_workspaces w ON w.task_id = t.id
-        WHERE t.tenant_id = ? AND t.status = 'running' AND t.current_session_id IS NOT NULL`, tenantId);
+      // G2RO-F3 review: an attempt already assigned to a node (start not yet delivered) counts as dispatched.
+      const rows = this.store.all<TaskRow>(`SELECT t.* FROM tasks t JOIN git_workspaces w ON w.task_id = t.id JOIN sessions s ON s.id = t.current_session_id
+        WHERE t.tenant_id = ? AND (t.status = 'running' OR (t.status = 'queued' AND s.state = 'assigned'))`, tenantId);
       for (const t of rows) {
         const ws = this.gitWorkspace(t.id)!;
         const gap = this.gitScopeGapForTask(t, ws);
@@ -1942,6 +1965,34 @@ export class Hub {
   private gitScopeGap(ctx: HubCtx, job: JobRow, git: TaskGitSpec, nodeIds: readonly string[] | null = null): string | null {
     const scope = ctx.job ? this.tokenRepos(ctx) : (JSON.parse(job.grant ?? '{}') as JobGrant).allowedRepos;
     return repoScopeGap(git.repo, { job: scope, installation: this.installationRepos(job.tenant_id), nodes: this.nodeRepos(job.tenant_id, git.publish, nodeIds) });
+  }
+
+  /**
+   * G2RO-F3: what blocks placing a Git task's waiting attempt now: a scope gap, or for `publish: branch`
+   * the D23 publishing gate. Null for non-Git tasks and when placement may proceed.
+   */
+  private gitPlacementGap(taskId: string): string | null {
+    const t = this.task(taskId);
+    const ws = t ? this.gitWorkspace(t.id) : undefined;
+    if (!t || !ws) return null;
+    return this.gitScopeGapForTask(t, ws) ?? (ws.publish === 'branch' && this.gitPublishGate ? this.gitPublishGate(t.tenant_id, ws.repo) : null);
+  }
+
+  /**
+   * The gap is gone: drop a scope or D23 reason left by holdGitAttempt, so a later blocker (quota,
+   * capacity, no node) is not reported as a Git one. Other reasons are left alone.
+   */
+  private clearGitHold(taskId: string): void {
+    const t = this.task(taskId);
+    const r = t?.wait_reason;
+    if (t && r && ((r.startsWith('git: repo ') && r.includes(' is no longer in the ')) || r.endsWith('(D23)'))) this.updateTask(t.id, { wait_reason: null });
+  }
+
+  /** Keep a waiting Git attempt queued with the reason (A-10): no node, no command, the session stays `queued`. */
+  private holdGitAttempt(s: SessionRow, reason: string): void {
+    const t = this.task(s.task_id!)!;
+    if (t.wait_reason !== reason) this.updateTask(t.id, { wait_reason: reason });
+    this.waitingEvent(s, reason);
   }
 
   /** The same scopes re-checked before every attempt (a grant or installation may have changed). */
