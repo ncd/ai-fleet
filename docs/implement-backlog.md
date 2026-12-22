@@ -63,7 +63,8 @@ No task may:
 | O8D-4 | `base_sha` resolution | DONE (`baa8bab`) |
 | O8D-5 | Push verifier (D25) | DONE (`42e0506`) |
 | O8D-6 | Placement-time scope re-check and revocation | DONE (`423f156`) |
-| O8D-7 | Ruleset verification (D23) | DONE |
+| O8D-7 | Ruleset verification (D23) | DONE (`a5b847c`, test fix `see T-3`) |
+| T-3 | O8D-6 scope test raced placement under load | DONE |
 | O8D-8 | PR and CI polling | READY |
 | O8D-9 | Merge verification | BLOCKED(O8D-8) |
 | O8C-1 | Refspec guard and push | DONE (`0aabf30`) |
@@ -141,6 +142,13 @@ No task may:
 - **Security/compat:** test only.
 - **Result:** the `cli stopped` wait allows 30 s, with a comment on why. *Evidence:* the case alone 30/30; full default suite 165/165 three times in a row; ext 23 + 1 skip.
 - **Follow-up:** the real CLI on a managed host can be delayed the same way at startup. Cancel still works, because SIGINT stays pending until the CLI handles it. Worth a line in the operations doc (P3).
+
+### T-3 O8D-6 scope test raced placement under load — DONE
+- **Found:** `a5b847c` (O8D-7) was committed while the full suite showed 1 failure. That was a process slip: the commit step did not check the count first. The failure was `test/github-scope.test.ts`; alone it passed 3/3.
+- **Root cause:** the test's "queued" Git task was created before the revocation. Under suite load the Hub placed it on the node first, so it completed instead of waiting. The product was right: it was dispatched while the repo was still in scope. Creating the task after the revocation is impossible, because `task_create` already refuses an out-of-scope repo.
+- **Fix:** the Git task now depends on a 4-second non-Git task, so it is placed only after the revocation and must wait with the reason. Deterministic.
+- **Evidence:** default suite 228/228 three runs in a row.
+- **Process:** the commit step now requires the suite summary to show `fail 0` before committing.
 
 ## O8b — Node Git engine (plan-o8 16.2.1, 16.13)
 
