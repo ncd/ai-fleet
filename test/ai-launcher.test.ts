@@ -78,6 +78,25 @@ describe('O8B2-2 UID self-check', () => {
     await assert.rejects(verifyAiIsolation(p, async () => { throw new Error('exit 1'); }, uid), /uidProbe failed/);
   });
 
+  it('DF-8: aiIsolation owner-waived starts with a warning; other values refuse; a launcher still wins', async () => {
+    const { verifyAiIsolation } = await import('../src/agent/policy.ts');
+    const never = async () => { throw new Error('must not run'); };
+    const waived = await verifyAiIsolation({ ...withCred, aiIsolation: 'owner-waived' }, never, uid);
+    assert.equal(waived.length, 1);
+    assert.match(waived[0]!, /own OS user \(aiIsolation: owner-waived, D19 waiver\); they can read the node's Git credential/);
+    assert.deepEqual(await verifyAiIsolation({ ...base, aiIsolation: 'owner-waived' }, never, uid), [], 'no credential: nothing to waive');
+    await assert.rejects(verifyAiIsolation(withCred, never, uid), /refusing to start/, 'without the field: refuses as before');
+    await assert.rejects(verifyAiIsolation({ ...withCred, aiIsolation: 'off' as any }, never, uid), /aiIsolation must be 'owner-waived'/);
+    await assert.rejects(verifyAiIsolation({ ...base, aiIsolation: true as any }, never, uid), /aiIsolation must be 'owner-waived'/);
+    // Launcher + waiver: the launcher path runs (probe checked, same UID still refuses) and the waiver is reported unused.
+    const both = { ...withCred, aiLauncher: launcher, aiIsolation: 'owner-waived' as const };
+    const seen: string[][] = [];
+    const w = await verifyAiIsolation(both, async (argv) => { seen.push(argv); return '502\n'; }, uid);
+    assert.deepEqual(seen, [launcher.uidProbe]);
+    assert.match(w.join('\n'), /owner-waived' is unused/);
+    await assert.rejects(verifyAiIsolation(both, async () => `${uid}\n`, uid), /agent's own OS user/);
+  });
+
   it('a real agent with a same-user probe refuses to start', async () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'uid-'));
     const token = path.join(dir, 'token');

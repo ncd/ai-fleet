@@ -95,4 +95,13 @@ describe('DF-2 dogfood check', () => {
     }
     assert.deepEqual(at('crit', run(config({ aiLauncher: { command: ['sudo'] } }))), ['ai isolation']);
   });
+
+  it('DF-8: the owner waiver is a warn (naming it), an invalid value is crit; a launcher still passes', () => {
+    const waived = run(config({ aiLauncher: undefined, aiIsolation: 'owner-waived' }));
+    assert.deepEqual([at('crit', waived), at('warn', waived)], [[], ['ai isolation']]);
+    assert.match(waived.find((c) => c.check === 'ai isolation')!.detail, /aiIsolation: owner-waived \(D19 waiver/);
+    assert.deepEqual(at('crit', run(config({ aiLauncher: undefined, aiIsolation: 'yes' }))), ['ai isolation']);
+    const both = run(config({ aiIsolation: 'owner-waived' }));
+    assert.deepEqual([at('crit', both), at('warn', both)], [[], []]);
+  });
 });

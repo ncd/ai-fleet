@@ -90,7 +90,7 @@ function nodeChecks(config: unknown, repo: RepoId): Check[] {
   out.push(list(policy.agents).includes('claude-code')
     ? check('ok', 'node agents', 'claude-code allowed')
     : check('crit', 'node agents', 'policy.agents must include "claude-code"'));
-  out.push(isolationCheck(policy.aiLauncher as LocalPolicy['aiLauncher']));
+  out.push(isolationCheck(policy.aiLauncher as LocalPolicy['aiLauncher'], policy.aiIsolation));
 
   const roots = list(policy.workspaceRoots);
   if (!roots.length) out.push(check('crit', 'workspace root', 'policy.workspaceRoots is empty'));
@@ -107,12 +107,19 @@ function nodeChecks(config: unknown, repo: RepoId): Check[] {
   return out;
 }
 
-/** The agent itself refuses to start without a launcher and uidProbe here (verifyAiIsolation, TG17). */
-function isolationCheck(launcher: LocalPolicy['aiLauncher']): Check {
+/**
+ * The agent itself refuses to start without a launcher and uidProbe here (verifyAiIsolation, TG17),
+ * unless the owner waived it (`aiIsolation: 'owner-waived'`, DF-8): then it starts, with a warning.
+ */
+function isolationCheck(launcher: LocalPolicy['aiLauncher'], waiver: unknown): Check {
   const name = 'ai isolation';
   const refusal = 'the agent currently refuses to start with a Git credential and claude-code';
+  if (waiver !== undefined && waiver !== 'owner-waived') return check('crit', name, `policy.aiIsolation must be "owner-waived" when set (the agent refuses to start)`);
   try {
-    if (!checkAiLauncher(launcher)) return check('crit', name, `no aiLauncher: ${refusal} (D19/TG17); set up the fleet-ai user (DG-B2, runbook-macos-isolation.md)`);
+    if (!checkAiLauncher(launcher)) {
+      if (waiver === 'owner-waived') return check('warn', name, 'aiIsolation: owner-waived (D19 waiver, DF-8): AI CLIs run as the agent\'s own OS user and can read the node\'s Git credential');
+      return check('crit', name, `no aiLauncher: ${refusal} (D19/TG17); set up the fleet-ai user (DG-B2, runbook-macos-isolation.md), or set aiIsolation: "owner-waived"`);
+    }
   } catch (err) {
     return check('crit', name, (err as Error).message);
   }

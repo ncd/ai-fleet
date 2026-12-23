@@ -28,6 +28,13 @@ export interface LocalPolicy {
    * holds the Git credential). No shell; the CLI and its arguments follow the launcher's argv.
    */
   aiLauncher?: { command: string[]; uidProbe?: string[]; gid?: number };
+  /**
+   * DF-8: explicit owner waiver of D19/TG17 (owner decision 2026-12-23, for a dogfood node where a
+   * second OS user cannot be created). With `'owner-waived'` and no aiLauncher, a node that holds
+   * `git.credentialFile` and runs AI CLIs starts anyway (with a warning): the AI CLIs run as the
+   * agent's own OS user and can read the Git credential. An aiLauncher, if set, still wins.
+   */
+  aiIsolation?: 'owner-waived';
   git?: {
     repos: { repo: string; access: RepoAccess; remote?: string }[];
     /** O8c-2: a 0600 file with the node's Git token (D20), used only by the agent's fetch/push over https. */
@@ -139,12 +146,18 @@ export const AI_CLI_DRIVERS: readonly string[] = ['claude-code'];
  * O8b2-2 (TG17): a node that holds a write credential AND runs AI CLIs must run them as another OS
  * user. The launcher's UID probe must print a UID different from the agent's, else the agent refuses
  * to start (it never loads the credential). `run` executes an argv and returns stdout (injectable).
+ * DF-8: `aiIsolation: 'owner-waived'` replaces the refusal with a warning; returns warnings to log.
  */
-export async function verifyAiIsolation(policy: LocalPolicy, run: (argv: string[]) => Promise<string>, ownUid = process.getuid?.() ?? -1): Promise<void> {
+export async function verifyAiIsolation(policy: LocalPolicy, run: (argv: string[]) => Promise<string>, ownUid = process.getuid?.() ?? -1): Promise<string[]> {
+  const waived = policy.aiIsolation !== undefined;
+  if (waived && policy.aiIsolation !== 'owner-waived') throw new Error(`refusing to start: policy.aiIsolation must be 'owner-waived' when set (DF-8)`);
   const writes = policy.git?.credentialFile !== undefined;
   const ai = policy.agents.some((a) => AI_CLI_DRIVERS.includes(a));
-  if (!writes || !ai) return;
+  if (!writes || !ai) return [];
   const probe = policy.aiLauncher?.uidProbe;
+  if (!policy.aiLauncher && waived) {
+    return ['AI CLIs run as the agent\'s own OS user (aiIsolation: owner-waived, D19 waiver); they can read the node\'s Git credential'];
+  }
   if (!policy.aiLauncher || !probe) {
     throw new Error('refusing to start: this node holds a Git write credential and runs AI CLIs, so policy.aiLauncher (with uidProbe) must run them as another OS user (D19/TG17)');
   }
@@ -156,4 +169,5 @@ export async function verifyAiIsolation(policy: LocalPolicy, run: (argv: string[
   }
   if (!/^\d{1,10}$/.test(out)) throw new Error('refusing to start: the aiLauncher uidProbe did not print a UID');
   if (Number(out) === ownUid) throw new Error('refusing to start: AI CLIs would run as the agent\'s own OS user, which holds the Git write credential (TG17)');
+  return waived ? ['policy.aiIsolation \'owner-waived\' is unused: aiLauncher runs AI CLIs as another OS user'] : [];
 }

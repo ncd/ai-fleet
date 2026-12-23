@@ -187,7 +187,7 @@ export class NodeAgent {
 
   async start(): Promise<void> {
     // O8b2-2: never run with a write credential while AI CLIs share the agent's OS user.
-    await verifyAiIsolation(this.opts.policy, this.opts.uidProbeRunner ?? runArgv);
+    for (const w of await verifyAiIsolation(this.opts.policy, this.opts.uidProbeRunner ?? runArgv)) console.warn(`[agent] ${this.opts.name}: WARNING: ${w}`);
     if (this.opts.stateDir) {
       this.store = new AgentStore(this.opts.stateDir);
       this.recover();
