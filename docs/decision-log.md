@@ -54,7 +54,7 @@ The work pauses at these points. Each entry lists the decision needed, its impac
 | **DG-G2RO** | Create a dedicated test repo, the read-only GitHub App (Metadata, Contents, Pull requests, Checks, Commit statuses, Administration: read) installed only on it, and a read-only deploy key; approve a read-only run | First real GitHub contact; validates API assumptions (16.15 item 7) | Approve the run in plan-g2ro.md §10 (with R-2 probe yes, R-3 Mac host node) | **Approved 2026-12-22** (R-2 probe yes, R-3 Mac host node, Orca generates the deploy key). Start waits on the owner confirming this machine may hold keys. |
 | **DG-B2** | Create the macOS users `fleet-node` / `fleet-ai`, the group and the narrow sudo rule (runbook from O8b2) | System change on the owner's Mac | Do it after the O8b2 code and runbook are reviewed | Not yet reachable |
 | **DG-G2** | Create the single-repo fine-grained PAT (D20) and approve the write-enabled run | Writes to GitHub; uses quota | Only after G2-ro and DG-B2 pass and the ruleset is verified (D23) | Not yet reachable |
-| **DG-AI** | Any real AI CLI run (Claude Code on the subscription) | Consumes quota | Per run, with a stated budget | Closed |
+| **DG-AI** | Any real AI CLI run (Claude Code on the subscription) | Consumes quota | Per run, with a stated budget | **Standing approval for dogfood (2026-12-23):** real Claude Code, repo `ncd/ai-fleet` only, at most 10 sessions/day, stop on quota warnings. Anything else stays per run. |
 | **DG-O9** | Approve the O9 Stats proposal (metrics, levels, no transcripts) | Adds a feature track | Approve V1/V2 metrics now, V3 after O8d | Open, not blocking |
 | **DG-P4** | Enable Web Push to external push services (Apple/Google) | Outward-facing traffic; a VAPID key on the Hub | Implement against a fake endpoint first; enable later | Not yet reachable |
 | **DG-KEY** | Where the GitHub App private key lives on the Hub: (A) an encrypted DB column (migration) or (B) a 0600 PEM file named in Hub config (recommended) | Security boundary plus a DB migration | (B) | **Decided 2026-12-22: (B)**, no DB column, no migration (A-18) |
@@ -62,6 +62,8 @@ The work pauses at these points. Each entry lists the decision needed, its impac
 | **DG-F3** | Fix G2RO-F3: re-check Git scope and the D23 publishing gate when a waiting attempt is placed on a node (`schedule()` step 2) | Product code change; the gap affects scope revocation and D23 | Approve the small fix plus tests | **Approved and done 2026-12-22**; T14 re-run on real GitHub pending (owner) |
 | **DG-PUB** | Implement A-21's pre-publish re-check. Today the node pushes right after its last turn without asking the Hub (`agent.ts` ~572–577), so D23 is only checked at dispatch. The fix needs a new node→Hub call, a public node API addition. | Public API change (node protocol); blocks G2 | Approve the design in implement-backlog O8C-4 | **Approved 2026-12-22, option (a); done (A-22)** |
 | **DG-REL** | Push branches, merge to `main`, deploy | Irreversible or outward-facing | Owner-driven | Closed |
+
+Dogfood gates (2026-12-23): `ncd/ai-fleet` pushed and public (owner); ruleset 30326016 `main-protect` attested at `updated_at` 2026-12-23T13:51:23.931Z; App `ncd-fleet-test` installed on the repo (read-only); DG-G2 fine-grained PAT (Contents RW, `ncd/ai-fleet` only, 30 days) stored by the owner at `~/.config/ai-fleet/node/github-token` (0600); DG-B2 via macOS users declined (company machine) → isolation inside a Docker node (DF-7); DG-AI standing approval above.
 
 ## 4. Resolved questions log
 
