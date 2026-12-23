@@ -5,6 +5,7 @@ import { Fleet } from '../src/sim/fleet.ts';
 import { GitHubClient } from '../src/hub/github/client.ts';
 import { RulesetMonitor } from '../src/hub/github/ruleset.ts';
 import { FakeGitHub, testAppKeys } from './support/fake-github.ts';
+import { AgentStore } from '../src/agent/state.ts';
 import { fixtureGit, GitServer } from './support/git-server.ts';
 
 // O8C-4 (A-21, DG-PUB): every push needs a one-time permit the Hub issues right after a live D23 check.
@@ -265,6 +266,26 @@ describe('O8C-4 publish permits', () => {
     }
   });
 
+  it('R6: a stop of a non-durable node while waiting for a permit still cancels the attempt at once (unchanged)', async () => {
+    verdict = async () => CLOSED;
+    const id = await publishTask(`write nd.txt\n<<<\nnd\n>>>\n`);
+    await until(async () => audits('git.publish_permit_denied', id).length > 0, 'waiting for a permit');
+    const sid = ws(id).session_id as string;
+    const t0 = Date.now();
+    const old = f.agents.get('g')!;
+    await old.stop();
+    try {
+      // As before R6: no waiting at all, the attempt is cancelled locally (the Hub learns from the bye).
+      assert.ok(Date.now() - t0 < 5_000, `stop took ${Date.now() - t0} ms`);
+      await until(async () => old.sessionState(sid) === 'done', 'cancelled locally');
+      const states = f.hub.store.all<any>(`SELECT data FROM events WHERE session_id = ? AND type = 'state' ORDER BY id`, sid).map((r) => JSON.parse(r.data).state);
+      assert.ok(!states.includes('paused'), 'no durable state: never paused');
+      assert.equal(fleetBranches().includes(ws(id).branch), false, 'nothing pushed');
+    } finally {
+      await f.startAgent('g');
+    }
+  });
+
   it('without a D23 verifier (no GitHub integration) publishing fails closed', async () => {
     f.hub.setGitPublishVerifier(null);
     try {
@@ -370,5 +391,212 @@ describe('O8C-4 publish permits across an agent stop or restart', () => {
     const done = await published(id, sid);
     assert.match(fleetBranches(), new RegExp(`refs/heads/${done.git.branch}`));
     assert.equal(audits('git.publish_permit_issued', id).length, 1);
+  });
+  /** Failure cleanup: stop the current agent if it still runs, then start a fresh one. */
+  const freshAgent = async () => {
+    const a = f.agents.get('d') as any;
+    if (a?.running) await a.stop();
+    await f.startAgent('d');
+  };
+  /** Read the durable agent's own state file (the agent is stopped, so the store is closed). */
+  const stored = (sid: string) => {
+    const st = new AgentStore(f.stateDir('d'));
+    try { return st.loadSessions().find((x) => x.id === sid); } finally { st.close(); }
+  };
+  /** A D23 check the test controls: pending until released, like a GitHub call that takes its full 45 s. */
+  const slowCheck = () => {
+    let release!: (v: string | null) => void;
+    let entered = 0;
+    verdict = () => { entered++; return new Promise<string | null>((r) => { release = r; }); };
+    return { entered: () => entered, release: (v: string | null) => release(v) };
+  };
+
+  it('R6: a stop during a slow live D23 check ends it at once and stores paused(recovery) before closing; nothing pushes', async () => {
+    const check = slowCheck();
+    const t = await f.owner.call<any>('task_create', { jobId: job, title: 'pub', kind: 'execution', spec: { prompt: 'write slow.txt\n<<<\nslow\n>>>\n' }, git: { repo: APP, baseRef: 'main', publish: 'branch' } });
+    f.hub.store.run('UPDATE git_workspaces SET base_sha = ? WHERE task_id = ?', seed, t.id);
+    f.hub.schedule();
+    await until(async () => check.entered() > 0, 'the Hub is inside the live D23 check');
+    const sid = ws(t.id).session_id as string;
+    const before = fleetBranches();
+    const t0 = Date.now();
+    await f.agents.get('d')!.stop();
+    let started = false;
+    try {
+      assert.ok(Date.now() - t0 < 3_000, `stop waited ${Date.now() - t0} ms for the D23 check`);
+      const local = stored(sid);
+      assert.deepEqual([local?.state, local?.pauseReason], ['paused', 'recovery'], 'the pause is in the state file');
+      assert.ok(local?.checkpoint, 'with its checkpoint');
+      assert.equal(stateEvents(sid).filter((e) => e.state === 'paused').at(-1)?.reason, 'recovery', 'and reached the Hub before stop returned');
+      check.release(null); // GitHub answers late, D23 holds: the Hub issues a permit nobody holds any more
+      await new Promise((r) => setTimeout(r, 300));
+      assert.equal(fleetBranches(), before, 'stopped: nothing pushed');
+      assert.equal(ws(t.id).state, 'local_committed');
+      verdict = async () => null;
+      await f.startAgent('d');
+      started = true;
+      await published(t.id, sid);
+    } finally {
+      if (!started) { verdict = async () => null; await freshAgent(); }
+    }
+  });
+
+  it('R6: a D23 check that errors, then a stop: paused(recovery) is stored, no push; after restart it publishes', async () => {
+    verdict = async () => { throw new Error('github 502'); };
+    const t = await f.owner.call<any>('task_create', { jobId: job, title: 'pub', kind: 'execution', spec: { prompt: 'write err.txt\n<<<\nerr\n>>>\n' }, git: { repo: APP, baseRef: 'main', publish: 'branch' } });
+    f.hub.store.run('UPDATE git_workspaces SET base_sha = ? WHERE task_id = ?', seed, t.id);
+    f.hub.schedule();
+    await until(async () => /verification error/.test((await task(t.id)).waitReason ?? ''), 'denied: verification error');
+    const sid = ws(t.id).session_id as string;
+    const before = fleetBranches();
+    await f.agents.get('d')!.stop();
+    let started = false;
+    try {
+      assert.deepEqual([stored(sid)?.state, stored(sid)?.pauseReason], ['paused', 'recovery']);
+      assert.equal(fleetBranches(), before, 'nothing pushed');
+      assert.equal(audits('git.publish_permit_issued', t.id).length, 0);
+      verdict = async () => null;
+      await f.startAgent('d');
+      started = true;
+      await published(t.id, sid);
+      assert.equal(audits('git.publish_permit_issued', t.id).length, 1);
+    } finally {
+      if (!started) { verdict = async () => null; await freshAgent(); }
+    }
+  });
+
+  it('R6: a session that misses the stop deadline is stored as paused(recovery) by stop() and its late outcome is ignored', async () => {
+    const opts = f.agentOptions.get('d')!;
+    opts.stopWaitMs = 300;
+    await f.restartAgent('d');
+    let started = false;
+    try {
+      verdict = async () => null;
+      // A long step the driver cannot interrupt: the session is still running when the deadline passes.
+      const t = await f.owner.call<any>('task_create', { jobId: job, title: 'pub', kind: 'execution', spec: { prompt: 'write late.txt\n<<<\nlate\n>>>\nrun python3 -c "import time; time.sleep(5)"\n' }, git: { repo: APP, baseRef: 'main', publish: 'branch' } });
+      f.hub.store.run('UPDATE git_workspaces SET base_sha = ? WHERE task_id = ?', seed, t.id);
+      f.hub.schedule();
+      await until(async () => (await task(t.id)).status === 'running' && ws(t.id).session_id, 'running');
+      const sid = ws(t.id).session_id as string;
+      await until(async () => f.hub.store.get<any>(`SELECT 1 AS x FROM events WHERE session_id = ? AND type = 'progress' AND data LIKE '%write late.txt%'`, sid), 'inside the long step');
+      const before = fleetBranches();
+      const t0 = Date.now();
+      await f.agents.get('d')!.stop();
+      const took = Date.now() - t0;
+      assert.ok(took < 2_500, `stop is bounded by stopWaitMs, not the 5 s step (took ${took} ms)`);
+      assert.deepEqual([stored(sid)?.state, stored(sid)?.pauseReason], ['paused', 'recovery'], 'stored as paused by stop() itself');
+      assert.deepEqual(stored(sid)?.checkpoint, { turn: 1, done: 1 }, 'the checkpoint from before the long step (a normal finish would store a later one)');
+      const n = stateEvents(sid).length;
+      await new Promise((r) => setTimeout(r, 5_500)); // the step ends and the driver reports late
+      assert.equal(stateEvents(sid).length, n, 'the late outcome is ignored');
+      assert.deepEqual([stored(sid)?.state, stored(sid)?.pauseReason], ['paused', 'recovery']);
+      assert.equal(fleetBranches(), before, 'nothing pushed after the stop');
+      delete opts.stopWaitMs;
+      await f.startAgent('d');
+      started = true;
+      await published(t.id, sid);
+    } finally {
+      delete opts.stopWaitMs;
+      if (!started) await freshAgent();
+    }
+  });
+  it('R6: a stop whose deadline passes during a Git commit waits the commit out, so its claim is kept and the resume publishes', async () => {
+    const opts = f.agentOptions.get('d')!;
+    opts.stopWaitMs = 300;
+    await f.restartAgent('d');
+    let started = false;
+    try {
+      verdict = async () => CLOSED; // no push before the stop either way
+      const agent = f.agents.get('d')! as any;
+      const engine = agent.gitEngine();
+      const real = engine.afterTurn.bind(engine);
+      let inCommit = false;
+      engine.afterTurn = async (...a: unknown[]) => { inCommit = true; await new Promise((r) => setTimeout(r, 1_500)); return real(...a); };
+      const t = await f.owner.call<any>('task_create', { jobId: job, title: 'pub', kind: 'execution', spec: { prompt: 'write commit.txt\n<<<\nc\n>>>\n' }, git: { repo: APP, baseRef: 'main', publish: 'branch' } });
+      f.hub.store.run('UPDATE git_workspaces SET base_sha = ? WHERE task_id = ?', seed, t.id);
+      f.hub.schedule();
+      await until(async () => inCommit, 'inside the commit');
+      const sid = ws(t.id).session_id as string;
+      const t0 = Date.now();
+      await agent.stop();
+      assert.ok(Date.now() - t0 >= 1_000, `the commit was waited out past stopWaitMs (took ${Date.now() - t0} ms)`);
+      assert.equal(ws(t.id).state, 'local_committed', 'the commit claim reached the Hub');
+      assert.equal(stored(sid)?.state, 'paused');
+      delete opts.stopWaitMs;
+      verdict = async () => null;
+      await f.startAgent('d');
+      started = true;
+      await published(t.id, sid);
+    } finally {
+      delete opts.stopWaitMs;
+      verdict = async () => null;
+      if (!started) await freshAgent();
+    }
+  });
+  it('R6: a stop during prepare keeps the workspace claim and never starts the AI; a stop during a push still delivers its claim', async () => {
+    const opts = f.agentOptions.get('d')!;
+    opts.stopWaitMs = 300; // prepare (800 ms) outlasts the deadline: it must be waited out anyway
+    await f.restartAgent('d');
+    delete opts.stopWaitMs; // the next agent (started below) uses the default
+    const agent = f.agents.get('d')! as any;
+    const driver = opts.drivers['script-runner']! as any;
+    const realRun = driver.run.bind(driver);
+    const ran: string[] = [];
+    driver.run = (ctx: any) => { ran.push(ctx.sessionId); return realRun(ctx); };
+    const engine = agent.gitEngine();
+    const realPrepare = engine.prepare.bind(engine);
+    let inPrepare = false;
+    engine.prepare = async (...a: unknown[]) => { inPrepare = true; await new Promise((r) => setTimeout(r, 800)); return realPrepare(...a); };
+    let started = false;
+    try {
+      const t = await f.owner.call<any>('task_create', { jobId: job, title: 'pub', kind: 'execution', spec: { prompt: 'write prep.txt\n<<<\np\n>>>\n' }, git: { repo: APP, baseRef: 'main', publish: 'branch' } });
+      f.hub.store.run('UPDATE git_workspaces SET base_sha = ? WHERE task_id = ?', seed, t.id);
+      f.hub.schedule();
+      await until(async () => inPrepare, 'inside prepare');
+      const sid = ws(t.id).session_id as string;
+      await agent.stop();
+      assert.equal(ws(t.id).state, 'workspace_ready', 'the workspace claim reached the Hub');
+      assert.ok(!ran.includes(sid), 'the AI (driver) was never started');
+      assert.equal(stored(sid)?.state, 'paused');
+      await f.startAgent('d');
+      started = true;
+      await published(t.id, sid);
+      assert.ok(ran.includes(sid), 'the resumed attempt ran the driver');
+    } finally {
+      driver.run = realRun;
+      if (!started) await freshAgent();
+    }
+    // A push in flight when stop() comes, past the deadline: the push and its claim are waited out.
+    opts.stopWaitMs = 300;
+    await f.restartAgent('d');
+    delete opts.stopWaitMs;
+    const a2 = f.agents.get('d')! as any;
+    const e2 = a2.gitEngine();
+    const realPublish = e2.publish.bind(e2);
+    let inPush = false;
+    e2.publish = async (...a: unknown[]) => { inPush = true; await new Promise((r) => setTimeout(r, 800)); return realPublish(...a); };
+    // The claim answer is slow too: it must be waited for even though the deadline has long passed.
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: any, init?: any) => {
+      if (String(input).endsWith('/claim')) await new Promise((r) => setTimeout(r, 500));
+      return realFetch(input, init);
+    }) as typeof fetch;
+    started = false;
+    try {
+      const t = await f.owner.call<any>('task_create', { jobId: job, title: 'pub', kind: 'execution', spec: { prompt: 'write push.txt\n<<<\nq\n>>>\n' }, git: { repo: APP, baseRef: 'main', publish: 'branch' } });
+      f.hub.store.run('UPDATE git_workspaces SET base_sha = ? WHERE task_id = ?', seed, t.id);
+      f.hub.schedule();
+      await until(async () => inPush, 'inside the push');
+      const sid = ws(t.id).session_id as string;
+      await a2.stop();
+      assert.equal(ws(t.id).state, 'publish_claimed', 'the claim after the push was delivered before exit');
+      assert.equal(pushClaims(sid), 1);
+      globalThis.fetch = realFetch;
+      await f.startAgent('d');
+      started = true;
+    } finally {
+      globalThis.fetch = realFetch;
+      if (!started) await freshAgent();
+    }
   });
 });

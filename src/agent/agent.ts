@@ -65,6 +65,13 @@ export interface AgentOptions {
   /** O8C-4: backoff between publish-permit attempts (default 2 s doubling to 5 min). */
   publishRetry?: { initialMs: number; maxMs: number };
   flushMs?: number;
+  /**
+   * R6: how long a durable stop() waits for running sessions to reach a safe boundary before it stores
+   * them as paused(recovery) itself (default 10 s: inside the 15 s stop timeout of the systemd/launchd units).
+   * A Git operation in flight is always waited out (bounded by its own timeouts); the service manager
+   * may kill the agent first, which restart recovery handles like a crash.
+   */
+  stopWaitMs?: number;
   /** Upper bound for one Hub request (hello, events, ack; a long poll gets pollWaitMs on top). Default 30 s. */
   hubTimeoutMs?: number;
   /** Start the node-level MCP server on 127.0.0.1 (default true). */
@@ -99,6 +106,10 @@ interface LocalSession {
   localToken: string;
   /** O4: the orchestrator's job-scoped Fleet MCP token for the current turn (memory only). */
   fleetToken?: string;
+  /** R6: stop() gave up waiting and stored this session as paused(recovery); its late outcome is ignored. */
+  abandoned?: boolean;
+  /** R6: Git operations in flight (prepare, commit, push). Each records state on disk; stop() never abandons mid-way. */
+  gitBusy?: number;
 }
 
 /**
@@ -119,6 +130,20 @@ export class NodeAgent {
   private running = false;
   private partitioned = false;
   private helloDone = false;
+  /** Count a session's Git operation for stop() (R6). */
+  private async gitOp<T>(s: LocalSession, op: () => Promise<T>): Promise<T> {
+    s.gitBusy = (s.gitBusy ?? 0) + 1;
+    try {
+      return await op();
+    } finally {
+      s.gitBusy!--;
+    }
+  }
+
+  /** R6: aborted by a durable stop() so an in-flight publish-permit request (live D23 check, up to 45 s) ends now. */
+  private stopCtrl = new AbortController();
+  /** Set right before the state store is closed: nothing may persist or queue events after it. */
+  private closed = false;
   private loops: Promise<void>[] = [];
   private pollCtrl: AbortController | null = null;
   private mcpServer: http.Server | null = null;
@@ -142,7 +167,7 @@ export class NodeAgent {
     // `?? {}` after the spread: an explicit `localAccounts: undefined` must not erase the default
     // (a mode B node has no local logins and still has to connect).
     this.opts = {
-      pollWaitMs: 20_000, retryMs: 1000, flushMs: 250, hubTimeoutMs: 30_000, mcp: true, loginProbeIntervalMs: 10 * 60_000, ...opts,
+      pollWaitMs: 20_000, retryMs: 1000, flushMs: 250, hubTimeoutMs: 30_000, stopWaitMs: 10_000, mcp: true, loginProbeIntervalMs: 10 * 60_000, ...opts,
       publishRetry: opts.publishRetry ?? { initialMs: 2_000, maxMs: 300_000 }, localAccounts: opts.localAccounts ?? {}, labels: opts.labels ?? {}, network: opts.network ?? 'unknown', toolProbe: opts.toolProbe ?? defaultToolProbe,
     };
     this.redactors = (opts.policy.redactPatterns ?? []).map((p) => new RegExp(p, 'g'));
@@ -231,7 +256,22 @@ export class NodeAgent {
     // 2) Pause (durable) or cancel (in-memory) running sessions at their next safe boundary.
     if (this.store) {
       for (const s of this.sessions.values()) if (s.state === 'running') { s.stopRequest = 'pause'; s.pauseReason = 'recovery'; }
-      for (let i = 0; i < 100 && [...this.sessions.values()].some((s) => s.state === 'running'); i++) await sleep(50);
+      this.stopCtrl.abort();
+      const deadline = Date.now() + this.opts.stopWaitMs;
+      // A Git operation is waited out even past the deadline (each git command has its own timeout):
+      // abandoning it would lose the claim for what it already recorded on disk (worktree, commit).
+      const waiting = () => [...this.sessions.values()].some((s) => s.state === 'running' && (Date.now() < deadline || (s.gitBusy ?? 0) > 0));
+      while (waiting()) await sleep(50);
+      // R6: never close the store under a session that is still running (e.g. a push in flight). Store
+      // it as paused(recovery) with its last checkpoint now, as restart recovery would, and ignore its
+      // late outcome: after the restart it resumes and asks for a new permit (a push that still lands
+      // is claimed then, or found already claimed).
+      for (const s of this.sessions.values()) {
+        if (s.state !== 'running') continue;
+        this.finishState(s, { kind: 'paused', reason: 'recovery', checkpoint: s.checkpoint });
+        this.persist(s);
+        s.abandoned = true;
+      }
     } else {
       for (const s of this.sessions.values()) if (s.state === 'running') s.stopRequest = 'cancel';
     }
@@ -243,6 +283,7 @@ export class NodeAgent {
     // the agent from exiting (offline is detected by heartbeat anyway; state is already persisted).
     await this.hubFetch('/node/v1/bye', { method: 'POST', body: '{}', signal: AbortSignal.timeout(1500) }).catch(() => {});
     await this.closeMcp();
+    this.closed = true;
     this.store?.close();
     this.removeGitTmp();
   }
@@ -273,7 +314,7 @@ export class NodeAgent {
   }
 
   private persist(s: LocalSession): void {
-    if (this.crashed || !this.store) return;
+    if (this.crashed || this.closed || s.abandoned || !this.store) return;
     this.store.saveSession({ id: s.id, assignment: s.assignment, state: s.state, seq: s.seq, checkpoint: s.checkpoint, pauseReason: s.pauseReason, input: s.input });
   }
 
@@ -540,7 +581,7 @@ export class NodeAgent {
     // O8b: a Git session runs in its own worktree of the repo, made (or reused after a restart) here.
     const git = s.assignment.spec.git;
     const worktree = git
-      ? this.gitEngine().prepare(s.id, git, s.assignment.spec.workspace).then(({ record, claim }) => {
+      ? this.gitOp(s, () => this.gitEngine().prepare(s.id, git, s.assignment.spec.workspace)).then(({ record, claim }) => {
         if (claim) this.emit(s, 'git', claim);
         ctx.spec = { ...ctx.spec, workspace: record.path };
       }, (err) => {
@@ -548,7 +589,11 @@ export class NodeAgent {
         throw err;
       })
       : Promise.resolve();
-    Promise.all([staged, fleet, worktree]).then(() => driver.run(ctx)).then(
+    // R6: a durable stop() that came while this was being set up: do not start the AI, pause right here.
+    const run = (): Promise<DriverOutcome> => s.abandoned || (this.stopping && s.stopRequest === 'pause')
+      ? Promise.resolve({ kind: 'paused', reason: s.pauseReason ?? 'recovery', checkpoint: s.checkpoint })
+      : driver.run(ctx);
+    Promise.all([staged, fleet, worktree]).then(run).then(
       async (o) => this.finish(s, await this.afterTurn(s, o)),
       (err) => this.finish(s, { kind: 'failed', error: String((err as Error)?.message ?? err) }),
     );
@@ -574,15 +619,16 @@ export class NodeAgent {
    */
   private async afterTurn(s: LocalSession, o: DriverOutcome): Promise<DriverOutcome> {
     const git = s.assignment.spec.git;
-    if (!git || o.kind !== 'completed' || this.crashed) return o;
+    // R6: an abandoned session (stop() stored it as paused) must not commit late: its resume does that.
+    if (!git || o.kind !== 'completed' || this.crashed || s.abandoned) return o;
     const engine = this.gitEngine();
     let claim: Awaited<ReturnType<GitEngine['afterTurn']>>;
     try {
-      claim = await engine.afterTurn(s.id, git);
+      claim = await this.gitOp(s, () => engine.afterTurn(s.id, git));
     } catch {
       claim = { kind: 'failed', repo: git.repo, branch: git.branch, stage: 'commit', reason: 'commit_failed' };
     }
-    if (this.crashed) return o;
+    if (this.crashed || s.abandoned) return o;
     this.emit(s, 'git', { ...claim });
     if (claim.kind === 'failed') return { kind: 'failed', error: `git_${claim.stage}_failed: ${claim.reason}` };
     if (!s.assignment.spec.interactive) {
@@ -614,7 +660,9 @@ export class NodeAgent {
       if (this.partitioned) return null;
       try {
         const res = await fetch(`${this.opts.hubUrl}/node/v1/sessions/${encodeURIComponent(s.id)}/${path}`, {
-          method: 'POST', headers: { authorization: `Bearer ${this.opts.token}`, 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(45_000),
+          method: 'POST', headers: { authorization: `Bearer ${this.opts.token}`, 'content-type': 'application/json' }, body: JSON.stringify(body),
+          // A stop ends only the permit request (the live D23 check); a claim after a push must still be delivered.
+          signal: path === 'publish-permit' ? AbortSignal.any([AbortSignal.timeout(45_000), this.stopCtrl.signal]) : AbortSignal.timeout(45_000),
         });
         return res.ok ? (await res.json()) as Record<string, unknown> : null;
       } catch {
@@ -659,7 +707,12 @@ export class NodeAgent {
       const late = halted();
       if (late) return late;
       if (left < 2_000) { await wait(); continue; }
-      const pushed = await engine.publish(s.id, git, { timeoutMs: left });
+      // The push and its claim are one Git operation for stop() (R6): a landed push is claimed before exit.
+      const { pushed, claim } = await this.gitOp(s, async () => {
+        const p = await engine.publish(s.id, git, { timeoutMs: left });
+        if (p.kind === 'failed' || this.crashed) return { pushed: p, claim: null };
+        return { pushed: p, claim: await call(`publish-permit/${encodeURIComponent(permitId)}/claim`, p) };
+      });
       if (this.crashed) return { kind: 'cancelled' };
       if (pushed.kind === 'failed') {
         const why = halted();
@@ -668,7 +721,6 @@ export class NodeAgent {
         this.emit(s, 'git', { ...pushed });
         return { kind: 'failed', error: `git_publish_failed: ${pushed.reason}` };
       }
-      const claim = await call(`publish-permit/${encodeURIComponent(permitId)}/claim`, pushed);
       if (claim?.accepted === true) return null;
       const refused = typeof claim?.refused === 'string' ? claim.refused : null;
       // Lost answer, an expired permit, or a permit the Hub no longer knows (restarted, or the attempt was
@@ -738,7 +790,7 @@ export class NodeAgent {
   }
 
   private finish(s: LocalSession, o: DriverOutcome): void {
-    if (this.crashed) return; // a killed process reports nothing
+    if (this.crashed || s.abandoned) return; // a killed process reports nothing; an abandoned one already did
     this.finishState(s, o);
     this.persist(s);
     this.endGit(s);
@@ -783,7 +835,7 @@ export class NodeAgent {
 
   /** Persist first, then queue for sending (persist-before-send). */
   private emit(s: LocalSession, type: AgentEventType, data: Record<string, unknown>): void {
-    if (this.crashed) return;
+    if (this.crashed || this.closed || s.abandoned) return;
     const e: AgentEvent = { sessionId: s.id, seq: ++s.seq, type, data: this.redact(data, s) as Record<string, unknown>, ts: Date.now() };
     this.store?.appendEvent(e);
     this.outbox.push(e);
