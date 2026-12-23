@@ -1200,7 +1200,7 @@ All against the fake API.
       - **(T1)** While a session waits for a permit it holds its node slot. Freeing it needs a new "publish pending" lifecycle, which the owner said not to design now.
       - **(T2)** A pause or agent restart while waiting resumes from the session's last checkpoint, so part of the turn may run again before a new permit is requested. Pushing still needs a fresh permit.
       - **(R1)** On timeout, `git/run.ts` kills only `git`, not a surviving `git-remote-https`/`ssh` child (pre-existing). Such a child could finish a push after the permit's lifetime. The remote SHA is still verified by the Hub, and the claim would be refused as expired.
-      - **(R2)** The node's events POST has no timeout (pre-existing), so a hung Hub delays the publish loop's reaction to cancel.
+      - **(R2)** ~~The node's events POST has no timeout~~ **FIXED 2026-12-23:** every Hub request of the agent has a limit (`hubTimeoutMs`, default 30 s; the long poll gets `pollWaitMs` on top, an events batch 1 s per 50 KB). Test: `test/agent-hub-timeout.test.ts` (reverse-checked: without the limit it hangs). Independent review: no significant findings; its two minor notes (slow uplink, comment wording) were applied.
       - **(R3)** The Git preflight in `publishBranch` runs before the push timeout starts. A very slow preflight (over about 10 s) can let the push end after the permit expired. The claim is then refused as expired, and the node asks again.
       - **(R4)** A push now has at most about 50 s, down from 120 s. A very large push fails the attempt.
       - **(R5)** Only an owner pause while waiting is tested; an agent stop or restart while waiting is not.

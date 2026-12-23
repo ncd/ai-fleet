@@ -65,6 +65,8 @@ export interface AgentOptions {
   /** O8C-4: backoff between publish-permit attempts (default 2 s doubling to 5 min). */
   publishRetry?: { initialMs: number; maxMs: number };
   flushMs?: number;
+  /** Upper bound for one Hub request (hello, events, ack; a long poll gets pollWaitMs on top). Default 30 s. */
+  hubTimeoutMs?: number;
   /** Start the node-level MCP server on 127.0.0.1 (default true). */
   mcp?: boolean;
   /** Durable state directory (V3). Without it the agent keeps everything in memory. */
@@ -140,7 +142,7 @@ export class NodeAgent {
     // `?? {}` after the spread: an explicit `localAccounts: undefined` must not erase the default
     // (a mode B node has no local logins and still has to connect).
     this.opts = {
-      pollWaitMs: 20_000, retryMs: 1000, flushMs: 250, mcp: true, loginProbeIntervalMs: 10 * 60_000, ...opts,
+      pollWaitMs: 20_000, retryMs: 1000, flushMs: 250, hubTimeoutMs: 30_000, mcp: true, loginProbeIntervalMs: 10 * 60_000, ...opts,
       publishRetry: opts.publishRetry ?? { initialMs: 2_000, maxMs: 300_000 }, localAccounts: opts.localAccounts ?? {}, labels: opts.labels ?? {}, network: opts.network ?? 'unknown', toolProbe: opts.toolProbe ?? defaultToolProbe,
     };
     this.redactors = (opts.policy.redactPatterns ?? []).map((p) => new RegExp(p, 'g'));
@@ -292,10 +294,14 @@ export class NodeAgent {
 
   // ───────────────────────────── Hub connection ─────────────────────────────
 
-  private async hubFetch(path: string, init: RequestInit = {}): Promise<any> {
+  private async hubFetch(path: string, init: RequestInit = {}, extraMs = 0): Promise<any> {
     if (this.partitioned) throw new Error('network_partition');
+    // A hung Hub must not block the caller for minutes (R2; fetch alone waits ~300 s for headers): the
+    // flush mutex would stall every later flush, including the publish loop's pre-permit flush and its cancel check.
+    const limit = AbortSignal.timeout(this.opts.hubTimeoutMs + extraMs);
     const res = await fetch(`${this.opts.hubUrl}${path}`, {
       ...init,
+      signal: init.signal ? AbortSignal.any([init.signal, limit]) : limit,
       headers: { 'content-type': 'application/json', authorization: `Bearer ${this.opts.token}` },
     });
     if (!res.ok) throw new Error(`hub_${res.status}`);
@@ -333,7 +339,7 @@ export class NodeAgent {
         this.pollCtrl = new AbortController();
         const { commands } = (await this.hubFetch(`/node/v1/commands?wait=${this.opts.pollWaitMs}`, {
           signal: this.pollCtrl.signal,
-        })) as { commands: NodeCommand[] };
+        }, this.opts.pollWaitMs)) as { commands: NodeCommand[] };
         const ids: number[] = [];
         for (const c of commands) {
           if (!this.handled.has(c.id) && !this.store?.isHandled(c.id)) {
@@ -388,7 +394,8 @@ export class NodeAgent {
       bytes += size;
     }
     try {
-      await this.hubFetch('/node/v1/events', { method: 'POST', body: JSON.stringify({ events: batch }) });
+      // Up to ~2 MB per batch: allow 1 s per 50 KB on top, so a slow uplink is not cut off and resent forever.
+      await this.hubFetch('/node/v1/events', { method: 'POST', body: JSON.stringify({ events: batch }) }, Math.ceil(bytes / 50));
       // Only drop after the Hub acknowledged them; a crash before this line replays them and the
       // Hub deduplicates by (sessionId, seq).
       this.outbox.splice(0, batch.length);
