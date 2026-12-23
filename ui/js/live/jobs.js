@@ -91,7 +91,15 @@ function taskRow(state, t, byId, depth = 0) {
   return `<div class="agent-row kind-${isOrch ? 'orchestrator' : 'task'}" style="margin-left:${depth * 22}px">${st}
     <div class="grow" style="min-width:0"><div class="ar-title"><span class="kind">${esc(kind)}</span><span class="truncate">${esc(t.title)}</span>${t.key && !isOrch && t.key !== t.title ? `<code class="small muted">${esc(t.key)}</code>` : ''}</div>
       <div class="ar-sub">${sub || esc(t.status)}</div>${gitLine(t.git, t.id)}</div>
-    <div class="ar-time">${pill(t.status)}${t.session ? `<a class="small" href="#/sessions/${esc(t.session.id)}">session</a>` : ''}</div></div>`;
+    <div class="ar-time">${pill(t.status)}${t.session ? `<a class="small" href="#/sessions/${esc(t.session.id)}">session</a>` : ''}${taskActions(state, t)}</div></div>`;
+}
+
+/** DF-1: the owner's per-task controls (open jobs only; the Hub re-checks everything). */
+export function taskActions(state, t) {
+  if ((state.jobs ?? []).find((j) => j.id === t.jobId)?.status !== 'open') return '';
+  if (t.status === 'failed') return `<button class="btn sm" data-live="task-retry" data-id="${esc(t.id)}">${icon('refresh', 'sm')}Retry</button>`;
+  if (t.status === 'running' || t.status === 'queued' || t.status === 'blocked') return `<button class="btn sm ghost" data-live="task-cancel" data-id="${esc(t.id)}">${icon('stop', 'sm')}Cancel</button>`;
+  return '';
 }
 
 function participants(state, tasks) {
@@ -204,6 +212,27 @@ export const jobView = {
         box.innerHTML = `<p class="small crit-text">${esc(e.message)}</p>`;
       } finally {
         el.disabled = false;
+      }
+      return;
+    }
+    if (el.dataset.live === 'task-retry' || el.dataset.live === 'task-cancel') {
+      const retry = el.dataset.live === 'task-retry';
+      if (!retry && !confirm('Cancel this task and its running attempt?')) return;
+      el.disabled = true;
+      try {
+        try {
+          await ctx.call(retry ? 'task_retry' : 'task_cancel', { taskId: el.dataset.id });
+        } catch (e) {
+          // I2: a lost attempt may still run on its node; overriding that is the owner's explicit, audited choice.
+          if (!(retry && e.code === 'previous_attempt_unconfirmed')) throw e;
+          if (!confirm('The previous attempt was lost and may still be running on its node. Start a new attempt anyway?')) return;
+          await ctx.call('task_retry', { taskId: el.dataset.id, force: true });
+        }
+      } catch (e) {
+        alert(e.message);
+      } finally {
+        el.disabled = false;
+        ctx.refresh();
       }
       return;
     }

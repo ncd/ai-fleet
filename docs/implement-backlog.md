@@ -1315,3 +1315,15 @@ The plan is in plan-o9-stats.md:
 ### P4 Web Push — NEEDS_OWNER_DECISION(DG-P4)
 - **Goal:** VAPID (ES256) and aes128gcm payload encryption with `node:crypto`; subscriptions per user; notify on approval requested and on a job finished.
 - **Note:** implemented and tested against a fake push endpoint once DG-P4 is approved.
+
+## Dogfood MVP track (2026-12-23)
+
+Plan and order: development-plan.md §0. Timing columns are minutes: implement / wait / test / review / rework.
+
+- **DF-0** O8C-4 residuals: R2 `70980e8`, R5 `59b1b61`, R6 `2849f81`, R1 `3deba41`. **DONE.** Timing (R6 + R1 in parallel): 45 / 10 / 35 / 25 / 30; bottleneck: test runs under heavy machine load (two agents plus suites in parallel, load average ~124).
+- **DF-1** PWA Retry (failed task; asks before forcing past a lost attempt, which the Hub audits) and Cancel (live task) on the job page, open jobs only; uses the existing owner tools `task_retry`/`task_cancel`, no API change. Tests: `test/ui-git.test.ts` (render rules, escaping), `scripts/ui-check/live-retry.ts` 4/4 in headless Chrome. **DONE.** Timing: 15 / 0 / 10 / 0 / 0.
+- **DF-2** `npm run dogfood:check`: one preflight for the dogfood setup (Hub doctor, GitHub integration and repo list, node policy for `github.com/ncd/ai-fleet`, credential file checks, Claude login probe without a session); proven on the fake GitHub. **READY.**
+- **DF-3** One-page gate checklist for the owner. **READY.**
+- **DF-4** Owner gates (repo + ruleset + App, DG-G2 PAT, DG-B2 or waiver, DG-AI). **Waiting for the owner.**
+- **DF-5** First real dogfood run. Blocked by DF-4.
+

@@ -1,9 +1,31 @@
 # Development plan — AI Fleet (roadmap to a complete product)
 
-Status: **living document**, updated after every task. Last update: 2026-12-22.
+Status: **living document**, updated after every task. Last update: 2026-12-23.
 Detailed tasks: [implement-backlog.md](implement-backlog.md) · decisions and owner gates: [decision-log.md](decision-log.md).
 This plan does not repeat finished designs. It points to them: [proposal-orchestrator.md](proposal-orchestrator.md) (O0–O7, G1), [plan-o8-git-workspaces.md](plan-o8-git-workspaces.md) (O8, D1–D25), [plan-o8a.md](plan-o8a.md) (O8a as built), [plan-o9-stats.md](plan-o9-stats.md) (O9 proposal), [sprint-mvp-validation.md](sprint-mvp-validation.md) (V0–V6, R1–R6).
 The original M0–M8 backlog in [backlog.md](backlog.md) is **superseded** as a plan. Its product goals are kept, but the architecture changed (Hub on SQLite + HTTP long-poll, Native Agent, Fleet MCP, an AI CLI as orchestrator).
+
+## 0. Current strategy (2026-12-23): Dogfood MVP first
+
+Owner direction: put AI Fleet to use early so that Fleet develops Fleet. Work in vertical slices toward a usable end-to-end flow; small tasks (one agent run each); risk-based verification (targeted tests per change, full suite at the end of a slice, independent review only for security or lifecycle changes); no separate design/test/review documents for simple tasks; no owner wait on reversible low-risk technical choices. Out of scope now: marketplace, billing, multi-tenant, Codex, O9, P4.
+
+**Dogfood MVP** = the owner starts a job from the PWA on `ncd/ai-fleet`; the orchestrator (Claude Code) splits it; nodes run Claude Code in worktrees, commit and publish `fleet/*` branches through D23 permits; the owner follows live, sees diff/CI, retries, pauses, resumes or cancels, and merges in GitHub.
+
+Already usable (fake GitHub / G1 real run): Orchestrate from the PWA, task split and node placement, Claude Code driver, live events, Git state with diff/CI links, pause/resume/cancel, job cancel, task retry and cancel (DF-1), publish with permits, doctor/backup/service units.
+
+Real blockers are owner gates only (step-by-step guide given to the owner on 2026-12-23): (1) `ncd/ai-fleet` on GitHub (push `main`, visibility, a `main` ruleset, App installed read-only); (2) DG-G2 fine-grained PAT for that repo only; (3) DG-B2 `fleet-ai` user, or an explicit owner waiver for the dogfood node; (4) DG-AI standing quota for dogfood runs.
+
+| # | Task | Gate | State |
+|---|---|---|---|
+| DF-0 | Close O8C-4 residuals R1, R6 | — | **Done** (`3deba41`, `2849f81`) |
+| DF-1 | PWA Retry/Cancel per task | — | **Done** |
+| DF-2 | `dogfood:check` preflight (Hub, node policy, repo, integration) on the fake GitHub | — | READY |
+| DF-3 | One-page dogfood gate checklist (replaces a full plan-g2) | — | READY |
+| DF-4 | Owner opens the gates above | owner | waiting |
+| DF-5 | First real dogfood run (one small task on `ncd/ai-fleet`) | DG-AI | blocked by DF-4 |
+| DF-6 | Fix what DF-5 finds | — | — |
+
+Deferred: T12, T13, O8C-4 residuals T1/T2/R3/R4 (until seen in dogfood), G2RO-D Docker node path, T-6 suite loops (T-6 stays OPEN). Agent tiers: haiku for search/docs, sonnet for routine implementation/tests, opus for security and lifecycle work. Each DF task records implement / wait / test / review / rework minutes in the backlog.
 
 ## 1. Product definition (what "complete" means)
 

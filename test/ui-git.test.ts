@@ -60,3 +60,17 @@ describe('T-4 job page wording', () => {
     assert.match(waitingNotice([q('job:x'), q('hub:review'), q('hub:review')], 'j'), /orchestrator and a Git review .*1 question and 2 reviews/);
   });
 });
+
+describe('DF-1 task retry and cancel in the job page', () => {
+  it('offers Retry on a failed task and Cancel on a live one, only in an open job, escaped', async () => {
+    const { taskActions } = await import(String(new URL('../ui/js/live/jobs.js', import.meta.url)));
+    const state = (status: string) => ({ jobs: [{ id: 'j1', status }] });
+    const t = (status: string, id = 't1') => ({ id, jobId: 'j1', status });
+    assert.match(taskActions(state('open'), t('failed')), /data-live="task-retry" data-id="t1".*Retry/s);
+    for (const s of ['running', 'queued', 'blocked']) assert.match(taskActions(state('open'), t(s)), /data-live="task-cancel"/);
+    for (const s of ['completed', 'cancelled']) assert.equal(taskActions(state('open'), t(s)), '');
+    assert.equal(taskActions(state('closed'), t('failed')), '', 'no controls once the job is closed');
+    assert.equal(taskActions({ jobs: [] }, t('failed')), '', 'unknown job: no controls');
+    assert.ok(!taskActions(state('open'), t('failed', '"><img src=x>')).includes('<img'), 'escaped');
+  });
+});
