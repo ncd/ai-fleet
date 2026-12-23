@@ -122,10 +122,24 @@ const agent = new NodeAgent({
     'script-runner': new ScriptRunnerDriver({ allowedCommands: cfg.policy.commands ?? [] }),
   },
 });
-await agent.start();
-console.log(`[agent] ${cfg.name} connected to ${cfg.hubUrl}; node MCP at ${agent.mcpUrl}`);
-for (const sig of ['SIGINT', 'SIGTERM'] as const) {
+// Handlers go in before start(): a signal's default action ends Node without the `exit` event, and the
+// `exit` hook of git/run.ts must run to kill detached Git process groups (O8C-4 R1). Before start() has
+// returned, exit at once (the hook still runs); otherwise stop gracefully first. A repeat within 1 s is the
+// same request (one Ctrl-C under `npm run` arrives twice: terminal group + npm forwarding); a later one
+// forces the exit.
+let started = false;
+let stopAt = 0;
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT'] as const) {
   process.on(sig, () => {
+    if (!started) process.exit(0);
+    if (stopAt) {
+      if (Date.now() - stopAt > 1000) process.exit(0);
+      return;
+    }
+    stopAt = Date.now();
     agent.stop().finally(() => process.exit(0));
   });
 }
+await agent.start();
+started = true;
+console.log(`[agent] ${cfg.name} connected to ${cfg.hubUrl}; node MCP at ${agent.mcpUrl}`);

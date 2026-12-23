@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
@@ -126,26 +126,97 @@ export function gitArgs(opts: GitRunOptions, args: readonly string[]): string[] 
   return [...(opts.gitDir ? [`--git-dir=${opts.gitDir}`] : []), ...(opts.workTree ? [`--work-tree=${opts.workTree}`] : []), ...c, ...args];
 }
 
+/**
+ * O8C-4 R1: Git runs as the leader of its own process group (`detached`), and a timeout or an output-limit
+ * kill sends SIGKILL to the whole group. Killing only `git` would let a child it spawned
+ * (`git-remote-https`, `ssh`, …) live on and, e.g., finish a push after the publish permit expired.
+ * Trade-off: a detached group no longer receives the terminal's Ctrl-C. The `exit` hook below kills every
+ * group still running, so this relies on the agent leaving through `process.exit` (src/agent/main.ts
+ * handles SIGINT, SIGTERM, SIGHUP and SIGQUIT for that). A group keeps running until Git ends by itself if
+ * the agent dies without the `exit` event: SIGKILL, a crash, or any other signal whose default action
+ * ends Node. A descendant that starts its own session (`setsid`, e.g. an ssh ControlMaster) leaves the
+ * group and is out of reach.
+ */
+const liveGroups = new Set<ChildProcess>();
+let exitHook = false;
+
+function killGroup(child: ChildProcess): void {
+  if (!child.pid) return;
+  try {
+    process.kill(-child.pid, 'SIGKILL');
+  } catch {
+    // ESRCH: the group is already gone. Elsewhere (no process groups, e.g. Windows) at least kill `git`.
+    try { child.kill('SIGKILL'); } catch { /* already gone */ }
+  }
+}
+
 /** Run one Git command; resolves with stdout, rejects with a GitError (stderr kept for local logs only). */
 export function runGit(opts: GitRunOptions, args: readonly string[]): Promise<string> {
   for (const p of opts.protocols ?? []) if ((p as string) === 'file' || (p as string) === 'ext') return Promise.reject(new GitError('git_unsafe_arg', `protocol ${p} can never be enabled`));
   const maxOutput = opts.maxOutput ?? 4 * 1024 * 1024;
+  if (!exitHook) {
+    exitHook = true;
+    process.on('exit', () => { for (const c of liveGroups) killGroup(c); });
+  }
   return new Promise((resolve, reject) => {
-    execFile('git', gitArgs(opts, args), {
-      cwd: opts.cwd ?? (opts.gitDir ? path.dirname(opts.gitDir) : undefined),
-      env: gitEnv(opts),
-      timeout: opts.timeoutMs ?? 120_000,
-      killSignal: 'SIGKILL',
-      maxBuffer: maxOutput,
-      windowsHide: true,
-      encoding: 'utf8',
-    }, (err, stdout, stderr) => {
-      if (!err) return resolve(stdout);
-      const e = err as NodeJS.ErrnoException & { killed?: boolean; signal?: string; code?: unknown };
-      const tail = String(stderr ?? '').slice(-2000);
-      if (e.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return reject(new GitError('git_output_limit', `git ${args[0]}: output over ${maxOutput} bytes`));
-      if (e.killed || e.signal === 'SIGKILL') return reject(new GitError('git_timeout', `git ${args[0]}: timed out`));
-      reject(new GitError('git_failed', `git ${args[0]} failed`, typeof e.code === 'number' ? e.code : null, tail, String(stdout ?? '').slice(-4000)));
-    });
+    // `spawn`, not `execFile`: execFile does not pass `detached` through and its kills reach only `git`.
+    let child: ChildProcess;
+    try {
+      child = spawn('git', gitArgs(opts, args), {
+        cwd: opts.cwd ?? (opts.gitDir ? path.dirname(opts.gitDir) : undefined),
+        env: gitEnv(opts),
+        detached: true,
+        windowsHide: true,
+      });
+    } catch (e) {
+      // gitEnv refusals keep their own code; a synchronous spawn failure is a plain git_failed.
+      return reject(e instanceof GitError ? e : new GitError('git_failed', `git ${args[0]} failed`));
+    }
+    let failure: GitError | null = null;
+    let done = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (fn: () => void) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      liveGroups.delete(child);
+      fn();
+    };
+    // First, before anything can throw: a failed spawn (ENOENT, EMFILE, …) is reported only here,
+    // and then the child may have no pid and no stdio streams.
+    child.on('error', () => finish(() => reject(failure ?? new GitError('git_failed', `git ${args[0]} failed`))));
+    if (!child.pid || !child.stdout || !child.stderr) return; // the 'error' event follows
+    liveGroups.add(child);
+    const { stdout: so, stderr: se } = child;
+    const out: Buffer[] = [];
+    const err: Buffer[] = [];
+    let outBytes = 0;
+    let errBytes = 0;
+    // Kill the whole group and stop reading: a descendant that escaped the group may still hold the pipes.
+    const abort = (e: GitError) => {
+      failure ??= e;
+      killGroup(child);
+      so.destroy();
+      se.destroy();
+    };
+    timer = setTimeout(() => {
+      if (child.exitCode === 0) {
+        // Git itself succeeded; only something it left behind still holds the pipes. Kill that, keep the result.
+        killGroup(child);
+        timer = setTimeout(() => { so.destroy(); se.destroy(); }, 1000);
+        return;
+      }
+      abort(new GitError('git_timeout', `git ${args[0]}: timed out`));
+    }, opts.timeoutMs ?? 120_000);
+    const limit = () => abort(new GitError('git_output_limit', `git ${args[0]}: output over ${maxOutput} bytes`));
+    so.on('data', (b: Buffer) => { outBytes += b.length; if (outBytes > maxOutput) limit(); else out.push(b); });
+    se.on('data', (b: Buffer) => { errBytes += b.length; if (errBytes > maxOutput) limit(); else err.push(b); });
+    child.on('close', (code, signal) => finish(() => {
+      if (failure) return reject(failure);
+      const stdout = Buffer.concat(out).toString('utf8');
+      if (code === 0) return resolve(stdout);
+      if (signal === 'SIGKILL') return reject(new GitError('git_timeout', `git ${args[0]}: timed out`));
+      reject(new GitError('git_failed', `git ${args[0]} failed`, code, Buffer.concat(err).toString('utf8').slice(-2000), stdout.slice(-4000)));
+    }));
   });
 }
