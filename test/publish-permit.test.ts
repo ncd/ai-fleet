@@ -277,3 +277,98 @@ describe('O8C-4 publish permits', () => {
     }
   });
 });
+
+// O8C-4 R5: an agent stop or restart while a session waits for a permit. Needs a durable node: without
+// a state directory a graceful stop cancels running sessions instead of pausing them.
+describe('O8C-4 publish permits across an agent stop or restart', () => {
+  let git: GitServer;
+  let f: Fleet;
+  let job: string;
+  let seed: string;
+  let verdict: () => Promise<string | null>;
+  const task = (id: string) => f.owner.call<any>('task_get', { taskId: id });
+  const ws = (id: string) => f.hub.store.get<any>('SELECT state, head_sha, branch, session_id FROM git_workspaces WHERE task_id = ?', id)!;
+  const session = (sid: string) => f.hub.store.get<any>('SELECT state, pause_reason FROM sessions WHERE id = ?', sid);
+  const audits = (action: string, target: string) => f.hub.store.all<any>('SELECT data FROM audit WHERE action = ? AND target = ?', action, target).map((r) => JSON.parse(r.data));
+  const fleetBranches = () => fixtureGit(path.join(git.root, 'acme/app.git'), ['for-each-ref', '--format=%(refname)', 'refs/heads/fleet']).trim();
+  const stateEvents = (sid: string) => f.hub.store.all<any>(`SELECT data FROM events WHERE session_id = ? AND type = 'state' ORDER BY id`, sid).map((r) => JSON.parse(r.data));
+  const pushClaims = (sid: string) => f.hub.store.all<any>(`SELECT id FROM events WHERE session_id = ? AND type = 'git' AND json_extract(data,'$.kind') = 'push'`, sid).length;
+  const until = <T>(fn: () => Promise<T | null | undefined | false>, what: string, ms = 30_000) => f.waitFor(async () => (await fn()) || null, what, ms) as Promise<T>;
+  /** A publishing task that committed and now waits for a permit because D23 is closed. */
+  const waiting = async (file: string) => {
+    verdict = async () => CLOSED;
+    const t = await f.owner.call<any>('task_create', { jobId: job, title: 'pub', kind: 'execution', spec: { prompt: `write ${file}\n<<<\n${file}\n>>>\n` }, git: { repo: APP, baseRef: 'main', publish: 'branch' } });
+    f.hub.store.run('UPDATE git_workspaces SET base_sha = ? WHERE task_id = ?', seed, t.id);
+    f.hub.schedule();
+    await until(async () => (await task(t.id)).waitReason === CLOSED, 'waiting for a permit');
+    assert.equal(ws(t.id).state, 'local_committed');
+    return { id: t.id as string, sid: ws(t.id).session_id as string };
+  };
+  const published = async (id: string, sid: string) => {
+    const done = await until(async () => { const t = await task(id); return t.status === 'completed' ? t : null; }, 'published');
+    assert.equal(done.git.state, 'publish_claimed');
+    assert.equal(done.waitReason, null);
+    assert.equal(fixtureGit(path.join(git.root, 'acme/app.git'), ['rev-parse', `refs/heads/${done.git.branch}`]).trim(), done.git.headSha, 'the claimed head is on the remote');
+    assert.equal(pushClaims(sid), 1, 'exactly one accepted claim');
+    return done;
+  };
+
+  before(async () => {
+    git = await GitServer.start({ anonymousPush: true });
+    seed = git.createRepo('acme/app');
+    f = await Fleet.create({ mode: 'node_subscription', nodes: [{ name: 'd', durable: true, policy: { git: { repos: [{ repo: APP, access: 'push-fleet', remote: git.gitUrl('acme/app') }] } } }] });
+    f.hub.store.run(`INSERT INTO github_integration (tenant_id, app_id, installation_id, repos, created_at, updated_at) VALUES (?,?,?,?,?,?)`, f.tenantId, '5', '77', JSON.stringify([APP]), Date.now(), Date.now());
+    f.hub.setGitPublishVerifier((_t, _r) => verdict());
+    await f.waitFor(async () => (await f.owner.call<any[]>('fleet_capabilities')).find((n) => n.git), 'git caps');
+    job = (await f.owner.call('job_create', { title: 'permits', allowedRepos: [APP] })).id;
+  });
+  beforeEach(() => {
+    verdict = async () => null;
+  });
+  after(async () => {
+    await f.teardown();
+    await git.stop();
+  });
+
+  it('an agent stop while waiting for a permit pauses the session and never pushes; after start it publishes with a new permit', async () => {
+    const { id, sid } = await waiting('s.txt');
+    await f.agents.get('d')!.stop();
+    let restarted = false;
+    try {
+      // The stop reports paused(recovery) with its checkpoint; the Hub wants it running again (resuming).
+      const paused = stateEvents(sid).find((e) => e.state === 'paused');
+      assert.equal(paused?.reason, 'recovery', 'paused by the stop, not cancelled');
+      assert.ok(paused.checkpoint, 'with its checkpoint');
+      assert.ok(!stateEvents(sid).some((e) => e.state === 'cancelled' || e.state === 'failed'));
+      assert.ok(['paused', 'resuming'].includes(session(sid).state), `Hub session ${session(sid).state}`);
+      verdict = async () => null; // D23 holds again while the agent is down: still nothing may push
+      await new Promise((r) => setTimeout(r, 600));
+      assert.equal(fleetBranches(), '', 'stopped: nothing pushed');
+      assert.equal(ws(id).state, 'local_committed');
+      assert.equal(audits('git.publish_permit_issued', id).length, 0);
+      await f.startAgent('d');
+      restarted = true;
+      await published(id, sid);
+      assert.equal(audits('git.publish_permit_issued', id).length, 1, 'a new permit after the start');
+    } finally {
+      if (!restarted) await f.startAgent('d'); // keep the next test independent of a failure here
+    }
+  });
+
+  it('an agent restart while D23 stays closed keeps waiting without a push; once D23 holds it publishes with a new permit', async () => {
+    const before = fleetBranches();
+    const { id, sid } = await waiting('r.txt');
+    await f.restartAgent('d');
+    assert.equal(stateEvents(sid).find((e) => e.state === 'paused')?.reason, 'recovery', 'paused by the restart, not cancelled');
+    const denials = audits('git.publish_permit_denied', id).length;
+    await until(async () => audits('git.publish_permit_denied', id).length > denials, 'asks again after the restart');
+    assert.equal((await task(id)).waitReason, CLOSED);
+    assert.equal(fleetBranches(), before, 'restarted, D23 closed: nothing pushed');
+    assert.deepEqual([ws(id).state, ws(id).session_id], ['local_committed', sid], 'the same attempt resumes');
+    assert.equal(audits('git.publish_permit_issued', id).length, 0);
+    verdict = async () => null;
+    const done = await published(id, sid);
+    assert.match(fleetBranches(), new RegExp(`refs/heads/${done.git.branch}`));
+    assert.equal(audits('git.publish_permit_issued', id).length, 1);
+  });
+});
