@@ -258,10 +258,20 @@ export function repoChoicesHtml(caps) {
   return `<div class="field"><label>Repositories (optional)</label>${rows}<span class="hint">Git tasks of this job may only use the checked repositories. None checked means no Git.</span></div>`;
 }
 
+/** The Hub's job title limit (createJob). */
+const TITLE_MAX = 200;
+
+/** `orchestrate` arguments: an empty name is omitted, so the Hub titles the job from the goal. */
+export function orchestrateArgs({ goal, name, repos }) {
+  const title = String(name ?? '').trim().slice(0, TITLE_MAX).trim();
+  return { goal, ...(title ? { title } : {}), ...(repos.length ? { allowedRepos: repos } : {}) };
+}
+
 export function orchestrateModal(caps) {
   document.getElementById('overlay').innerHTML = `<div class="overlay" data-live="modal-backdrop"><div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="or-title">
     <div class="modal-head"><h2 id="or-title">Orchestrate <span class="mode-badge live" style="margin-left:6px">LIVE</span></h2><button class="btn ghost icon-only" data-live="modal-close" aria-label="Close">${icon('x')}</button></div>
     <form id="or-form" class="modal-body" onsubmit="return false">
+      <div class="field"><label>Name (optional)</label><input class="input" name="name" maxlength="${TITLE_MAX}" autocomplete="off" placeholder="Short name for this job"></div>
       <div class="field"><label>Goal</label><textarea class="input" name="goal" rows="5" required placeholder="What should be done? The orchestrator decides how and where."></textarea></div>
       ${repoChoicesHtml(caps)}
       <div class="notice neutral">${icon('shield', 'sm')}<span>An AI CLI (Claude Code) on an AI-capable node becomes the orchestrator. It uses <b>your node's subscription login</b> and a job-scoped token — never your owner token. It waits if no AI node is available.</span></div>
@@ -275,9 +285,8 @@ export async function submitOrchestrate(ctx) {
   if (!form.reportValidity()) return;
   const fd = new FormData(form);
   try {
-    // Goal and Git grant only: the orchestrator decides decomposition, nodes and drivers (product direction).
-    const allowedRepos = fd.getAll('repo').map(String);
-    const r = await ctx.call('orchestrate', { goal: String(fd.get('goal')), ...(allowedRepos.length ? { allowedRepos } : {}) });
+    // Goal, name and Git grant only: the orchestrator decides decomposition, nodes and drivers (product direction).
+    const r = await ctx.call('orchestrate', orchestrateArgs({ goal: String(fd.get('goal')), name: fd.get('name'), repos: fd.getAll('repo').map(String) }));
     document.getElementById('overlay').innerHTML = '';
     await ctx.refresh();
     location.hash = `#/jobs/${r.job.id}`;

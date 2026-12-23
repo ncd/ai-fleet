@@ -100,3 +100,22 @@ describe('DF-9 repo choice in the Orchestrate dialog', () => {
     assert.doesNotMatch(out, /<img|<b>/);
   });
 });
+
+// DF-10: an optional job name in Orchestrate; instructions only for interactive sessions.
+describe('DF-10 job name and instruction composer', () => {
+  it('sends a trimmed, capped name as the title and omits an empty one', async () => {
+    const { orchestrateArgs } = await import(String(new URL('../ui/js/live/jobs.js', import.meta.url)));
+    assert.deepEqual(orchestrateArgs({ goal: 'g', name: '  Fix login  ', repos: [] }), { goal: 'g', title: 'Fix login' });
+    assert.deepEqual(orchestrateArgs({ goal: 'g', name: '   ', repos: ['github.com/acme/app'] }), { goal: 'g', allowedRepos: ['github.com/acme/app'] });
+    assert.equal(orchestrateArgs({ goal: 'g', name: 'x'.repeat(300), repos: [] }).title.length, 200);
+  });
+
+  it('renders the composer only for an interactive session', async () => {
+    const { composerHtml } = await import(String(new URL('../ui/js/live/views.js', import.meta.url)));
+    assert.equal(composerHtml(undefined), '');
+    assert.match(composerHtml({ spec: { interactive: true } }), /<textarea/);
+    const oneTurn = composerHtml({ spec: {} });
+    assert.match(oneTurn, /runs one turn on its own/);
+    assert.doesNotMatch(oneTurn, /<textarea|<button|<form/);
+  });
+});

@@ -55,6 +55,17 @@ function loginLine(l) {
   return `<div class="row small"><code>${esc(l.localRef)}</code><span class="muted">${esc(l.provider)}</span>${pill}${lg?.checkedAt ? `<span class="faint tiny">checked ${rel(lg.checkedAt)}</span>` : ''}</div>`;
 }
 
+/** The instruction composer: only an interactive session takes follow-up instructions. */
+export function composerHtml(s) {
+  if (!s) return '';
+  if (!s.spec.interactive) return '<p class="small muted">This session runs one turn on its own. To give more work, start a new Orchestrate job.</p>';
+  return `<form id="instr-form" class="stack tight mt-s">
+    <textarea class="input mono" name="text" rows="5" aria-label="Instruction" placeholder="A task script for the next turn…"></textarea>
+    <div class="row wrap"><button type="button" class="btn sm" data-live="tpl-follow">Use follow-up template</button><span class="grow"></span><button class="btn primary" type="submit">${icon('send', 'sm')}Send instruction</button></div>
+    <div class="notice crit" id="instr-error" hidden></div>
+  </form>`;
+}
+
 const empty = (text) => `<div class="empty">${icon('sessions')}<div>${esc(text)}</div></div>`;
 
 export const views = [
@@ -272,11 +283,7 @@ const sessionView = {
           <div class="card-head"><h2>Instructions</h2><span class="small muted" data-region="instr-hint"></span></div>
           <div class="card-body">
             <div data-region="instructions"></div>
-            <form id="instr-form" class="stack tight mt-s">
-              <textarea class="input mono" name="text" rows="5" aria-label="Instruction" placeholder="A task script for the next turn…"></textarea>
-              <div class="row wrap"><button type="button" class="btn sm" data-live="tpl-follow">Use follow-up template</button><span class="grow"></span><button class="btn primary" type="submit">${icon('send', 'sm')}Send instruction</button></div>
-              <div class="notice crit" id="instr-error" hidden></div>
-            </form>
+            <div data-region="composer"></div>
           </div>
         </section>
       </div>
@@ -331,18 +338,20 @@ const sessionView = {
     },
     'instr-hint': ({ state, params }) => {
       const s = state.sessions.find((x) => x.id === params[0]);
-      if (!s) return '';
-      if (!s.spec.interactive) return 'not an interactive session';
+      if (!s?.spec.interactive) return '';
       if (DONE.includes(s.state)) return 'session ended';
       return s.state === 'awaiting_input' ? 'delivered immediately (new turn)' : 'queued until the current turn ends';
     },
     instructions: ({ state, params }) => {
       const s = state.sessions.find((x) => x.id === params[0]);
+      if (s && !s.spec.interactive) return '';
       if (!s || !s.instructions?.length) return '<p class="small muted">No instructions yet.</p>';
       const cls = { queued: 'neutral', sent: 'run', delivered: 'run', acknowledged: 'good', rejected: 'crit', cancelled: 'outline' };
       return `<div class="stack tight">${s.instructions.map((i) => `<div class="row" style="align-items:flex-start"><span class="pill ${cls[i.state] ?? 'neutral'}">${esc(i.state)}</span>
         <code class="truncate grow" title="${esc(i.text)}">${esc(i.text.split('\n').find((l) => l.startsWith('run ')) ?? i.text.split('\n')[0])}</code><span class="tiny faint">${rel(i.createdAt)}</span></div>`).join('')}</div>`;
     },
+    // Constant per session, so live updates keep the typed text.
+    composer: ({ state, params }) => composerHtml(state.sessions.find((x) => x.id === params[0])),
     files: ({ params }) => sessionView._files.get(params[0]) ?? '<div class="empty small">No files yet.</div>',
     details: ({ state, params }) => {
       const s = state.sessions.find((x) => x.id === params[0]);
@@ -404,7 +413,8 @@ const sessionView = {
       for (const x of root.querySelectorAll('#ev-tabs button')) x.classList.toggle('on', x === b);
       repaint();
     });
-    root.querySelector('#instr-form').addEventListener('submit', async (e) => {
+    // The form is rendered after mount (once the session is known), so listen on its region.
+    root.querySelector('[data-region="composer"]').addEventListener('submit', async (e) => {
       e.preventDefault();
       const ta = e.target.text;
       const box = root.querySelector('#instr-error');

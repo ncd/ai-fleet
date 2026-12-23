@@ -1,5 +1,5 @@
 // O8.0 UI check (LIVE PWA, headless Chrome via CDP, no quota): the top bar is Orchestrate (goal
-// plus an optional repo grant); manual sessions live under Sessions → Advanced and list only nodes that offer the chosen
+// plus an optional name and repo grant); manual sessions live under Sessions → Advanced and list only nodes that offer the chosen
 // driver, with accounts matching the driver kind. Real Hub + in-process agents; the orchestrator
 // is the fake CLI under the real ClaudeCodeDriver.
 //   node --disable-warning=ExperimentalWarning scripts/ui-check/live-orchestrate.ts [<evidence-dir>]
@@ -60,18 +60,20 @@ try {
   const t = JSON.parse(top);
   check('top bar shows Orchestrate (no New task)', t.live === 'orchestrate' && t.text === 'Orchestrate' && !(await ev(`return document.querySelector('.topbar').innerText.includes('New task')`)), top);
 
-  // 2. Orchestrate dialog: the goal and the optional repo grant.
+  // 2. Orchestrate dialog: the goal, the optional name and the optional repo grant.
   // The repo list comes from the polled capabilities, so reopen until the node's repos have arrived.
   await until(`document.querySelector('.topbar [data-live="orchestrate"]').click(); return !!document.querySelector('#or-form [name=repo]')`, 'orchestrate dialog with repos');
   const fields = JSON.parse(await ev(`return JSON.stringify([...document.querySelectorAll('#or-form input, #or-form select, #or-form textarea')].map((e) => e.name))`));
-  check('Orchestrate takes only the goal and repo choices (no node, driver or other field)', JSON.stringify(fields) === '["goal","repo"]', JSON.stringify(fields));
+  check('Orchestrate takes only the name, goal and repo choices (no node, driver or other field)', JSON.stringify(fields) === '["name","goal","repo"]', JSON.stringify(fields));
   const repos = await ev(`return JSON.stringify([...document.querySelectorAll('#or-form [name=repo]')].map((e) => [e.value, e.checked]))`);
   check('the only push-fleet repo is offered and pre-checked', repos === JSON.stringify([[REPO, true]]), repos);
   await shot('orchestrate-dialog.png');
+  await ev(`document.querySelector('#or-form [name=name]').value = '  Sum check  '; return true`);
   await ev(`document.querySelector('#or-form [name=goal]').value = 'Sum the numbers 1..4 using the fleet.'; document.querySelector('[data-live="orch-submit"]').click(); return true`);
   const jobId = await until(`return location.hash.startsWith('#/jobs/') ? location.hash.split('/')[2] : null`, 'navigated to the job');
   const job = await f.owner.call<any>('job_get', { jobId });
   check('submitting creates an orchestrated job and opens it', !!job.orchestratorTaskId && job.goal === 'Sum the numbers 1..4 using the fleet.', `job ${String(jobId).slice(0, 8)}`);
+  check('the entered name is the job\u2019s title', job.title === 'Sum check', job.title);
   check('the checked repo is the job\u2019s Git grant', JSON.stringify(job.grant?.allowedRepos) === JSON.stringify([REPO]), JSON.stringify(job.grant));
   const orch = await f.waitFor(async () => { const x = await f.owner.call<any>('task_get', { taskId: job.orchestratorTaskId }); return ['completed', 'failed'].includes(x.status) ? x : null; }, 'orchestrator done', 20_000);
   check('the orchestrator ran and decided the work itself', orch.status === 'completed', String(orch.summary ?? orch.error).slice(0, 80));
@@ -102,6 +104,8 @@ try {
   const sessionId = await until(`return location.hash.startsWith('#/sessions/') ? location.hash.split('/')[2] : null`, 'navigated to the session');
   const s = await f.waitState(String(sessionId), ['completed', 'failed'], 15_000);
   check('manual session runs on the chosen node with the existing session API', s.state === 'completed' && s.nodeId === f.nodeIds.get('runner') && s.task === null, `${s.state} on runner`);
+  const composer = JSON.parse(await until(`const c = document.querySelector('#instr-card'); return c?.innerText.includes('runs one turn on its own') && JSON.stringify({ controls: c.querySelectorAll('textarea, button').length })`, 'one-turn note'));
+  check('a non-interactive session offers no instruction box', composer.controls === 0, JSON.stringify(composer));
   await shot('manual-session.png');
   check('no JS errors', errors.length === 0, errors.join(' | '));
   ws.close();
