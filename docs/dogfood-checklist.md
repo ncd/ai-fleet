@@ -25,7 +25,7 @@ Goal: run AI Fleet on its own repo `ncd/ai-fleet`. Owner steps only; the agent d
 ## 3. DG-B2 — node user isolation (choose one)
 
 - **(a, recommended)** Create users `fleet-node` and `fleet-ai`, group `fleet-work`, the launcher and sudo rule, and the `fleet-ai` Claude login. Follow [runbook-macos-isolation.md](runbook-macos-isolation.md) §1–4.
-- **(b) Waiver.** Reply exactly: `DG-B2 = waiver for dogfood`. Then AI sessions run as your own user and can read the PAT, the App key and other files of that user. `main` stays protected by the ruleset.
+- **(b) Waiver: not available today.** The agent refuses to start when it holds a Git write credential and runs `claude-code` without `aiLauncher` (D19/TG17). A waiver would need a code change to that security rule, which is a separate owner decision; AI sessions would then run as your user and could read the PAT, the App key and your other files.
 
 ## 4. DG-G2 — fine-grained PAT (node only)
 

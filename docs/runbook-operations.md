@@ -24,6 +24,8 @@ FLEET_HUB_HOST=<tailscale-ip> FLEET_DATA_DIR=<data-dir> npm run hub -- doctor   
 
 The systemd unit runs `doctor` as `ExecStartPre`, so a critical finding (for example a public bind) keeps the Hub from starting.
 
+Before dogfooding on a repo, `npm run dogfood:check -- --agent-config <path>` (Hub variables set, run as the agent's user) checks Hub and node setup offline; it must exit 0.
+
 ## 3. Install
 
 **macOS:**

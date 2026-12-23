@@ -20,7 +20,8 @@
     "docker:build": "node --disable-warning=ExperimentalWarning scripts/docker-node.ts build",
     "ui:check": "node scripts/ui-check/flows.mjs",
     "demo:live": "node --disable-warning=ExperimentalWarning scripts/demo-live.ts",
-    "g1": "node --disable-warning=ExperimentalWarning scripts/g1-orchestration.ts"
+    "g1": "node --disable-warning=ExperimentalWarning scripts/g1-orchestration.ts",
+    "dogfood:check": "node --disable-warning=ExperimentalWarning scripts/dogfood-check.ts"
   },
   "devDependencies": {
     "@types/node": "26.6.12",
