@@ -15,6 +15,8 @@ Already usable (fake GitHub / G1 real run): Orchestrate from the PWA, task split
 
 Real blockers are owner gates only (step-by-step guide given to the owner on 2026-12-23): (1) `ncd/ai-fleet` on GitHub (push `main`, visibility, a `main` ruleset, App installed read-only); (2) DG-G2 fine-grained PAT for that repo only; (3) DG-B2 `fleet-ai` user, or an explicit owner waiver for the dogfood node; (4) DG-AI standing quota for dogfood runs.
 
+Owner steps in order: [dogfood-checklist.md](dogfood-checklist.md).
+
 | # | Task | Gate | State |
 |---|---|---|---|
 | DF-0 | Close O8C-4 residuals R1, R6 | — | **Done** (`3deba41`, `2849f81`) |
