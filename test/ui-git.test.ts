@@ -74,3 +74,29 @@ describe('DF-1 task retry and cancel in the job page', () => {
     assert.ok(!taskActions(state('open'), t('failed', '"><img src=x>')).includes('<img'), 'escaped');
   });
 });
+
+describe('DF-9 repo choice in the Orchestrate dialog', () => {
+  const load = async () => (await import(String(new URL('../ui/js/live/jobs.js', import.meta.url)))).repoChoicesHtml;
+  const node = (...repos: [string, string][]) => ({ git: { version: '2', repos: repos.map(([repo, access]) => ({ repo, access })) } });
+  const boxes = (html: string) => [...html.matchAll(/value="([^"]*)"( checked)?>/g)].map((m) => [m[1], !!m[2]]);
+
+  it('renders nothing without repos', async () => {
+    const html = await load();
+    for (const caps of [undefined, [], [{}], [node()]]) assert.equal(html(caps), '');
+  });
+  it('offers the union once, with push-fleet winning over read in any order', async () => {
+    const html = (await load())([node(['github.com/acme/app', 'read']), {}, node(['github.com/acme/app', 'push-fleet'], ['github.com/acme/lib', 'read']), node(['github.com/acme/app', 'read'])]);
+    assert.deepEqual(boxes(html), [['github.com/acme/app', true], ['github.com/acme/lib', false]]);
+    assert.match(html, /acme\/app<\/code> <span class="pill accent">push-fleet/);
+    assert.match(html, /acme\/lib<\/code> <span class="pill neutral">read/);
+  });
+  it('pre-checks only when exactly one repo is push-fleet', async () => {
+    const html = await load();
+    assert.deepEqual(boxes(html([node(['github.com/acme/lib', 'read'])])), [['github.com/acme/lib', false]]);
+    assert.deepEqual(boxes(html([node(['github.com/acme/a', 'push-fleet'], ['github.com/acme/b', 'push-fleet'])])).map((b) => b[1]), [false, false]);
+  });
+  it('escapes repo and access', async () => {
+    const out = (await load())([node(['"><img src=x>', '<b>'])]);
+    assert.doesNotMatch(out, /<img|<b>/);
+  });
+});

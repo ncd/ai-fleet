@@ -1,5 +1,5 @@
 // O8.0 UI check (LIVE PWA, headless Chrome via CDP, no quota): the top bar is Orchestrate (goal
-// only); manual sessions live under Sessions → Advanced and list only nodes that offer the chosen
+// plus an optional repo grant); manual sessions live under Sessions → Advanced and list only nodes that offer the chosen
 // driver, with accounts matching the driver kind. Real Hub + in-process agents; the orchestrator
 // is the fake CLI under the real ClaudeCodeDriver.
 //   node --disable-warning=ExperimentalWarning scripts/ui-check/live-orchestrate.ts [<evidence-dir>]
@@ -18,8 +18,10 @@ const FAKE = path.join(root, 'test/fixtures/fake-orchestrator.mjs');
 const results: { name: string; ok: boolean; detail: string }[] = [];
 const check = (name: string, ok: boolean, detail = '') => { results.push({ name, ok, detail }); console.log(`${ok ? '✔' : '✖'} ${name}${detail ? ` — ${detail}` : ''}`); };
 
+const REPO = 'github.com/acme/app';
 const f = await Fleet.create({ mode: 'node_subscription', nodes: [
-  { name: 'ai', claudeCode: [FAKE, 'pipeline'] },
+  // The repo is only advertised (the pipeline creates no Git task), so its remote is never contacted.
+  { name: 'ai', claudeCode: [FAKE, 'pipeline'], policy: { git: { repos: [{ repo: REPO, access: 'push-fleet', remote: 'git://127.0.0.1:9/x.git' }] } } },
   { name: 'runner', loggedIn: false, policy: { agents: ['script-runner'] } },
 ] });
 (f as any).hubOpts.uiDir = path.join(root, 'ui');
@@ -58,16 +60,19 @@ try {
   const t = JSON.parse(top);
   check('top bar shows Orchestrate (no New task)', t.live === 'orchestrate' && t.text === 'Orchestrate' && !(await ev(`return document.querySelector('.topbar').innerText.includes('New task')`)), top);
 
-  // 2. Orchestrate dialog: only the goal.
-  await ev(`document.querySelector('.topbar [data-live="orchestrate"]').click(); return true`);
-  await until(`return !!document.getElementById('or-form')`, 'orchestrate dialog');
+  // 2. Orchestrate dialog: the goal and the optional repo grant.
+  // The repo list comes from the polled capabilities, so reopen until the node's repos have arrived.
+  await until(`document.querySelector('.topbar [data-live="orchestrate"]').click(); return !!document.querySelector('#or-form [name=repo]')`, 'orchestrate dialog with repos');
   const fields = JSON.parse(await ev(`return JSON.stringify([...document.querySelectorAll('#or-form input, #or-form select, #or-form textarea')].map((e) => e.name))`));
-  check('Orchestrate takes only the goal (no node, driver or other field)', JSON.stringify(fields) === '["goal"]', JSON.stringify(fields));
+  check('Orchestrate takes only the goal and repo choices (no node, driver or other field)', JSON.stringify(fields) === '["goal","repo"]', JSON.stringify(fields));
+  const repos = await ev(`return JSON.stringify([...document.querySelectorAll('#or-form [name=repo]')].map((e) => [e.value, e.checked]))`);
+  check('the only push-fleet repo is offered and pre-checked', repos === JSON.stringify([[REPO, true]]), repos);
   await shot('orchestrate-dialog.png');
   await ev(`document.querySelector('#or-form [name=goal]').value = 'Sum the numbers 1..4 using the fleet.'; document.querySelector('[data-live="orch-submit"]').click(); return true`);
   const jobId = await until(`return location.hash.startsWith('#/jobs/') ? location.hash.split('/')[2] : null`, 'navigated to the job');
   const job = await f.owner.call<any>('job_get', { jobId });
   check('submitting creates an orchestrated job and opens it', !!job.orchestratorTaskId && job.goal === 'Sum the numbers 1..4 using the fleet.', `job ${String(jobId).slice(0, 8)}`);
+  check('the checked repo is the job\u2019s Git grant', JSON.stringify(job.grant?.allowedRepos) === JSON.stringify([REPO]), JSON.stringify(job.grant));
   const orch = await f.waitFor(async () => { const x = await f.owner.call<any>('task_get', { taskId: job.orchestratorTaskId }); return ['completed', 'failed'].includes(x.status) ? x : null; }, 'orchestrator done', 20_000);
   check('the orchestrator ran and decided the work itself', orch.status === 'completed', String(orch.summary ?? orch.error).slice(0, 80));
 

@@ -243,11 +243,27 @@ export const jobView = {
   },
 };
 
-export function orchestrateModal() {
+/**
+ * DF-9: the repos the fleet can work on (union of every node's `git.repos`; `push-fleet` wins over
+ * `read`). Checking one is the owner's Git grant for the job. Nothing is rendered without repos.
+ */
+export function repoChoicesHtml(caps) {
+  const access = new Map();
+  for (const r of (caps ?? []).flatMap((n) => n.git?.repos ?? [])) if (access.get(r.repo) !== 'push-fleet') access.set(r.repo, r.access);
+  if (!access.size) return '';
+  const pushable = [...access].filter(([, a]) => a === 'push-fleet');
+  const preset = pushable.length === 1 ? pushable[0][0] : null;
+  const rows = [...access].sort(([a], [b]) => a.localeCompare(b)).map(([repo, a]) => `<label class="row" style="gap:8px"><input type="checkbox" name="repo" value="${esc(repo)}"${repo === preset ? ' checked' : ''}>
+      <code class="small">${esc(String(repo).replace(/^github\.com\//, ''))}</code> <span class="pill ${a === 'push-fleet' ? 'accent' : 'neutral'}">${esc(a)}</span></label>`).join('');
+  return `<div class="field"><label>Repositories (optional)</label>${rows}<span class="hint">Git tasks of this job may only use the checked repositories. None checked means no Git.</span></div>`;
+}
+
+export function orchestrateModal(caps) {
   document.getElementById('overlay').innerHTML = `<div class="overlay" data-live="modal-backdrop"><div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="or-title">
     <div class="modal-head"><h2 id="or-title">Orchestrate <span class="mode-badge live" style="margin-left:6px">LIVE</span></h2><button class="btn ghost icon-only" data-live="modal-close" aria-label="Close">${icon('x')}</button></div>
     <form id="or-form" class="modal-body" onsubmit="return false">
       <div class="field"><label>Goal</label><textarea class="input" name="goal" rows="5" required placeholder="What should be done? The orchestrator decides how and where."></textarea></div>
+      ${repoChoicesHtml(caps)}
       <div class="notice neutral">${icon('shield', 'sm')}<span>An AI CLI (Claude Code) on an AI-capable node becomes the orchestrator. It uses <b>your node's subscription login</b> and a job-scoped token — never your owner token. It waits if no AI node is available.</span></div>
       <div class="notice crit" id="or-error" hidden></div>
     </form>
@@ -259,8 +275,9 @@ export async function submitOrchestrate(ctx) {
   if (!form.reportValidity()) return;
   const fd = new FormData(form);
   try {
-    // Only the goal: the orchestrator decides decomposition, nodes and drivers (product direction).
-    const r = await ctx.call('orchestrate', { goal: String(fd.get('goal')) });
+    // Goal and Git grant only: the orchestrator decides decomposition, nodes and drivers (product direction).
+    const allowedRepos = fd.getAll('repo').map(String);
+    const r = await ctx.call('orchestrate', { goal: String(fd.get('goal')), ...(allowedRepos.length ? { allowedRepos } : {}) });
     document.getElementById('overlay').innerHTML = '';
     await ctx.refresh();
     location.hash = `#/jobs/${r.job.id}`;

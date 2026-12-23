@@ -142,7 +142,7 @@ function start() {
 document.addEventListener('click', (e) => {
   const el = e.target.closest('[data-live]');
   if (!el) return;
-  if (el.dataset.live === 'orchestrate') return orchestrateModal();
+  if (el.dataset.live === 'orchestrate') return orchestrateModal(state.caps);
   if (el.dataset.live === 'orch-submit') return submitOrchestrate({ call, state, refresh: poll });
   if (el.dataset.live === 'advanced-run') return manualSessionModal({ state });
   if (el.dataset.live === 'nt-submit') return submitManualSession({ call, state });
